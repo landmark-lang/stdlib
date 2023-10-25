@@ -1,0 +1,6 @@
+internal
+base __LmkFloat;
+
+impl __LmkFloat for float {
+	
+}

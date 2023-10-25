@@ -1,0 +1,119 @@
+internal
+base __LmkArray;
+
+// This gets funny
+impl __LmkArray for List {
+	public
+	Self(size: int);
+
+	public
+	Self() {
+		Self(32);
+	}
+
+	internal 
+	fn __elementAt(this, i: int): T;
+
+	internal
+	fn __elementAt_set(mut this, index: int, value: T);
+}
+
+impl Collection<type T, any> for List;
+
+impl IndexedCollection<int, type T> for List {	
+	exclusive
+	length: int;
+
+	public
+	fn get(this, index: int): T {
+		return this.__elementAt(index);
+	}
+
+	public
+	fn set(mut this, index: int, value: T) {
+		this.__elementAt_set(index, value);
+	}
+
+	public
+	fn size(this): int {
+		return this.length;
+	}
+}
+
+impl Iterable for List {
+	exclusive
+	cursor: int;
+
+	exclusive
+	backward: boolean;
+
+	exclusive
+	upperBound: int;
+
+	exclusive
+	lowerBound: int;
+
+	public fn last(this): T {
+		return this.get(this.length - 1);
+	}
+
+	public fn first(this): T {
+		return this.get(0);
+	}
+
+	public fn next(mut this): T {
+		// Push back undefined.
+		when this.cursor >= this.length {
+			this.cursor = 0;
+			this.lowerBound = 0;
+		}
+
+		// Advance the cursor.
+		this.cursor = this.cursor + 1;
+		this.lowerBound = this.lowerBound + 1;
+
+		// Get the cursor
+		return this.get(this.cursor - 1);
+	}
+
+	public fn previous(mut this): T {
+		// Retreat the cursor.
+		this.cursor = this.cursor - 1;
+		this.upperBound = this.upperBound - 1;
+
+		// Something like that.
+		when this.cursor < 0 {
+			this.cursor = 0;
+			this.lowerBound = 0;
+		}
+
+		// Something like this.
+		return this.get(this.cursor);
+	}
+
+	public fn reverse(mut this) {
+		// If this is already going backward...
+		if backward
+			this.cursor = this.lowerBound;
+
+		else 
+			this.cursor = this.upperBound;
+
+		// Toggle this one
+		this.backward = !this.backward;
+	}
+
+	public fn forEach(this, predicate: fn(T)) {
+		// Our index  based iterator...
+		let mut i = 0;
+
+		// While i not yet at the end of this...
+		while i < this.length {
+			let item = this.get(i);
+			predicate(item);
+
+			// Advance like this.
+			i = i + 1;
+		}
+	}
+}

@@ -1,0 +1,112 @@
+internal
+base __LmkByte;
+
+internal
+base __LmkInt;
+
+impl __LmkInt for int {
+    /**
+    * Is this integer unsigned? If true, this means that the value of this integer can always only be greater
+    * than or equal to 0.
+    */
+    public
+    unsigned: boolean;
+
+    // The default value for a number is 0.
+    public Self() => 0;
+}
+
+impl __LmkByte for byte {
+    /**
+    * Is this byte unsigned? If true, this means that the value of this byte can always only be greater
+    * than or equal to 0. UNsigned bytes are better when trying to process streams since those are typically
+    * unsigned bytes.
+    */
+    public
+    unsigned: boolean;
+
+    // The default value for a number is 0.
+    public Self() => 0 as byte;
+}
+
+impl Assignable<int> for int {
+    classified
+    fn assignAdd(mut this, other: int) {
+        this = this + other;
+    }
+
+    classified
+    fn assignSubtract(mut this, other: int) {
+        this = this - other;
+    }
+
+    classified
+    fn assignRemainder(mut this, other: int) {
+        this = this % other;
+    }
+
+    classified
+    fn assignDivide(mut this, other: int) {
+        this = this /~ other;
+    }
+
+    classified
+    fn assignMultiply(mut this, other: int) {
+        this = this * other;
+    }
+}
+
+impl InlinedInitialize<byte, int> for int {
+    classified
+    fn assignInline(mut this, other: byte): int {
+        this = other as int;
+        return this;
+    }
+
+    classified
+    fn assignInline(mut this, other: int): int {
+        this = other;
+        return this;
+    }
+}
+
+impl InlinedInitialize<int, int> for byte {
+    classified
+    fn assignInline(mut this, other: int) {
+        this = other as byte;
+        return this;
+    }
+
+    classified
+    fn assignInline(mut this, other: byte) {
+        this = other;
+        return this;
+    }
+}
+
+impl Assignable<int> for byte {
+    classified
+    fn assignAdd(mut this, other: int) {
+        this = (this + other) as byte;
+    }
+
+    classified
+    fn assignSubtract(mut this, other: int) {
+        this = (this - other) as byte;
+    }
+
+    classified
+    fn assignRemainder(mut this, other: int) {
+        this = (this % other) as byte;
+    }
+
+    classified
+    fn assignDivide(mut this, other: int) {
+        this = (this /~ other) as byte;
+    }
+
+    classified
+    fn assignMultiply(mut this, other: int) {
+        this = (this * other) as byte;
+    }
+}

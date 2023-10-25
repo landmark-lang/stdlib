@@ -1,0 +1,6 @@
+internal
+base __LmkAny;
+
+impl __LmkAny for any {
+	
+}

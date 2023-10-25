@@ -1,0 +1,7 @@
+internal
+base __LmkBoolean;
+
+impl __LmkBoolean for boolean {
+    public
+    Self() => false;
+}

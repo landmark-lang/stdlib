@@ -1,0 +1,51 @@
+
+/**
+ The default error code for 
+*/
+let final E_UndefinedBehavior: int = 0;
+
+class Result<type T> {
+	public
+	failed: boolean;
+
+	public
+	value: T;
+
+	Self(value: T) {
+		this.value = value;
+	}
+}
+
+class Error<type T> {
+	public
+	code: int;
+
+	public
+	report: string;
+
+	public
+	data: T;
+
+	Self(code: int, report: string, data: T) {
+		// First set the few of them.
+		this.code = code;
+		this.data = data;
+		this.report = report;
+
+		// Next... its time to lock all the fields so they cannot be reassigned.
+		lock this.code;
+		lock this.data;
+		lock this.report;
+	}
+
+	Self(report: string, data: T) {
+		// Just invoke the other dude.
+		Self(E_UndefinedBehavior, report, data);
+	}
+
+	Self(data: T) {
+		Self("An unknown error has occurred", data);
+	}
+}
+
+impl Box for Result;

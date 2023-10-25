@@ -1,0 +1,37 @@
+internal 
+base __LmkMap;
+
+/**
+ *
+ */ 
+impl __LmkMap for Map {
+	public
+	raw: List<KeyPair<K, V>>;
+
+	public
+	length: int;
+
+	exclusive
+	__len: int;
+
+	exclusive
+	size: int;
+
+	public
+	Self(size: int) {
+		// Create the size we require...
+		this.raw = List<KeyPair<K, V>>(size);
+		this.size = size;
+	}
+
+	public
+	Self() {
+		Self(32);
+	}
+}
+
+// This is a collection too
+impl Collection for Map;
+
+// This is an indexed collection
+impl IndexedCollection for Map;

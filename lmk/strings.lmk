@@ -1,0 +1,44 @@
+internal
+base __LmkString;
+
+// Just putting it out there like that.
+impl __LmkString for string {
+    // The default value for a string is an empty string literal.
+    public Self() => "";
+
+    internal 
+	fn __elementAt(this, i: int): int;
+
+	internal 
+	fn __elementAt_set(this, i: int, value: int);
+}
+
+
+// This is fair enough
+impl Collection<type T, any> for string;
+
+// This is fair enough too.
+impl IndexedCollection<int, int> for string {
+    exclusive
+	length: int;
+
+	public
+	fn get(this, index: int): int {
+		return this.__elementAt(index);
+	}
+
+	public
+	fn set(mut this, index: int, value: int) {
+		this.__elementAt_set(index, value);
+	}
+
+	public
+	fn set(mut this, index: int, value: byte) {
+		this.__elementAt_set(index, value as int);
+	}
+
+	public
+	fn size(this): int {
+	    return this.length;
+	}
+}

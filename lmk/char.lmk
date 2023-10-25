@@ -1,0 +1,12 @@
+internal
+base __LmkCharacter;
+
+impl __LmkCharacter for char {
+	exclusive
+	value: int;
+
+    // The default value for a character is 0.
+    public Self() {
+		this.value = 0;
+	}
+}

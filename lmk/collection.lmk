@@ -1,0 +1,13 @@
+
+base IndexedCollection<type T, type V> {
+	public
+	fn get(this, key: T);
+
+	public
+	fn set(mut this, key: T, value: V);
+
+	public
+	fn size(this): int;
+}
+
+base Collection<type K, type V>;

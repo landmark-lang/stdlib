@@ -1,0 +1,6 @@
+fn print(s: string); 
+
+fn printLine(s: string) {
+	print(s);
+	print("\n");
+}
