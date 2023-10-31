@@ -1,10 +1,10 @@
 
-base IndexedCollection<type T, type V> {
+base IndexedCollection<type K, type V> {
 	public
-	fn get(this, key: T);
+	fn get(this, key: K);
 
 	public
-	fn set(mut this, key: T, value: V);
+	fn set(mut this, key: K, value: V);
 
 	public
 	fn size(this): int;

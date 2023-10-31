@@ -108,8 +108,8 @@ base InlinedInitialize<type T, type R> {
     fn assignInline(mut this, other: T);
 }
 
-base From<type T> {
-    fn cast(value: T);
+base To<type From, type Next> {
+    fn cast(value: From): Next;
 }
 
 class Nullable<type T>;
