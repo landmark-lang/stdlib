@@ -1,3 +1,5 @@
+class LmkSymbol;
+
 /**
  A string
 */
