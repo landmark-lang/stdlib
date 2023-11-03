@@ -9,16 +9,16 @@ impl __LmkMap for Map {
 	raw: List<KeyPair<K, V>>;
 
 	public
-	length: int;
+	length: int32;
 
 	exclusive
-	__len: int;
+	__len: int32;
 
 	exclusive
-	size: int;
+	size: int32;
 
 	public
-	Self(size: int) {
+	Self(size: int32) {
 		// Create the size we require...
 		this.raw = List<KeyPair<K, V>>(size);
 		this.size = size;

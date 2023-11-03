@@ -2,7 +2,7 @@
 /**
  The default error code for 
 */
-let final E_UndefinedBehavior: int = 0;
+let final E_UndefinedBehavior: int32 = 0;
 
 class Result<type T> {
 	public
@@ -18,7 +18,7 @@ class Result<type T> {
 
 class Error<type T> {
 	public
-	code: int;
+	code: int32;
 
 	public
 	report: string;
@@ -26,7 +26,7 @@ class Error<type T> {
 	public
 	data: T;
 
-	Self(code: int, report: string, data: T) {
+	Self(code: int32, report: string, data: T) {
 		// First set the few of them.
 		this.code = code;
 		this.data = data;

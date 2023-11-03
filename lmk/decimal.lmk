@@ -1,6 +1,6 @@
 internal
 base __LmkFloat;
 
-impl __LmkFloat for float {
+impl __LmkFloat for float32 {
 	
 }

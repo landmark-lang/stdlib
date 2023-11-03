@@ -5,7 +5,7 @@ class LmkSymbol;
 */
 class string;
 
-class int;
+class int32;
 
 class byte;
 
@@ -18,15 +18,15 @@ class boolean;
 
 class any;
 
-class float;
+class float32;
 
 class char;
 
-class long;
+class int64;
 
 class very_long;
 
-class very_precise;
+class float64;
 
 class List<type T>;
 

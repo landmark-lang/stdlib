@@ -7,7 +7,7 @@ base IndexedCollection<type K, type V> {
 	fn set(mut this, key: K, value: V);
 
 	public
-	fn size(this): int;
+	fn size(this): int32;
 }
 
 base Collection<type K, type V>;

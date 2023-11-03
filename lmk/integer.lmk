@@ -4,7 +4,7 @@ base __LmkByte;
 internal
 base __LmkInt;
 
-impl __LmkInt for int {
+impl __LmkInt for int32 {
     /**
     * Is this integer unsigned? If true, this means that the value of this integer can always only be greater
     * than or equal to 0.
@@ -29,50 +29,50 @@ impl __LmkByte for byte {
     public Self() => 0 as byte;
 }
 
-impl Assignable<int> for int {
+impl Assignable<int32> for int32 {
     classified
-    fn assignAdd(mut this, other: int) {
+    fn assignAdd(mut this, other: int32) {
         this = this + other;
     }
 
     classified
-    fn assignSubtract(mut this, other: int) {
+    fn assignSubtract(mut this, other: int32) {
         this = this - other;
     }
 
     classified
-    fn assignRemainder(mut this, other: int) {
+    fn assignRemainder(mut this, other: int32) {
         this = this % other;
     }
 
     classified
-    fn assignDivide(mut this, other: int) {
+    fn assignDivide(mut this, other: int32) {
         this = this /~ other;
     }
 
     classified
-    fn assignMultiply(mut this, other: int) {
+    fn assignMultiply(mut this, other: int32) {
         this = this * other;
     }
 }
 
-impl InlinedInitialize<byte, int> for int {
+impl InlinedInitialize<byte, int32> for int32 {
     classified
-    fn assignInline(mut this, other: byte): int {
-        this = other as int;
+    fn assignInline(mut this, other: byte): int32 {
+        this = other as int32;
         return this;
     }
 
     classified
-    fn assignInline(mut this, other: int): int {
+    fn assignInline(mut this, other: int32): int32 {
         this = other;
         return this;
     }
 }
 
-impl InlinedInitialize<int, int> for byte {
+impl InlinedInitialize<int32, int32> for byte {
     classified
-    fn assignInline(mut this, other: int) {
+    fn assignInline(mut this, other: int32) {
         this = other as byte;
         return this;
     }
@@ -84,29 +84,29 @@ impl InlinedInitialize<int, int> for byte {
     }
 }
 
-impl Assignable<int> for byte {
+impl Assignable<int32> for byte {
     classified
-    fn assignAdd(mut this, other: int) {
+    fn assignAdd(mut this, other: int32) {
         this = (this + other) as byte;
     }
 
     classified
-    fn assignSubtract(mut this, other: int) {
+    fn assignSubtract(mut this, other: int32) {
         this = (this - other) as byte;
     }
 
     classified
-    fn assignRemainder(mut this, other: int) {
+    fn assignRemainder(mut this, other: int32) {
         this = (this % other) as byte;
     }
 
     classified
-    fn assignDivide(mut this, other: int) {
+    fn assignDivide(mut this, other: int32) {
         this = (this /~ other) as byte;
     }
 
     classified
-    fn assignMultiply(mut this, other: int) {
+    fn assignMultiply(mut this, other: int32) {
         this = (this * other) as byte;
     }
 }

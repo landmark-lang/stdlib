@@ -7,7 +7,7 @@
   class SomeClass {
 	b: byte;
 	str: string;
-	i: int;
+	i: int32;
 
 	Self(b, str, i);
   }
@@ -30,7 +30,7 @@ impl __LmkPointer for Pointer {
 	 This is a function used to get the address of a pointer and return it to the user. It is really just there for
 	 the lower-level runtime in the future and to provide help when debugging.
 	*/
-	address: int;
+	address: int32;
 }
 
 /*
@@ -41,7 +41,7 @@ impl Box for Pointer;
 
 impl __LmkObjectLifecycle for ObjectLifecycle {
 	exclusive 
-	size: int;
+	size: int32;
 
 	public
 	onFree: fn();

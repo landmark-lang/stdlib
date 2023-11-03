@@ -4,7 +4,7 @@ base __LmkArray;
 // This gets funny
 impl __LmkArray for List {
 	public
-	Self(size: int);
+	Self(size: int32);
 
 	public
 	Self() {
@@ -12,46 +12,46 @@ impl __LmkArray for List {
 	}
 
 	internal 
-	fn __elementAt(this, i: int): T;
+	fn __elementAt(this, i: int32): T;
 
 	internal
-	fn __elementAt_set(mut this, index: int, value: T);
+	fn __elementAt_set(mut this, index: int32, value: T);
 }
 
 impl Collection<type T, any> for List;
 
-impl IndexedCollection<int, type T> for List {	
+impl IndexedCollection<int32, type T> for List {	
 	exclusive
-	length: int;
+	length: int32;
 
 	public
-	fn get(this, index: int): T {
+	fn get(this, index: int32): T {
 		return this.__elementAt(index);
 	}
 
 	public
-	fn set(mut this, index: int, value: T) {
+	fn set(mut this, index: int32, value: T) {
 		this.__elementAt_set(index, value);
 	}
 
 	public
-	fn size(this): int {
+	fn size(this): int32 {
 		return this.length;
 	}
 }
 
 impl Iterable for List {
 	exclusive
-	cursor: int;
+	cursor: int32;
 
 	exclusive
 	backward: boolean;
 
 	exclusive
-	upperBound: int;
+	upperBound: int32;
 
 	exclusive
-	lowerBound: int;
+	lowerBound: int32;
 
 	public fn last(this): T {
 		return this.get(this.length - 1);
