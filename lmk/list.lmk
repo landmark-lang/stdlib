@@ -93,7 +93,7 @@ impl Iterable for List {
 
 	public fn reverse(mut this) {
 		// If this is already going backward...
-		if backward
+		if this.backward
 			this.cursor = this.lowerBound;
 
 		else 
