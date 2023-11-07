@@ -24,8 +24,6 @@ class char;
 
 class int64;
 
-class very_long;
-
 class float64;
 
 class List<type T>;
@@ -103,9 +101,7 @@ base Assignable<type T> {
 
     classified
     fn assignMultiply(mut this, other: T) {}
-}
 
-base InlinedInitialize<type T, type R> {
     classified
     fn assignInline(mut this, other: T);
 }

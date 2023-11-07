@@ -54,31 +54,9 @@ impl Assignable<int32> for int32 {
     fn assignMultiply(mut this, other: int32) {
         this = this * other;
     }
-}
-
-impl InlinedInitialize<byte, int32> for int32 {
-    classified
-    fn assignInline(mut this, other: byte): int32 {
-        this = other as int32;
-        return this;
-    }
 
     classified
     fn assignInline(mut this, other: int32): int32 {
-        this = other;
-        return this;
-    }
-}
-
-impl InlinedInitialize<int32, int32> for byte {
-    classified
-    fn assignInline(mut this, other: int32) {
-        this = other as byte;
-        return this;
-    }
-
-    classified
-    fn assignInline(mut this, other: byte) {
         this = other;
         return this;
     }
@@ -108,5 +86,11 @@ impl Assignable<int32> for byte {
     classified
     fn assignMultiply(mut this, other: int32) {
         this = (this * other) as byte;
+    }
+
+    classified
+    fn assignInline(mut this, other: int32): byte {
+        this = other as byte;
+        return this;
     }
 }

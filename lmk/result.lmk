@@ -1,9 +1,3 @@
-
-/**
- The default error code for 
-*/
-let final E_UndefinedBehavior: int32 = 0;
-
 class Result<type T> {
 	public
 	failed: boolean;
@@ -16,6 +10,10 @@ class Result<type T> {
 	}
 }
 
+enum ErrorKind {
+	UndefinedBehavior,
+}
+
 class Error<type T> {
 	public
 	code: int32;
@@ -24,23 +22,26 @@ class Error<type T> {
 	report: string;
 
 	public
+	kind: ErrorKind;
+
+	public
 	data: T;
 
-	Self(code: int32, report: string, data: T) {
-		// First set the few of them.
+	Self(code: int32, kind: ErrorKind, report: string, data: T) {
+		this.kind = kind;
 		this.code = code;
 		this.data = data;
 		this.report = report;
+	}
 
-		// Next... its time to lock all the fields so they cannot be reassigned.
-		lock this.code;
-		lock this.data;
-		lock this.report;
+	Self(kind: ErrorKind, report: string, data: T) {
+		// First set the few of them.
+		Self(0, kind, report, data);
 	}
 
 	Self(report: string, data: T) {
 		// Just invoke the other dude.
-		Self(E_UndefinedBehavior, report, data);
+		Self(ErrorKind::UndefinedBehavior, report, data);
 	}
 
 	Self(data: T) {

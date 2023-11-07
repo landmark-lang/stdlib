@@ -7,10 +7,10 @@ impl __LmkString for string {
     public Self() => "";
 
     internal 
-	fn __elementAt(this, i: int32): int32;
+	fn __elementAt(this, i: int32): char;
 
 	internal 
-	fn __elementAt_set(this, i: int32, value: int32);
+	fn __elementAt_set(this, i: int32, value: char);
 }
 
 
@@ -18,23 +18,23 @@ impl __LmkString for string {
 impl Collection<type T, any> for string;
 
 // This is fair enough too.
-impl IndexedCollection<int32, int32> for string {
+impl IndexedCollection<int32, char> for string {
     exclusive
 	length: int32;
 
 	public
-	fn get(this, index: int32): int32 {
+	fn get(this, index: int32): char {
 		return this.__elementAt(index);
 	}
 
 	public
-	fn set(mut this, index: int32, value: int32) {
+	fn set(mut this, index: int32, value: char) {
 		this.__elementAt_set(index, value);
 	}
 
 	public
 	fn set(mut this, index: int32, value: byte) {
-		this.__elementAt_set(index, value as int32);
+		this.__elementAt_set(index, value as char);
 	}
 
 	public
