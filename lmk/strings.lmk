@@ -15,10 +15,10 @@ impl __LmkString for string {
 
 
 // This is fair enough
-impl Collection<type T, any> for string;
+impl Collection<char> for string;
 
 // This is fair enough too.
-impl IndexedCollection<int32, char> for string {
+impl IndexedCollection<int32> for string {
     exclusive
 	length: int32;
 

@@ -18,9 +18,9 @@ impl __LmkArray for List {
 	fn __elementAt_set(mut this, index: int32, value: T);
 }
 
-impl Collection<type T, any> for List;
+impl Collection for List;
 
-impl IndexedCollection<int32, type T> for List {	
+impl IndexedCollection<int32> for List {	
 	exclusive
 	length: int32;
 
