@@ -11,3 +11,23 @@ base IndexedCollection<type K> {
 }
 
 base Collection<type T>;
+
+base Sortable<type T> {
+	fn sort(mut this, predicate: fn(T, T) => boolean);
+}
+
+base Sliceable<type T> {
+	public
+	fn slice(this, start: int32): Pointer<T>;
+
+	public
+	fn slice(this, start: int32, end: int32): tuple(Pointer<T>, Pointer<T>);
+
+	public
+	fn window(this, start: int32, end: int32);
+}
+
+base Reducible<type T> {
+	public
+	fn reduce(this, predicate: fn(T) => T): T;
+}

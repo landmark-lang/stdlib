@@ -117,3 +117,15 @@ impl Iterable for List {
 		}
 	}
 }
+
+impl Sortable for List {
+	fn sort(mut this, predicate: fn(T, T) => boolean) {
+		
+	}
+}
+
+impl Reducible for List {
+	fn reduce(this, predicate: fn(T) => T): T {
+
+	}
+}
