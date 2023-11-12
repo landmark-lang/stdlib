@@ -29,5 +29,5 @@ base Sliceable<type T> {
 
 base Reducible<type T> {
 	public
-	fn reduce(this, predicate: fn(T) => T): T;
+	fn reduce(this, predicate: fn(T, T) => T): T;
 }

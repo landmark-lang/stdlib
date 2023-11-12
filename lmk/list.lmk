@@ -125,7 +125,7 @@ impl Sortable for List {
 }
 
 impl Reducible for List {
-	fn reduce(this, predicate: fn(T) => T): T {
+	fn reduce(this, predicate: fn(T, T) => T): T {
 
 	}
 }
