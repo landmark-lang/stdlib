@@ -1,0 +1,6 @@
+internal
+base __LmkNullable;
+
+impl __LmkNullable for Nullable {
+	
+}
