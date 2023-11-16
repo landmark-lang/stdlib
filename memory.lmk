@@ -16,14 +16,15 @@
   let ssRaw = getRawOf(ss); // should return [90, 'H', 'e', 'l', 'l', 'o', 28];
   ```
  */
-unsafe 
-fn getRawOf(value: any): List<byte>;
 
 internal
 base __LmkObjectLifecycle;
 
 internal
 base __LmkPointer;
+
+internal
+base __LmkArena;
 
 impl __LmkPointer for Pointer {
 	/**
@@ -49,3 +50,38 @@ impl __LmkObjectLifecycle for ObjectLifecycle {
 	
 	public fn add(obj: any);
 }
+
+impl __LmkArena for Arena {
+	exclusive
+	size: int32;
+
+	exclusive
+	start: Pointer<byte>;
+
+	internal
+	Self() {
+		this.size = 0;
+	}
+
+	public
+	fn new(size: int32): Arena {
+		return lmk_arena_alloc(size);
+	}
+}
+
+impl Droppable for Arena {
+	public
+	fn drop(this) {
+		lmk_arena_dealloc(this);
+	}
+}
+
+unsafe foreign
+fn getRawOf(value: any): List<byte>;
+
+// For functions implemented by the runtime...
+internal foreign
+fn lmk_arena_alloc(size: int32): Arena;
+
+internal foreign
+fn lmk_arena_dealloc(arena: Arena);

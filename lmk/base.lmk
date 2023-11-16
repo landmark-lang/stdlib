@@ -28,6 +28,8 @@ class float64;
 
 class List<type T>;
 
+class Vector<type T !=(any)>;
+
 class KeyPair<type K, type V> {
 	public
 	key: K;
@@ -50,6 +52,8 @@ class ObjectLifecycle;
   reference.
  */
 class Pointer<type T>;
+
+class Arena;
 
 /**
 * This is fair enough in the and it represents the default type in Landmark.
@@ -108,6 +112,10 @@ base Assignable<type T> {
 
 base To<type From, type Next> {
     fn cast(value: From): Next;
+}
+
+base Droppable {
+    fn drop(this);
 }
 
 class Nullable<type T>;

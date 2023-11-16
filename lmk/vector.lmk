@@ -1,0 +1,22 @@
+
+internal
+base __LmkVector;
+
+/**
+* The generic data structure we use that is basically a dynamic array.
+*/
+impl __LmkVector for Vector {
+	exclusive
+	data: Arena;
+
+	exclusive
+	length: int32;
+
+	Self() {
+		Self(32);
+	}
+
+	Self(capacity: int32) {
+		this.data = Arena::new(capacity);
+	}
+}

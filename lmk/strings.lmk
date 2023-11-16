@@ -1,16 +1,16 @@
 internal
 base __LmkString;
 
+foreign
+fn lmk_str_set(str: string, i: int32, c: char);
+
+foreign
+fn lmk_str_get(str: string, i: int32): char;
+
 // Just putting it out there like that.
 impl __LmkString for string {
     // The default value for a string is an empty string literal.
     public Self() => "";
-
-    internal 
-	fn __elementAt(this, i: int32): char;
-
-	internal 
-	fn __elementAt_set(this, i: int32, value: char);
 }
 
 
@@ -24,17 +24,17 @@ impl IndexedCollection<int32> for string {
 
 	public
 	fn get(this, index: int32): char {
-		return this.__elementAt(index);
+		return lmk_str_get(this, index);
 	}
 
 	public
 	fn set(mut this, index: int32, value: char) {
-		this.__elementAt_set(index, value);
+		lmk_str_set(this, index, value);
 	}
 
 	public
 	fn set(mut this, index: int32, value: byte) {
-		this.__elementAt_set(index, value as char);
+		lmk_str_set(this, index, value);
 	}
 
 	public
