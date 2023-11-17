@@ -34,7 +34,7 @@ impl IndexedCollection<int32> for string {
 
 	public
 	fn set(mut this, index: int32, value: byte) {
-		lmk_str_set(this, index, value);
+		lmk_str_set(this, index, value as char);
 	}
 
 	public

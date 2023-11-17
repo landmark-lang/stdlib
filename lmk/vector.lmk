@@ -17,6 +17,6 @@ impl __LmkVector for Vector {
 	}
 
 	Self(capacity: int32) {
-		this.data = Arena::new(capacity);
+		this.data = Arena::new(sizeof(T) * capacity);
 	}
 }
