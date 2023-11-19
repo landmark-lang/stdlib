@@ -1,13 +1,15 @@
 class LmkSymbol;
 
 /**
+* The foundational class that can be used to represent any object type. It is worth noting that this cannot be used to
+* reprsent scalar types like functions, enums, and so on.
+*/
+class any;
+
+/**
  A string
 */
 class string;
-
-class int32;
-
-class byte;
 
 /**
  This is the class that represents the boolean type in Landmark. It is worth noting that this type is the logical
@@ -16,17 +18,27 @@ class byte;
 */
 class boolean;
 
-class any;
+class byte;
+class char;
+class int16;
+class int32;
+class int64;
+class int128;
+class uint16;
+class uint32;
+class uint64;
+class uint128;
 
 class float32;
-
-class char;
-
-class int64;
-
 class float64;
+class float128;
 
-class List<type T>;
+/**
+* A base that all number types are meant to inherit from.
+*/
+base NumberType;
+
+class List<type T !=(NumberType)>;
 
 class Vector<type T !=(any)>;
 
@@ -119,3 +131,18 @@ base Droppable {
 }
 
 class Nullable<type T>;
+
+// Now it is time to do this.
+impl NumberType for byte;
+impl NumberType for char;
+impl NumberType for int16;
+impl NumberType for int32;
+impl NumberType for int64;
+impl NumberType for int128;
+impl NumberType for uint16;
+impl NumberType for uint32;
+impl NumberType for uint64;
+impl NumberType for uint128;
+impl NumberType for float32;
+impl NumberType for float64;
+impl NumberType for float128;
