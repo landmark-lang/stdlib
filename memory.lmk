@@ -32,6 +32,12 @@ impl __LmkPointer for Pointer {
 	 the lower-level runtime in the future and to provide help when debugging.
 	*/
 	address: int32;
+
+	/**
+	* The value of this pointer itself.
+	*/
+	exclusive
+	value: T;
 }
 
 /*

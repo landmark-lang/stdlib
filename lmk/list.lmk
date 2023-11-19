@@ -9,8 +9,21 @@ fn lmk_list_set(list: mut List, index: int32, value: any);
 
 // This gets funny
 impl __LmkArray for List {
+	exclusive
+	capacity: int32;
+
+	exclusive
+	data: Arena;
+
+	exclusive
+	length: int32;
+
 	public
-	Self(size: int32);
+	Self(size: int32) {
+		this.data = Arena::new(sizeof(any) * size);
+		this.capacity = size;
+		this.length = 0;
+	}
 
 	public
 	Self() {
@@ -20,10 +33,7 @@ impl __LmkArray for List {
 
 impl Collection for List;
 
-impl IndexedCollection<int32> for List {	
-	exclusive
-	length: int32;
-
+impl IndexedCollection<int32> for List {
 	public
 	fn get(this, index: int32): T {
 		return lmk_list_get(this as List, index) as T;
@@ -115,6 +125,23 @@ impl Iterable for List {
 			// Advance like this.
 			i = i + 1;
 		}
+	}
+}
+
+impl Sliceable for List {
+	public
+	fn slice(this, start: int32): Pointer<T> {
+		
+	}
+
+	public
+	fn slice(this, start: int32, end: int32): tuple(Pointer<T>, Pointer<T>) {
+
+	}
+
+	public
+	fn window(this, start: int32, end: int32) {
+
 	}
 }
 

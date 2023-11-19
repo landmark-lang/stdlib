@@ -1,3 +1,7 @@
+enum SymbolType {
+    	
+}
+
 class LmkSymbol;
 
 /**

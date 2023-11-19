@@ -1,10 +1,6 @@
 internal
 base __LmkSymbol;
 
-enum SymbolType {
-	
-}
-
 impl __LmkSymbol for LmkSymbol {
 	public
 	symbolType: SymbolType;
