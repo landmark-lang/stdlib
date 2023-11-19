@@ -2,11 +2,6 @@ internal
 base __LmkCharacter;
 
 impl __LmkCharacter for char {
-	exclusive
-	value: int32;
-
     // The default value for a character is 0.
-    public Self() {
-		this.value = 0;
-	}
+    public Self() => 0 as char;
 }

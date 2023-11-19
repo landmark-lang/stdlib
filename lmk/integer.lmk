@@ -5,26 +5,11 @@ internal
 base __LmkInt;
 
 impl __LmkInt for int32 {
-    /**
-    * Is this integer unsigned? If true, this means that the value of this integer can always only be greater
-    * than or equal to 0.
-    */
-    public
-    unsigned: boolean;
-
     // The default value for a number is 0.
     public Self() => 0;
 }
 
 impl __LmkByte for byte {
-    /**
-    * Is this byte unsigned? If true, this means that the value of this byte can always only be greater
-    * than or equal to 0. UNsigned bytes are better when trying to process streams since those are typically
-    * unsigned bytes.
-    */
-    public
-    unsigned: boolean;
-
     // The default value for a number is 0.
     public Self() => 0 as byte;
 }
