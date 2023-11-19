@@ -48,13 +48,13 @@ impl Box for Pointer;
 
 impl __LmkObjectLifecycle for ObjectLifecycle {
 	exclusive 
-	size: int32;
+	size: int64;
 
-	public
-	onFree: fn();
+	exclusive
+	capacity: int64;
 
-	
-	public fn add(obj: any);
+	exclusive
+	data: any;
 }
 
 impl __LmkArena for Arena {
