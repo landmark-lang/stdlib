@@ -1,19 +1,8 @@
-enum SymbolType {
-    Function,    	
-}
-
-class LmkSymbol;
-
 /**
 * The foundational class that can be used to represent any object type. It is worth noting that this cannot be used to
 * reprsent scalar types like functions, enums, and so on.
 */
 class any;
-
-/**
- A string
-*/
-class string;
 
 /**
  This is the class that represents the boolean type in Landmark. It is worth noting that this type is the logical
@@ -36,6 +25,20 @@ class uint128;
 class float32;
 class float64;
 class float128;
+
+/**
+ A string
+*/
+class string;
+
+enum SymbolType {
+    Function,
+}
+
+/**
+  
+*/
+class LmkSymbol;
 
 /**
 * A base that all number types are meant to inherit from.
