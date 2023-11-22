@@ -23,7 +23,7 @@ import "std:lmk/result";
 import "std:sys/env";
 
 // For collections that users might need to impl for the most bit...
-import "std:map/base";
+import "std:collection/map/base";
 
 // For concurrent programming
 import "std:task/runnable";
