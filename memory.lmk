@@ -83,7 +83,7 @@ impl Droppable for Arena {
 }
 
 unsafe foreign
-fn getRawOf(value: any): Vector<byte>;
+fn lmk_getRawOf(value: any): Vector<byte>;
 
 // For functions implemented by the runtime...
 internal foreign
