@@ -1,15 +1,3 @@
-class Result<type T> {
-	public
-	failed: boolean;
-
-	public
-	value: T;
-
-	Self(value: T) {
-		this.value = value;
-	}
-}
-
 enum ErrorKind {
 	UndefinedBehavior,
 }
@@ -46,6 +34,24 @@ class Error<type T> {
 
 	Self(data: T) {
 		Self("An unknown error has occurred", data);
+	}
+}
+
+class Result<type T> {
+	public
+	failed: boolean;
+
+	public
+	value: T;
+
+	public
+	error: Nullable<Error>;
+
+	// This is fair enough.
+	Self(value: T) {
+		this.value = value;
+		this.failed = false;
+		this.error = null;
 	}
 }
 

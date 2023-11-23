@@ -32,11 +32,21 @@ class float64;
 class float128;
 
 /**
+ * The class used by the standard library to create and implement all of the expected behavior of memory alocation.
+ */
+class ByteArray;
+
+/**
+ * The class used by the standard library to represent string literals.
+ */
+class CharArray;
+
+/**
  A string
 */
 class string;
 
-enum SymbolType {
+enum LmkSymbolType {
     Function,
 }
 
@@ -65,12 +75,6 @@ class KeyPair<type K, type V> {
 }
 
 class Map<type K, type V>;
-
-/**
- This is used to group up objects that should live and die for the same amount of time together. It is useful
- when you wish to allocate and/or de-allocate a sizable amount of memory all at once. 
-*/
-class ObjectLifecycle;
 
 /**
   A pointer is a kind of handle to every value inside of Landmark. It is the value of the memory location where
@@ -152,3 +156,9 @@ impl NumberType for uint128;
 impl NumberType for float32;
 impl NumberType for float64;
 impl NumberType for float128;
+
+foreign
+fn lmk_typeOf(id: int32): string;
+
+foreign
+fn lmk_runtime_panic(error: CharArray);

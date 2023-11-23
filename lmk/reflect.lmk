@@ -3,5 +3,5 @@ base __LmkSymbol;
 
 impl __LmkSymbol for LmkSymbol {
 	public
-	symbolType: SymbolType;
+	symbolType: LmkSymbolType;
 }

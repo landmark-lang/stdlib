@@ -31,13 +31,24 @@ impl __LmkPointer for Pointer {
 	 This is a function used to get the address of a pointer and return it to the user. It is really just there for
 	 the lower-level runtime in the future and to provide help when debugging.
 	*/
-	address: int32;
+	address: uint64;
 
-	/**
-	* The value of this pointer itself.
-	*/
-	exclusive
-	value: T;
+	// This is fair.
+	public Self(value: any) {
+		this.address = lmk_getReference(value);
+
+		// Let us check if this address is actually deallocated.
+		lmk_checkValidPointer(this.address);
+	}
+
+	#throws()
+	public fn deref(this): T {
+		// Check if the pointer is valid.
+		let value = lmk_checkValidPointer(this.address);
+
+		//* Return this if the value works fine.
+		return value as T;
+	}
 }
 
 /*
@@ -46,23 +57,15 @@ impl __LmkPointer for Pointer {
 */
 impl Box for Pointer;
 
-impl __LmkObjectLifecycle for ObjectLifecycle {
-	exclusive 
-	size: int64;
-
-	exclusive
-	capacity: int64;
-
-	exclusive
-	data: any;
-}
-
 impl __LmkArena for Arena {
 	exclusive
 	size: int32;
 
 	exclusive
 	start: Pointer<byte>;
+
+	exclusive
+	data: any;
 
 	internal
 	Self() {
@@ -71,23 +74,28 @@ impl __LmkArena for Arena {
 
 	public
 	fn new(size: int32): Arena {
-		return lmk_arena_alloc(size);
+		// First, we allocate the chunk of memory for this arena.
+		let chunk = lmk_chunk_alloc(size);
+
+		// Create a new arena.
+		let mut arena = Arena();
+		arena.size = size;
+		arena.start = Pointer<byte>(chunk);
 	}
 }
 
 impl Droppable for Arena {
 	public
 	fn drop(this) {
-		lmk_arena_dealloc(this);
+		lmk_chunk_dealloc(this.data);
 	}
 }
 
 unsafe foreign
-fn lmk_getRawOf(value: any): Vector<byte>;
+fn lmk_getRawOf(value: any): ByteArray;
 
-// For functions implemented by the runtime...
-internal foreign
-fn lmk_arena_alloc(size: int32): Arena;
+internal unsafe foreign
+fn lmk_getReference(value: any): uint64;
 
 internal foreign
-fn lmk_arena_dealloc(arena: Arena);
+fn lmk_checkValidPointer(value: uint64): any;

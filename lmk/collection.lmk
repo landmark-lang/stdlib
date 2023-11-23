@@ -18,10 +18,10 @@ base Sortable<type T> {
 
 base Sliceable<type T> {
 	public
-	fn slice(this, start: int32): Pointer<T>;
+	fn slice(this, start: int32): Pointer;
 
 	public
-	fn slice(this, start: int32, end: int32): tuple(Pointer<T>, Pointer<T>);
+	fn slice(this, start: int32, end: int32): tuple(Pointer, Pointer);
 
 	public
 	fn window(this, start: int32, end: int32);
