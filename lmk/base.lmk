@@ -157,8 +157,8 @@ impl NumberType for float32;
 impl NumberType for float64;
 impl NumberType for float128;
 
-foreign
-fn lmk_typeOf(id: int32): string;
+internal foreign
+fn lmk_typeOf(id: uint64): CharArray;
 
 foreign
 fn lmk_runtime_panic(error: CharArray);
