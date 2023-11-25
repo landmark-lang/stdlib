@@ -27,6 +27,12 @@ fn lmk_chunk_alloc(size: int32): any;
 foreign
 fn lmk_chunk_dealloc(chunk: any);
 
+foreign
+fn lmk_libc_free(chunk: any);
+
+foreign
+fn lmk_libc_malloc(size: uint32): any;
+
 internal foreign
 fn lmk_ptr_getByteAt(ptr: ByteArray, i: int32): byte;
 
