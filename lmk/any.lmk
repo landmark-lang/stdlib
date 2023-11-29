@@ -3,20 +3,37 @@ base __LmkByteArray;
 
 impl __LmkByteArray for ByteArray;
 
-impl IndexedCollection for ByteArray {
+impl IndexedCollection<int32>for ByteArray {
 	public
 	fn get(this, key: int32): byte {
-		return lmk_ptr_getByteAt(this, key);
+		return lmk_ptr_getByteAt(this as any, key);
 	}
 
 	public
 	fn set(mut this, key: int32, value: byte) {
-		lmk_ptr_setByteAt(mut this, key, value);
+		lmk_ptr_setByteAt(mut this as any, key, value);
 	}
 
 	public
 	fn size(this): int32 {
-		return lmk_ptr_size(this);
+		return lmk_ptr_size(this as any);
+	}
+}
+
+impl IndexedCollection<int32> for CharArray {
+	public
+	fn get(this, key: int32): char {
+		return lmk_ptr_getByteAt(this as any, key) as char;
+	}
+
+	public
+	fn set(mut this, key: int32, value: char) {
+		lmk_ptr_setByteAt(mut this as any, key, value as byte);
+	}
+
+	public
+	fn size(this): int32 {
+		return lmk_ptr_size(this as any);
 	}
 }
 
@@ -34,10 +51,11 @@ foreign
 fn lmk_libc_malloc(size: uint32): any;
 
 internal foreign
-fn lmk_ptr_getByteAt(ptr: ByteArray, i: int32): byte;
+fn lmk_ptr_getByteAt(ptr: any, i: int32): byte;
 
 internal foreign
-fn lmk_ptr_setByteAt(ptr: mut ByteArray, i: int32, value: byte);
+fn lmk_ptr_setByteAt(ptr: mut any, i: int32, value: byte);
 
 internal foreign
-fn lmk_ptr_size(ptr: ByteArray): int32;
+fn lmk_ptr_size(ptr: any): int32;
+

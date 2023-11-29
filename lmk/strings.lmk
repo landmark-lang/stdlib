@@ -7,10 +7,48 @@ fn lmk_str_set(str: string, i: int32, c: char);
 foreign
 fn lmk_str_get(str: string, i: int32): char;
 
+internal foreign
+fn lmk_str_new(seq: CharArray, size: int32): string;
+
 // Just putting it out there like that.
 impl __LmkString for string {
+    exclusive
+	length: int32;
+
+	exclusive
+	capacity: int32;
+
+	exclusive
+	data: Arena;
+
     // The default value for a string is an empty string literal.
     public Self() => "";
+
+	// This is private.
+	internal
+	exclusive Self(seq: CharArray, size: int32) {
+		// Set the length and capacity.
+		this.capacity = size;
+		this.length = size;
+
+		// Allocate the string.
+		this.data = Arena::new(sizeof(char) * this.capacity);
+
+		// Copy over everything in this string.
+		let mut i = 0;
+
+		// Iterate upon each character in the sequence.
+		while i < size {
+			// Fetch the current character.
+			let currentChar = seq[i];
+
+			// Somehow, we copy this into it.
+			this.data[i] = currentChar;
+
+			// Increment i at the end.
+			i += 1;
+		}
+	}
 }
 
 
@@ -19,9 +57,6 @@ impl Collection<char> for string;
 
 // This is fair enough too.
 impl IndexedCollection<int32> for string {
-    exclusive
-	length: int32;
-
 	public
 	fn get(this, index: int32): char {
 		return lmk_str_get(this, index);

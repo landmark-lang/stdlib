@@ -59,7 +59,7 @@ impl Box for Pointer;
 
 impl __LmkArena for Arena {
 	exclusive
-	size: int32;
+	capacity: int32;
 
 	exclusive
 	start: Pointer<byte>;
@@ -69,7 +69,7 @@ impl __LmkArena for Arena {
 
 	internal
 	Self() {
-		this.size = 0;
+		this.capacity = 0;
 	}
 
 	public
@@ -79,8 +79,26 @@ impl __LmkArena for Arena {
 
 		// Create a new arena.
 		let mut arena = Arena();
-		arena.size = size;
+		arena.capacity = size;
+		arena.data = chunk;
 		arena.start = Pointer<byte>(chunk);
+	}
+}
+
+impl IndexedCollection<int32> for Arena {
+	public
+	fn get(this, key: int32): char {
+		return lmk_ptr_getByteAt(this.data as any, key) as char;
+	}
+
+	public
+	fn set(mut this, key: int32, value: char) {
+		lmk_ptr_setByteAt(mut this.data as any, key, value as byte);
+	}
+
+	public
+	fn size(this): int32 {
+		return lmk_ptr_size(this.data as any);
 	}
 }
 
@@ -99,3 +117,6 @@ fn lmk_getReference(value: any): uint64;
 
 internal foreign
 fn lmk_checkValidPointer(value: uint64): any;
+
+internal foreign
+fn lmk_ptr_setByteAt(ptr: mut any, i: int32, value: byte);
