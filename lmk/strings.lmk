@@ -7,8 +7,10 @@ fn lmk_str_set(str: string, i: int32, c: char);
 foreign
 fn lmk_str_get(str: string, i: int32): char;
 
-internal foreign
-fn lmk_str_new(seq: CharArray, size: int32): string;
+internal export
+fn lmk_str_new(seq: CharArray, size: int32): string {
+	return string(seq, size);
+}
 
 // Just putting it out there like that.
 impl __LmkString for string {
@@ -26,7 +28,7 @@ impl __LmkString for string {
 
 	// This is private.
 	internal
-	exclusive Self(seq: CharArray, size: int32) {
+	public Self(seq: CharArray, size: int32) {
 		// Set the length and capacity.
 		this.capacity = size;
 		this.length = size;
