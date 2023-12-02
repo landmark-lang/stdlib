@@ -1,12 +1,6 @@
 internal
 base __LmkString;
 
-foreign
-fn lmk_str_set(str: string, i: int32, c: char);
-
-foreign
-fn lmk_str_get(str: string, i: int32): char;
-
 internal export
 fn lmk_str_new(seq: CharArray, size: int32): string {
 	return string(seq, size);
@@ -61,17 +55,17 @@ impl Collection<char> for string;
 impl IndexedCollection<int32> for string {
 	public
 	fn get(this, index: int32): char {
-		return lmk_str_get(this, index);
+		return this.data[index];
 	}
 
 	public
 	fn set(mut this, index: int32, value: char) {
-		lmk_str_set(this, index, value);
+		this.data[index] = value;
 	}
 
 	public
 	fn set(mut this, index: int32, value: byte) {
-		lmk_str_set(this, index, value as char);
+		this.data[index] = value as char;
 	}
 
 	public
