@@ -159,3 +159,8 @@ impl NumberType for float128;
 
 foreign
 fn lmk_runtime_panic(error: CharArray);
+
+internal export
+fn lmk_str_new(seq: CharArray, size: int32): string {
+	return string(seq, size);
+}

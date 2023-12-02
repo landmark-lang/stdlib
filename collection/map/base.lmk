@@ -6,7 +6,7 @@ base __LmkMap;
  */ 
 impl __LmkMap for Map {
 	public
-	raw: List<KeyPair>;
+	raw: List<V>;
 
 	public
 	length: int32;
@@ -20,7 +20,7 @@ impl __LmkMap for Map {
 	public
 	Self(size: int32) {
 		// Create the size we require...
-		this.raw = List<KeyPair>(size);
+		this.raw = List<V>(size);
 		this.size = size;
 	}
 

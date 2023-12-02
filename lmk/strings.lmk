@@ -1,11 +1,6 @@
 internal
 base __LmkString;
 
-internal export
-fn lmk_str_new(seq: CharArray, size: int32): string {
-	return string(seq, size);
-}
-
 // Just putting it out there like that.
 impl __LmkString for string {
     exclusive
