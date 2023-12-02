@@ -51,7 +51,7 @@ class Result<type T> {
 	Self(value: T) {
 		this.value = value;
 		this.failed = false;
-		this.error = null;
+		this.error = Nullable<Error>();
 	}
 }
 
