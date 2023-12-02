@@ -1,10 +1,10 @@
 internal
 base __LmkArray;
 
-foreign
+internal foreign
 fn lmk_list_get(list: List, index: int32): any;
 
-foreign
+internal foreign
 fn lmk_list_set(list: mut List, index: int32, value: any);
 
 // This gets funny

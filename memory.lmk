@@ -82,6 +82,9 @@ impl __LmkArena for Arena {
 		arena.capacity = size;
 		arena.data = chunk;
 		arena.start = Pointer<byte>(chunk);
+
+		// Return this arena when we are done.
+		return arena;
 	}
 }
 
