@@ -113,7 +113,7 @@ impl Iterable for List {
 		this.backward = !this.backward;
 	}
 
-	public fn forEach(this, predicate: fn(T)) {
+	public fn forEach(this, predicate: fn(T) => boolean) {
 		// Our index  based iterator...
 		let mut i = 0;
 
