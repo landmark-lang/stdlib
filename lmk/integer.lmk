@@ -9,11 +9,6 @@ impl __LmkInt for int32 {
     public Self() => 0;
 }
 
-impl __LmkByte for byte {
-    // The default value for a number is 0.
-    public Self() => 0 as byte;
-}
-
 impl Assignable<int32> for int32 {
     classified
     fn assignAdd(mut this, other: int32) {
@@ -43,39 +38,6 @@ impl Assignable<int32> for int32 {
     classified
     fn assignInline(mut this, other: int32): int32 {
         this = other;
-        return this;
-    }
-}
-
-impl Assignable<int32> for byte {
-    classified
-    fn assignAdd(mut this, other: int32) {
-        this = (this + other) as byte;
-    }
-
-    classified
-    fn assignSubtract(mut this, other: int32) {
-        this = (this - other) as byte;
-    }
-
-    classified
-    fn assignRemainder(mut this, other: int32) {
-        this = (this % other) as byte;
-    }
-
-    classified
-    fn assignDivide(mut this, other: int32) {
-        this = (this /~ other) as byte;
-    }
-
-    classified
-    fn assignMultiply(mut this, other: int32) {
-        this = (this * other) as byte;
-    }
-
-    classified
-    fn assignInline(mut this, other: int32): byte {
-        this = other as byte;
         return this;
     }
 }

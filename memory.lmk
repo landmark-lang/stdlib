@@ -90,13 +90,13 @@ impl __LmkArena for Arena {
 
 impl IndexedCollection<int32> for Arena {
 	public
-	fn get(this, key: int32): char {
-		return lmk_ptr_getByteAt(this.data as any, key) as char;
+	fn get(this, key: int32): byte {
+		return lmk_ptr_getByteAt(this.data as any, key);
 	}
 
 	public
-	fn set(mut this, key: int32, value: char) {
-		lmk_ptr_setByteAt(mut this.data as any, key, value as byte);
+	fn set(mut this, key: int32, value: byte) {
+		lmk_ptr_setByteAt(mut this.data as any, key, value);
 	}
 
 	public

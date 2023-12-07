@@ -2,10 +2,10 @@ internal
 base __LmkArray;
 
 internal foreign
-fn lmk_list_get(list: List, index: int32): any;
+fn lmk_ptr_getValueAtOffset(ptr: any, offset: int32, size: int32): any;
 
 internal foreign
-fn lmk_list_set(list: mut List, index: int32, value: any);
+fn lmk_ptr_setValueAtOffset(ptr: mut any, offset: int32, size: int32, value: any);
 
 // This gets funny
 impl __LmkArray for List {
@@ -13,14 +13,14 @@ impl __LmkArray for List {
 	capacity: int32;
 
 	exclusive
-	data: Arena;
+	data: any;
 
 	exclusive
 	length: int32;
 
 	public
 	Self(size: int32) {
-		this.data = Arena::new(sizeof(any) * size);
+		this.data = lmk_chunk_alloc(sizeof(any) * size);
 		this.capacity = size;
 		this.length = 0;
 	}
@@ -36,12 +36,18 @@ impl Collection for List;
 impl IndexedCollection<int32> for List {
 	public
 	fn get(this, index: int32): T {
-		return lmk_list_get(this as List, index) as T;
+		let value = lmk_ptr_getValueAtOffset(this.data, index, sizeof(T));
+
+		if value == null {
+			//? Panic here.
+		}
+
+		return value as T;
 	}
 
 	public
 	fn set(mut this, index: int32, value: T) {
-		lmk_list_set(mut this as List, index, value as any);
+		lmk_ptr_setValueAtOffset(mut this.data, index, sizeof(T), value as any);
 	}
 
 	public
@@ -119,7 +125,7 @@ impl Iterable for List {
 
 		// While i not yet at the end of this...
 		while i < this.length {
-			let item = this.get(i);
+			let item = this[i];
 			predicate(item);
 
 			// Advance like this.

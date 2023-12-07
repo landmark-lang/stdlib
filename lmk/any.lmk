@@ -1,7 +1,13 @@
 internal
 base __LmkByteArray;
 
-impl __LmkByteArray for ByteArray;
+impl __LmkByteArray for ByteArray {
+	public
+	fn new(size: int32): ByteArray {
+		let chunk = lmk_chunk_alloc(size);
+		return chunk as ByteArray;
+	}
+}
 
 impl IndexedCollection<int32>for ByteArray {
 	public
@@ -12,23 +18,6 @@ impl IndexedCollection<int32>for ByteArray {
 	public
 	fn set(mut this, key: int32, value: byte) {
 		lmk_ptr_setByteAt(mut this as any, key, value);
-	}
-
-	public
-	fn size(this): int32 {
-		return lmk_ptr_size(this as any);
-	}
-}
-
-impl IndexedCollection<int32> for CharArray {
-	public
-	fn get(this, key: int32): char {
-		return lmk_ptr_getByteAt(this as any, key) as char;
-	}
-
-	public
-	fn set(mut this, key: int32, value: char) {
-		lmk_ptr_setByteAt(mut this as any, key, value as byte);
 	}
 
 	public

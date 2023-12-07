@@ -10,20 +10,20 @@ impl __LmkString for string {
 	capacity: int32;
 
 	exclusive
-	data: Arena;
+	data: ByteArray;
 
     // The default value for a string is an empty string literal.
     public Self() => "";
 
 	// This is private.
 	internal
-	public Self(seq: CharArray, size: int32) {
+	public Self(seq: ByteArray, size: int32) {
 		// Set the length and capacity.
 		this.capacity = size;
 		this.length = size;
 
 		// Allocate the string.
-		this.data = Arena::new(sizeof(char) * this.capacity);
+		this.data = ByteArray::new(size);
 
 		// Copy over everything in this string.
 		let mut i = 0;
@@ -44,23 +44,18 @@ impl __LmkString for string {
 
 
 // This is fair enough
-impl Collection<char> for string;
+impl Collection<byte> for string;
 
 // This is fair enough too.
 impl IndexedCollection<int32> for string {
 	public
-	fn get(this, index: int32): char {
+	fn get(this, index: int32): byte {
 		return this.data[index];
 	}
 
 	public
-	fn set(mut this, index: int32, value: char) {
-		this.data[index] = value;
-	}
-
-	public
 	fn set(mut this, index: int32, value: byte) {
-		this.data[index] = value as char;
+		this.data[index] = value;
 	}
 
 	public

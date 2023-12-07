@@ -17,11 +17,12 @@ class any;
 class boolean;
 
 class byte;
-class char;
+class intptr;
 class int16;
 class int32;
 class int64;
 class int128;
+class uintptr;
 class uint16;
 class uint32;
 class uint64;
@@ -33,13 +34,9 @@ class float128;
 
 /**
  * The class used by the standard library to create and implement all of the expected behavior of memory alocation.
+ * Including string literals.
  */
 class ByteArray;
-
-/**
- * The class used by the standard library to represent string literals.
- */
-class CharArray;
 
 /**
  A string
@@ -144,11 +141,12 @@ class Nullable<type T>;
 
 // Now it is time to do this.
 impl NumberType for byte;
-impl NumberType for char;
+impl NumberType for intptr;
 impl NumberType for int16;
 impl NumberType for int32;
 impl NumberType for int64;
 impl NumberType for int128;
+impl NumberType for uintptr;
 impl NumberType for uint16;
 impl NumberType for uint32;
 impl NumberType for uint64;
@@ -158,9 +156,9 @@ impl NumberType for float64;
 impl NumberType for float128;
 
 foreign
-fn lmk_runtime_panic(error: CharArray);
+fn lmk_runtime_panic(error: ByteArray);
 
 internal export
-fn lmk_str_new(seq: CharArray, size: int32): string {
+fn lmk_str_new(seq: ByteArray, size: int32): string {
 	return string(seq, size);
 }
