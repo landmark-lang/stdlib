@@ -71,7 +71,7 @@ class KeyPair<type K, type V> {
 	value: V;
 }
 
-class Map<type K, type V>;
+class Map<type V>;
 
 /**
   A pointer is a kind of handle to every value inside of Landmark. It is the value of the memory location where
@@ -79,6 +79,11 @@ class Map<type K, type V>;
   reference.
  */
 class Pointer<type T>;
+
+/**
+ A reference type.
+*/
+class Ref<type T>;
 
 class Arena;
 

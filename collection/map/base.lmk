@@ -34,4 +34,4 @@ impl __LmkMap for Map {
 impl Collection for Map;
 
 // This is an indexed collection
-impl IndexedCollection for Map;
+impl IndexedCollection<string> for Map;
