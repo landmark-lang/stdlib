@@ -57,6 +57,15 @@ impl Collection for List;
 impl IndexedCollection<int32> for List {
 	public
 	fn get(this, index: int32): T {
+		//? If this is out of bounds.
+		if index >= this.length {
+			let mut builder = "Out of bounds. Unable to read at offset ";
+			builder.append(index as string);
+			builder.append(" specified because it is out of bounds since the length of this List is ");
+			builder.append(this.length as string);
+			panic(builder);
+		}
+
 		let value = lmk_ptr_getValueAtOffset(this.data, index, sizeof(any));
 
 		if value == null {
@@ -182,4 +191,15 @@ impl Reducible for List {
 	fn reduce(this, predicate: fn(T, T) => T): T {
 
 	}
+}
+
+impl Assignable for List {
+    classified
+    fn assignAdd(mut this, other: T) {}
+
+    classified
+    fn assignSubtract(mut this, other: T) {}
+
+    classified
+    fn assignMultiply(mut this, other: T) {}
 }

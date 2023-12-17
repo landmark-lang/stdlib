@@ -2,7 +2,7 @@ enum ErrorKind {
 	UndefinedBehavior,
 }
 
-class Error<type T> {
+class Error {
 	public
 	code: int32;
 
@@ -13,27 +13,31 @@ class Error<type T> {
 	kind: ErrorKind;
 
 	public
-	data: T;
+	name: string;
 
-	Self(code: int32, kind: ErrorKind, report: string, data: T) {
+	Self(code: int32, kind: ErrorKind, report: string, name: string) {
 		this.kind = kind;
 		this.code = code;
-		this.data = data;
 		this.report = report;
+		this.name = name;
 	}
 
-	Self(kind: ErrorKind, report: string, data: T) {
+	Self(kind: ErrorKind, report: string, name: string) {
 		// First set the few of them.
-		Self(0, kind, report, data);
+		Self(0, kind, report, name);
 	}
 
-	Self(report: string, data: T) {
+	Self(report: string, name: string) {
 		// Just invoke the other dude.
-		Self(ErrorKind::UndefinedBehavior, report, data);
+		Self(ErrorKind::UndefinedBehavior, report, name);
 	}
 
-	Self(data: T) {
-		Self("An unknown error has occurred", data);
+	Self(report: string) {
+		Self(report, "Undefined Behaviour");
+	}
+
+	Self() {
+		Self("An unknown error has occurred");
 	}
 }
 
@@ -53,6 +57,11 @@ class Result<type T> {
 		this.failed = false;
 		this.error = Nullable<Error>();
 	}
+}
+
+fn panic(err: Error) {
+	// TODO: Build an appropriate report for this one.
+	
 }
 
 impl Box for Result;

@@ -7,16 +7,37 @@ base __LmkVector;
 */
 impl __LmkVector for Vector {
 	exclusive
-	data: Arena;
+	data: any;
 
 	exclusive
 	length: int32;
 
+	exclusive
+	capacity: int32;
+
+	public
 	Self() {
 		Self(32);
 	}
 
+	public
 	Self(capacity: int32) {
-		this.data = Arena::new(sizeof(T) * capacity);
+		let computed = sizeof(T) * capacity;
+		this.length =  0;
+		this.capacity = capacity;
+		this.data = lmk_chunk_alloc(computed);
+	}
+
+	internal exclusive
+	Self(value: any, length: int32) {
+		let computed = sizeof(T) * length;
+		this.length =  length;
+		this.capacity = length;
+		this.data = lmk_chunk_alloc(computed);
+	}
+
+	internal
+	fn __new_vector(value: any, length: int32): Self {
+		return Self(value, length);
 	}
 }

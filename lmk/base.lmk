@@ -116,26 +116,38 @@ base Box<type T>;
 
 base Assignable<type T> {
     classified
-    fn assignAdd(mut this, other: T) {}
+    fn assignAdd(mut this, other: T) {
+        panic("Not implemented by this type.");
+    }
 
     classified
-    fn assignSubtract(mut this, other: T) {}
+    fn assignSubtract(mut this, other: T) {
+        panic("Not implemented by this type.");
+    }
 
     classified
-    fn assignRemainder(mut this, other: T) {}
+    fn assignRemainder(mut this, other: T) {
+        panic("Not implemented by this type.");
+    }
 
     classified
-    fn assignDivide(mut this, other: T) {}
+    fn assignDivide(mut this, other: T) {
+        panic("Not implemented by this type.");
+    }
 
     classified
-    fn assignMultiply(mut this, other: T) {}
+    fn assignMultiply(mut this, other: T) {
+        panic("Not implemented by this type.");
+    }
 
     classified
-    fn assignInline(mut this, other: T);
+    fn assignInline(mut this, other: T) {
+        panic("Not implemented by this type.");
+    }
 }
 
-base To<type From, type Next> {
-    fn cast(value: From): Next;
+base From<type T> {
+    fn from(value: T);
 }
 
 base Droppable {
@@ -160,8 +172,26 @@ impl NumberType for float32;
 impl NumberType for float64;
 impl NumberType for float128;
 
-foreign
+internal foreign
 fn lmk_runtime_panic(error: ByteArray);
+
+internal foreign
+fn lmk_upRefs(value: any);
+
+internal foreign
+fn lmk_downRefs(value: any);
+
+fn down(value: any) {
+    lmk_downRefs(value);
+}
+
+fn up(value: any) {
+    lmk_upRefs(value);
+}
+
+fn panic(error: string) {
+    lmk_runtime_panic(error.toCString());
+}
 
 internal export
 fn lmk_str_new(seq: ByteArray, size: int32): string {

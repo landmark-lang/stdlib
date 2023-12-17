@@ -1,6 +1,16 @@
-fn print(s: string); 
+fn print(s: string) {
+	let length = s.size();
+	let buf = s.toCString();
+
+	lmk_print_out(buf as any, length as int64, false);
+}
 
 fn printLine(s: string) {
-	print(s);
-	print("\n");
+	let length = s.size();
+	let buf = s.toCString();
+
+	lmk_print_out(buf as any, length as int64, true);
 }
+
+internal foreign
+fn lmk_print_out(buffer: any, length: int64, newline: boolean);

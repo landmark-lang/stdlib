@@ -1,3 +1,6 @@
+internal foreign
+fn lmk_ptr_setValueAtOffset(ptr: mut any, offset: int32, size: int32, value: any);
+
 internal
 base __LmkString;
 
@@ -23,22 +26,36 @@ impl __LmkString for string {
 		this.length = size;
 
 		// Allocate the string.
-		this.data = ByteArray::new(size);
+		let mut raw = lmk_chunk_alloc(size);
+		this.data = raw as ByteArray;
 
-		// Copy over everything in this string.
-		let mut i = 0;
+		// Copy it over
+		lmk_ptr_setValueAtOffset(mut raw, 0, size, seq as any);
+	}
 
-		// Iterate upon each character in the sequence.
-		while i < size {
-			// Fetch the current character.
-			let currentChar = seq[i];
+	public
+	Self(seq: ByteArray) {
+		this.capacity = seq.size();
+		this.length = this.capacity;
+		
+		// Create the memory for this one.
+		let mut raw = lmk_chunk_alloc(this.capacity);
+		this.data = raw as ByteArray;
 
-			// Somehow, we copy this into it.
-			this.data[i] = currentChar;
+		// Copy it over
+		lmk_ptr_setValueAtOffset(mut raw, 0, this.length, seq as any);
+	}
 
-			// Increment i at the end.
-			i += 1;
-		}
+	public
+	fn append(mut this, other: string) {
+		
+	}
+
+	public
+	fn toCString(this): ByteArray {
+		let mut chunk = ByteArray::new(this.length + 1);
+		lmk_ptr_setValueAtOffset(mut chunk as any, 0, this.length, this.data as any);
+		return chunk;
 	}
 }
 

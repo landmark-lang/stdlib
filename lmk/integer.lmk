@@ -41,3 +41,10 @@ impl Assignable<int32> for int32 {
         return this;
     }
 }
+
+impl From<int32> for string {
+    exclusive
+    fn from(value: int32): string {
+        return "int32";
+    }
+}

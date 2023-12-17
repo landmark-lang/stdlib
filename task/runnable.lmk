@@ -1,0 +1,13 @@
+base __LmkRunable;
+
+class Thread {
+	exclusive
+	name: string;
+
+	exclusive
+	id: int32;
+}
+
+impl __LmkRunable for Runnable {
+
+}
