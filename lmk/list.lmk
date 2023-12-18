@@ -166,12 +166,12 @@ impl Iterable for List {
 
 impl Sliceable for List {
 	public
-	fn slice(this, start: int32): Pointer {
+	fn slice(this, start: int32): Ref {
 		
 	}
 
 	public
-	fn slice(this, start: int32, end: int32): tuple(Pointer, Pointer) {
+	fn slice(this, start: int32, end: int32): tuple(Ref, Ref) {
 
 	}
 

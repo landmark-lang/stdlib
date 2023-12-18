@@ -4,6 +4,13 @@
 class fn;
 
 /**
+  A pointer is a kind of handle to every value inside of Landmark. It is the value of the memory location where
+  the value object of any given variable is stored. Therefore, it is typically a heap reference and not a stack
+  reference.
+ */
+class Ref<type T>;
+
+/**
 * The foundational class that can be used to represent any object type. It is worth noting that this cannot be used to
 * reprsent scalar types like functions, enums, and so on.
 */
@@ -71,21 +78,7 @@ class KeyPair<type K, type V> {
 	value: V;
 }
 
-class Map<type V>;
-
-/**
-  A pointer is a kind of handle to every value inside of Landmark. It is the value of the memory location where
-  the value object of any given variable is stored. Therefore, it is typically a heap reference and not a stack
-  reference.
- */
-class Pointer<type T>;
-
-/**
- A reference type.
-*/
-class Ref<type T>;
-
-class Arena;
+class HashTable<type V>;
 
 /**
  Values returned by `async` functions.
@@ -180,6 +173,13 @@ fn lmk_upRefs(value: any);
 
 internal foreign
 fn lmk_downRefs(value: any);
+
+internal foreign
+fn lmk_exit(status: int32);
+
+fn exit(status: int32) {
+	lmk_exit(status);
+}
 
 fn down(value: any) {
     lmk_downRefs(value);

@@ -9,5 +9,8 @@ class Thread {
 }
 
 impl __LmkRunable for Runnable {
+	internal
+	public fn spawnRunnable(function: fn(any)) {
 
+	}
 }

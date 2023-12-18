@@ -26,91 +26,6 @@ base __LmkPointer;
 internal
 base __LmkArena;
 
-impl __LmkPointer for Pointer {
-	/**
-	 This is a function used to get the address of a pointer and return it to the user. It is really just there for
-	 the lower-level runtime in the future and to provide help when debugging.
-	*/
-	address: uint64;
-
-	// This is fair.
-	public Self(value: any) {
-		this.address = lmk_getReference(value);
-
-		// Let us check if this address is actually deallocated.
-		lmk_checkValidPointer(this.address);
-	}
-
-	#throws()
-	public fn deref(this): T {
-		// Check if the pointer is valid.
-		let value = lmk_checkValidPointer(this.address);
-
-		//* Return this if the value works fine.
-		return value as T;
-	}
-}
-
-/*
- A Pointer should be a Box type so there would be no concept of "dereferencing" on pointers. The compiler would make
- sure there is no difference between them.
-*/
-impl Box for Pointer;
-
-impl __LmkArena for Arena {
-	exclusive
-	capacity: int32;
-
-	exclusive
-	start: Pointer<byte>;
-
-	exclusive
-	data: any;
-
-	internal
-	Self() {
-		this.capacity = 0;
-	}
-
-	public
-	fn new(size: int32): Arena {
-		// First, we allocate the chunk of memory for this arena.
-		let chunk = lmk_chunk_alloc(size);
-
-		// Create a new arena.
-		let mut arena = Arena();
-		arena.capacity = size;
-		arena.data = chunk;
-		arena.start = Pointer<byte>(chunk);
-
-		// Return this arena when we are done.
-		return arena;
-	}
-}
-
-impl IndexedCollection<int32> for Arena {
-	public
-	fn get(this, key: int32): byte {
-		return lmk_ptr_getByteAt(this.data as any, key);
-	}
-
-	public
-	fn set(mut this, key: int32, value: byte) {
-		lmk_ptr_setByteAt(mut this.data as any, key, value);
-	}
-
-	public
-	fn size(this): int32 {
-		return lmk_ptr_size(this.data as any);
-	}
-}
-
-impl Droppable for Arena {
-	public
-	fn drop(this) {
-		lmk_chunk_dealloc(this.data);
-	}
-}
 
 unsafe foreign
 fn lmk_getRawOf(value: any): ByteArray;
@@ -123,3 +38,7 @@ fn lmk_checkValidPointer(value: uint64): any;
 
 internal foreign
 fn lmk_ptr_setByteAt(ptr: mut any, i: int32, value: byte);
+
+impl __LmkPointer for Ref {
+	
+}
