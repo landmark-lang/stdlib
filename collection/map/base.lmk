@@ -6,7 +6,7 @@ base __LmkMap;
  */ 
 impl __LmkMap for HashTable {
 	public
-	raw: List<V>;
+	raw: Vector<V>;
 
 	public
 	length: int32;
@@ -20,7 +20,7 @@ impl __LmkMap for HashTable {
 	public
 	Self(size: int32) {
 		// Create the size we require...
-		this.raw = List<V>(size);
+		this.raw = Vector<V>(size);
 		this.size = size;
 	}
 

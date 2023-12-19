@@ -1,31 +1,21 @@
 /**
-  This is a function that removes all the safety abstractions from an object of any type and then returns a packed
-  array of bytes that represents its value.
+	This is a function that removes all the safety abstractions from an object of any type and then returns a packed
+	array of bytes that represents its value.
 
-  Meaning if you have a Landmark object with a structure  based on its class
-  ```lmk
-  class SomeClass {
+	Meaning if you have a Landmark object with a structure  based on its class
+	```lmk
+	class SomeClass {
 	b: byte;
 	str: string;
 	i: int32;
 
 	Self(b, str, i);
-  }
+	}
 
-  let ss = SomeClass(90, 'Hello', 28);
-  let ssRaw = getRawOf(ss); // should return [90, 'H', 'e', 'l', 'l', 'o', 28];
-  ```
+	let ss = SomeClass(90, 'Hello', 28);
+	let ssRaw = getRawOf(ss); // should return [90, 'H', 'e', 'l', 'l', 'o', 28];
+	```
  */
-
-internal
-base __LmkObjectLifecycle;
-
-internal
-base __LmkPointer;
-
-internal
-base __LmkArena;
-
 
 unsafe foreign
 fn lmk_getRawOf(value: any): ByteArray;
@@ -39,6 +29,16 @@ fn lmk_checkValidPointer(value: uint64): any;
 internal foreign
 fn lmk_ptr_setByteAt(ptr: mut any, i: int32, value: byte);
 
+internal
+base __LmkPointer;
+
 impl __LmkPointer for Ref {
-	
+	public
+	fn deref(this): any {
+		// First, cast this to an any type.
+		let value = this as any;
+
+		// Return this.
+		return value;
+	}
 }

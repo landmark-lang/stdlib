@@ -1,5 +1,5 @@
 internal foreign
-fn lmk_ptr_setValueAtOffset(ptr: mut any, offset: int32, size: int32, value: any);
+fn lmk_ptr_setValueAtOffset(ptr: mut any, offset: int32, size: int32, value: any, notSafe: boolean);
 
 internal
 base __LmkString;
@@ -30,12 +30,27 @@ impl __LmkString for string {
 		this.data = raw as ByteArray;
 
 		// Copy it over
-		lmk_ptr_setValueAtOffset(mut raw, 0, size, seq as any);
+		lmk_ptr_setValueAtOffset(mut raw, 0, size, seq as any, false);
 	}
 
 	public
 	Self(seq: ByteArray) {
-		this.capacity = seq.size();
+		Self(seq, true);
+	}
+
+	public
+	Self(seq: ByteArray, safe: boolean) {
+		//? If this is safe... 
+		if safe {
+			this.capacity = seq.size();
+		}	
+
+		//? If this is not safe...
+		else	{
+			this.capacity = lmk_ptrlen(seq);
+		}
+
+		// This is fair enough.
 		this.length = this.capacity;
 		
 		// Create the memory for this one.
@@ -43,7 +58,7 @@ impl __LmkString for string {
 		this.data = raw as ByteArray;
 
 		// Copy it over
-		lmk_ptr_setValueAtOffset(mut raw, 0, this.length, seq as any);
+		lmk_ptr_setValueAtOffset(mut raw, 0, this.length, seq as any, false);
 	}
 
 	public
@@ -54,7 +69,7 @@ impl __LmkString for string {
 	public
 	fn toCString(this): ByteArray {
 		let mut chunk = ByteArray::new(this.length + 1);
-		lmk_ptr_setValueAtOffset(mut chunk as any, 0, this.length, this.data as any);
+		lmk_ptr_setValueAtOffset(mut chunk as any, 0, this.length, this.data as any, false);
 		return chunk;
 	}
 }

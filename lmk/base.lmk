@@ -66,8 +66,6 @@ class tuple;
 */
 base NumberType;
 
-class List<type T !=(NumberType)>;
-
 class Vector<type T !=(any)>;
 
 class KeyPair<type K, type V> {
@@ -192,6 +190,15 @@ fn up(value: any) {
 fn panic(error: string) {
     lmk_runtime_panic(error.toCString());
 }
+
+internal foreign
+fn lmk_ptr_readPointer(ptr: any, offset: int32): any;
+
+internal foreign
+fn lmk_ptr_writePointer(ptr: mut any, offset: int32, value: any);
+
+foreign
+fn lmk_ptrlen(ptr: ByteArray): int32;
 
 internal export
 fn lmk_str_new(seq: ByteArray, size: int32): string {

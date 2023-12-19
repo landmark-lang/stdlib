@@ -2,6 +2,12 @@
 internal
 base __LmkVector;
 
+internal foreign
+fn lmk_ptr_getValueAtOffset(ptr: any, offset: int32, size: int32, notSafe: boolean): any;
+
+internal foreign
+fn lmk_ptr_setValueAtOffset(ptr: mut any, offset: int32, size: int32, value: any, notSafe: boolean);
+
 /**
 * The generic data structure we use that is basically a dynamic array.
 */
@@ -17,7 +23,7 @@ impl __LmkVector for Vector {
 
 	public
 	Self() {
-		Self(32);
+		Self(4);
 	}
 
 	public
@@ -34,6 +40,36 @@ impl __LmkVector for Vector {
 		this.length =  length;
 		this.capacity = length;
 		this.data = lmk_chunk_alloc(computed);
+
+		// Initialie this as is.
+		lmk_ptr_setValueAtOffset(mut this.data, 0, length * sizeof(T), value, true);
+	}
+
+	public
+	fn push(mut this, value: T) {
+		//? If there is no more room in this list.
+		if this.length >= this.capacity {
+			// Keep the old list around.
+			let old: any = this.data;
+
+			// Increase the capacity of this list.
+			this.capacity = this.capacity * 2;
+
+			// Now, we reallocate this.data.
+			this.data = lmk_chunk_alloc(sizeof(T) * this.capacity);
+
+			// This is fair.
+			lmk_ptr_setValueAtOffset(mut this.data, 0, this.length * sizeof(T), old, true);
+
+			// Deallocate the older one.
+			lmk_chunk_dealloc(old);
+		}
+
+		// Now push this new addition here.
+		this[this.length] = value;
+
+		// Increment the length
+		this.length = this.length + 1;
 	}
 
 	internal
@@ -41,3 +77,163 @@ impl __LmkVector for Vector {
 		return Self(value, length);
 	}
 }
+
+impl Collection for Vector;
+
+impl IndexedCollection<int32> for Vector {
+	public
+	fn get(this, index: int32): T {
+		//? If this is out of bounds.
+		if index >= this.length {
+			let mut builder = "Out of bounds. Unable to read at offset ";
+			builder.append(index as string);
+			builder.append(" specified because it is out of bounds since the length of this Vector is ");
+			builder.append(this.length as string);
+			panic(builder);
+		}
+
+		// Get the value.
+		let value = lmk_ptr_getValueAtOffset(this.data, index, sizeof(T), false);
+
+		// We take this one out.
+		return value as T;
+	}
+
+	public
+	fn set(mut this, index: int32, value: T) {
+		if index >= this.capacity {
+			let mut builder = "Out of bounds. Unable to write at offset ";
+			builder.append(index as string);
+			builder.append(" specified because it is out of bounds since the capacity of this Vector is ");
+			builder.append(this.capacity as string);
+			panic(builder);
+		}
+
+		// Get the value.
+		lmk_ptr_setValueAtOffset(mut this.data, index, sizeof(T), value as any, false);
+	}
+
+	public
+	fn size(this): int32 {
+		return this.length;
+	}
+}
+
+impl Assignable for Vector {
+    classified
+    fn assignAdd(mut this, other: T) {
+		this.push(other);
+	}
+
+    classified
+    fn assignSubtract(mut this, other: T) {}
+
+    classified
+    fn assignMultiply(mut this, other: T) {}
+}
+
+/*
+impl Iterable for Vector {
+	exclusive
+	cursor: int32;
+
+	exclusive
+	backward: boolean;
+
+	exclusive
+	upperBound: int32;
+
+	exclusive
+	lowerBound: int32;
+
+	public
+	fn last(this): T {
+		return this.get(this.length - 1);
+	}
+
+	public
+	fn first(this): T {
+		return this.get(0);
+	}
+
+	public
+	fn next(mut this): T {
+		// Push back undefined.
+		when this.cursor >= this.length {
+			this.cursor = 0;
+			this.lowerBound = 0;
+		}
+
+		// Advance the cursor.
+		this.cursor = this.cursor + 1;
+		this.lowerBound = this.lowerBound + 1;
+
+		// Get the cursor
+		return this.get(this.cursor - 1);
+	}
+
+	public
+	fn previous(mut this): T {
+		// Retreat the cursor.
+		this.cursor = this.cursor - 1;
+		this.upperBound = this.upperBound - 1;
+
+		// Something like that.
+		when this.cursor < 0 {
+			this.cursor = 0;
+			this.lowerBound = 0;
+		}
+
+		// Something like this.
+		return this.get(this.cursor);
+	}
+
+	public
+	fn reverse(mut this) {
+	}
+
+	public
+	fn forEach(this, predicate: fn(T) => boolean) {
+		// Our index  based iterator...
+		let mut i = 0;
+
+		// While i not yet at the end of this...
+		while i < this.length {
+			let item = this[i];
+			predicate(item);
+
+			// Advance like this.
+			i = i + 1;
+		}
+	}
+}
+
+impl Sliceable for Vector {
+	public
+	fn slice(this, start: int32): Ref {
+		
+	}
+
+	public
+	fn slice(this, start: int32, end: int32): tuple(Ref, Ref) {
+
+	}
+
+	public
+	fn window(this, start: int32, end: int32) {
+
+	}
+}
+
+impl Sortable for Vector {
+	fn sort(mut this, predicate: fn(T, T) => boolean) {
+		
+	}
+}
+
+impl Reducible for Vector {
+	fn reduce(this, predicate: fn(T, T) => T): T {
+
+	}
+}
+*/
