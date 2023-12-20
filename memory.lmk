@@ -34,11 +34,28 @@ base __LmkPointer;
 
 impl __LmkPointer for Ref {
 	public
-	fn deref(this): any {
+	fn mutate(mut this) {
+		// First, dereference this pointer.
+		let value = this.unwrap();
+
+		// After dereferencing this pointer
+	}
+
+	public
+	fn unwrap(this): any {
 		// First, cast this to an any type.
 		let value = this as any;
 
 		// Return this.
 		return value;
+	}
+
+	public
+	fn deref(this): T {
+		// Retrieve this value as a void*.
+		let value = this.unwrap();
+
+		// Return this value as the designated type.		
+		return value as T;
 	}
 }
