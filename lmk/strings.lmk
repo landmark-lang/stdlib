@@ -62,8 +62,84 @@ impl __LmkString for string {
 	}
 
 	public
+	fn append(mut this, other: byte) {
+		//? If this needs to be reallocated...
+		if this.length >= this.capacity {
+			// First, keep a reference to the old chunk of memory.
+			let old = this.data;
+			this.capacity = this.capacity * 2;
+			this.data = ByteArray::new(this.capacity);
+
+			// Next, copy all the stuff from the old chunk of memory here.
+			lmk_ptr_setValueAtOffset(mut this.data as any, 0, this.length, old as any, false);
+
+			// Deallocate the previous one.
+			lmk_chunk_dealloc(old as any);
+		}
+
+		//? This is what we put here.
+		this.data[this.length] = other;
+		this.length = this.length + 1;
+	}
+
+	public
+	fn append(mut this, item: int32) {
+		//? If this is a UTF-8 character made up of 4 bytes...
+		if item > 65535 && item < 1114112 {
+			// First, calculate the bytes.
+			let lead 	= (item  >> 18) 		| 0xf0;
+			let trail1 	= ((item >> 12) & 0x3f) | 0x80;
+			let trail2 	= ((item >> 6) & 0x3f) 	| 0x80;
+			let trail3 	= (item & 0x3f) 		| 0x80;
+
+			// Now, append them.
+			this.append(lead  as byte);
+			this.append(trail1 as byte);
+			this.append(trail2 as byte);
+			this.append(trail3 as byte);
+		}
+
+		//? If this is a UTF-8 character made up of 3 bytes.
+		else if item > 2047 && item < 65536 {
+			// First, calculate the bytes.
+			let lead 	= (item  >> 12) 		| 0xe0;
+			let trail1 	= ((item >> 6) & 0x3f)  | 0x80;
+			let trail2 	= (item & 0x3f) 		| 0x80;
+
+			// Now, append them.
+			this.append(lead  as byte);
+			this.append(trail1 as byte);
+			this.append(trail2 as byte);
+		}
+
+		//? If this is a UTF-8 character made up of 2 bytes
+		else if item > 127 {
+			// First, calculate the bytes.
+			let lead 	= (item >> 6) | 0xc0;
+			let trail 	= (item & 0x3f) | 0x80;
+
+			// Second, append them.
+			this.append(lead  as byte);
+			this.append(trail as byte);
+		}
+
+		else {
+			this.append(item as byte);
+		}
+	}
+
+	public
 	fn append(mut this, other: string) {
-		
+		// Start at 0.
+		let mut i = 0;
+
+		//? While there are more characters to consume.
+		while i < other.length {
+			this.append(other.data[i]);
+
+			// Move forward.
+			i = i + 1;
+		}
 	}
 
 	public
@@ -81,8 +157,13 @@ impl Collection<byte> for string;
 // This is fair enough too.
 impl IndexedCollection<int32> for string {
 	public
-	fn get(this, index: int32): byte {
-		return this.data[index];
+	fn get(this, index: int32): int32 {
+		let value = this.data[index] as int32;
+
+		//? If this falls into one of the Unicode offsets...
+
+		// This is fair.
+		return value;
 	}
 
 	public

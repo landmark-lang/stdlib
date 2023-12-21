@@ -29,18 +29,16 @@ fn lmk_checkValidPointer(value: uint64): any;
 internal foreign
 fn lmk_ptr_setByteAt(ptr: mut any, i: int32, value: byte);
 
+internal foreign
+fn lmk_object_alloc(size: int32, typecode: int32): any;
+
+internal foreign
+fn lmk_object_dealloc(object: any);
+
 internal
 base __LmkPointer;
 
 impl __LmkPointer for Ref {
-	public
-	fn mutate(mut this) {
-		// First, dereference this pointer.
-		let value = this.unwrap();
-
-		// After dereferencing this pointer
-	}
-
 	public
 	fn unwrap(this): any {
 		// First, cast this to an any type.
@@ -58,4 +56,26 @@ impl __LmkPointer for Ref {
 		// Return this value as the designated type.		
 		return value as T;
 	}
+}
+
+impl From<any> for Ref {
+	fn from(value: any): Self {
+		return value as Self;
+	}
+}
+
+fn new<type T !=(any, ByteArray, NumberType, boolean, Ref)>(): Ref<T> {
+	// Get the info for this type.
+	let size = sizeof(T);
+	let typecode = typeof(T);
+
+	// Allocate chunk of memory.
+	let allocd = lmk_object_alloc(size, typecode);
+
+	// Return this.
+	return allocd as Ref<T>;
+}
+
+fn delete(chunk: any) {
+	lmk_object_dealloc(chunk);
 }
