@@ -90,7 +90,7 @@ impl __LmkString for string {
 	exclusive
 	fn copyRange(mut this, start: int32, end: int32, other: string) {
 		// Calculate the length of this string.
-		let len = end - start;
+		let len = end - start + 1;
 
 		//? If this is out of bounds...
 		if len > other.length {
@@ -103,7 +103,7 @@ impl __LmkString for string {
 		}
 
 		// Copy the values of this string into you.
-		lmk_ptr_setValueAtOffset(mut this.data as any, start, len, other.data as any, false);
+		lmk_ptr_copyChunk(mut this.data as any, start, len, other.data as any, false);
 
 		// Update the length.
 		this.length = len;
@@ -204,36 +204,29 @@ impl __LmkString for string {
 
 	public
 	fn substring(this, start: int32): string {
-		return this.substring(start, this.length - 1);
+		return this.substring(start, this.length - start);
 	}
 
 	public
-	fn substring(this, start: int32, end: int32): string {
+	fn substring(this, start: int32, len: int32): string {
+		let end = start + len - 1;
+
 		//? If this is out of bounds... 
 		if start >= this.length || end >= this.length {
-			let mut err = "The substring range is out of bounds.\nStart: ";
+			let mut err = "The substring range is out of bounds. Start is ";
 			err.append(start as string);
-			err.append("\nEnd: ");
+			err.append(", end is ");
 			err.append(end as string);
-			err.append("\nLength: ");
+			err.append(" and length is ");
 			err.append(this.length as string);
 			panic(err);
 		}
 
-		//?
-		let mut value = string(end - start);
+		//? The value we copy.
+		let mut value = string(len);
 
-		//? 
-		let mut i = start;
-
-		//? While this is fair here.
-		while i <= end {
-			// Push this on top
-			value.append(this[i]);
-
-			// Move forward.
-			i = i + 1;
-		}
+		// This is fair.
+		value.copyRange(start, end, this);
 
 		// This is fair.
 		return value;
@@ -283,17 +276,8 @@ impl __LmkString for string {
 			}
 		}
 
-		// The final length of the new string.
-		let length = shaved + 1;
-
-		// Build a string that is of this size specifically.
-		let mut value = string(length);
-
-		// Now, copy the range of values we found.
-		value.copyRange(0, shaved, this);
-
 		// Return this string we have built.
-		return value;
+		return this.substring(0, shaved + 1);
 	}
 
 	public

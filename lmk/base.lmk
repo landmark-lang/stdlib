@@ -169,19 +169,14 @@ fn lmk_runtime_panic(error: ByteArray);
 internal foreign
 fn lmk_exit(status: int32);
 
-fn exit(status: int32) {
-	lmk_exit(status);
-}
-
-fn panic(error: string) {
-    lmk_runtime_panic(error.toCString());
-}
-
 internal foreign
 fn lmk_ptr_readPointer(ptr: any, offset: int32): any;
 
 internal foreign
 fn lmk_ptr_writePointer(ptr: mut any, offset: int32, value: any);
+
+internal foreign
+fn lmk_ptr_copyChunk(ptr: mut any, offset: int32, size: int32, value: any, notSafe: boolean);
 
 foreign
 fn lmk_ptrlen(ptr: ByteArray): int32;
@@ -189,4 +184,12 @@ fn lmk_ptrlen(ptr: ByteArray): int32;
 internal export
 fn lmk_str_new(seq: ByteArray, size: int32): string {
 	return string(seq, size);
+}
+
+fn exit(status: int32) {
+	lmk_exit(status);
+}
+
+fn panic(error: string) {
+    lmk_runtime_panic(error.toCString());
 }
