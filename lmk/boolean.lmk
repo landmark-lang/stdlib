@@ -5,3 +5,13 @@ impl __LmkBoolean for boolean {
     public
     Self() => false;
 }
+
+impl From<boolean> for string {
+    fn from(value: boolean): string {
+        if value {
+            return "true";
+        }
+
+        return "false";
+    }
+}

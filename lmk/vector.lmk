@@ -28,15 +28,33 @@ impl __LmkVector for Vector {
 
 	public
 	Self(capacity: int32) {
-		let computed = sizeof(T) * capacity;
+		let mut computed = sizeof(T) * capacity;
 		this.length =  0;
-		this.capacity = capacity;
+
+		//? If this is not an appropriately sized list.
+		if capacity < 1 {
+			computed = sizeof(T) * 1;
+			this.capacity = 1;
+		}
+
+		//? If Allocate the right capacity.
+		else {
+			this.capacity = capacity;
+		}
+
+		// Allocate this one.s
 		this.data = lmk_chunk_alloc(computed);
 	}
 
 	internal exclusive
 	Self(value: any, length: int32) {
-		let computed = sizeof(T) * length;
+		let mut computed = sizeof(T) * length;
+
+		//? If this is not a proper size.
+		if length < 1 {
+			computed  = sizeof(T) * 1;
+		}
+
 		this.length =  length;
 		this.capacity = length;
 		this.data = lmk_chunk_alloc(computed);

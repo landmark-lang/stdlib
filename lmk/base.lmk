@@ -66,7 +66,7 @@ class tuple;
 */
 base NumberType;
 
-class Vector<type T !=(any)>;
+class Vector<type T>;
 
 class KeyPair<type K, type V> {
 	public
@@ -167,24 +167,10 @@ internal foreign
 fn lmk_runtime_panic(error: ByteArray);
 
 internal foreign
-fn lmk_upRefs(value: any);
-
-internal foreign
-fn lmk_downRefs(value: any);
-
-internal foreign
 fn lmk_exit(status: int32);
 
 fn exit(status: int32) {
 	lmk_exit(status);
-}
-
-fn down(value: any) {
-    lmk_downRefs(value);
-}
-
-fn up(value: any) {
-    lmk_upRefs(value);
 }
 
 fn panic(error: string) {

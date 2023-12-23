@@ -45,6 +45,29 @@ impl Assignable<int32> for int32 {
 impl From<int32> for string {
     exclusive
     fn from(value: int32): string {
-        return "int32";
+        let mut str = "";
+        let mut current = value;
+
+        // Base... 37?
+        let map = "0123456789";
+
+        //? If this is less than 0.
+        if current < 0 {
+            str.append('-');
+            current = -current; // This is fair enough.	
+        }
+
+        // This is fair enough.
+        if (current / 10) > 0 {
+            str.append((current / 10) as string);
+            str.append(map[current % 10]);
+        }
+
+        else {
+            // Push this single character to the top of the pack
+            str.append(map[current % 10]);
+        }
+
+        return str;
     }
 }
