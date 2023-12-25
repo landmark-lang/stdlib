@@ -109,6 +109,30 @@ impl __LmkString for string {
 		this.length = len;
 	}
 
+	exclusive
+	fn equalRange(this, start: int32, length: int32, other: string): boolean {
+		//? If they do not start with the same character...
+		if this[start] != other[0] || (start + length) > this.length || length > other.length {
+			return false;
+		}
+
+		let mut i = 0;
+		let mut j = start;
+
+		//? While we are still in the loop...
+		while i < length {
+			if this[j] != other[i]
+				return false; 
+
+			// Increment the value of i by 1.
+			i = i + 1;
+			j = j + 1;
+		}
+
+		// Then we can return true.
+		return true;
+	}
+
 	public
 	fn isWhitespace(ch: int32): boolean {
 		return ch == 32 || (ch > 8 && ch < 14);
@@ -290,6 +314,152 @@ impl __LmkString for string {
 	}
 
 	public
+	fn equals(this, other: string): boolean {
+		//? Right off the bat, if the do not have equal lengths...
+		if this.length != other.length
+			return false;
+
+		// Return true if the value in the other string is equal that in the other one.
+		return this.equalRange(0, this.length, other);
+	}
+
+	public
+	fn isEmpty(this): boolean {
+		return this.length == 0;
+	}
+
+	public
+	fn isNotEmpty(this): boolean {
+		return this.length > 0;
+	}
+
+	public
+	fn replace(this, needle: string, replacement: string): string {
+		// Start with this.
+		let mut value: string = string();
+
+		//? We can now go on.
+		let mut i = 0;
+		let mut found = false;
+
+		//? While we are still in the loop...
+		while i < this.length {
+			if !found && this.equalRange(i, needle.length, needle) {
+				// Append the replacement.
+				value.append(replacement);
+
+				// Increment it by the length of the replacement.
+				i = i + needle.length;
+
+				// We found it.
+				found = true;
+			}
+
+			else {
+				// Else, we can append this one.
+				value.append(this[i]);
+
+				// Increment the value of i by 1.
+				i = i + 1;
+			}
+		}
+
+		// Return this one.
+		return value;
+	}
+
+	public
+	fn replaceAll(this, needle: string, replacement: string): string {
+		// Start with this.
+		let mut value: string = string();
+
+		//? We can now go on.
+		let mut i = 0;
+
+		//? While we are still in the loop...
+		while i < this.length {
+			if this.equalRange(i, needle.length, needle) {
+				// Append the replacement.
+				value.append(replacement);
+
+				// Increment it by the length of the replacement.
+				i = i + needle.length;
+			}
+
+			else {
+				// Else, we can append this one.
+				value.append(this[i]);
+
+				// Increment the value of i by 1.
+				i = i + 1;
+			}
+		}
+
+		// Return this one.
+		return value;
+	}
+
+	public
+	fn remove(this, needle: string): string {
+		// Start with this.
+		let mut value: string = string();
+
+		//? We can now go on.
+		let mut i = 0;
+		let mut found = false;
+
+		//? While we are still in the loop...
+		while i < this.length {
+			if !found && this.equalRange(i, needle.length, needle) {
+				// Increment it by the length of the replacement.
+				i = i + needle.length;
+
+				// Now we found it.
+				found = true;
+			}
+
+			else {
+				// Else, we can append this one.
+				value.append(this[i]);
+
+				// Increment the value of i by 1.
+				i = i + 1;
+			}
+		}
+
+		// Return this one.
+		return value;
+	}
+
+	public
+	fn removeAll(this, needle: string): string {
+		// Start with this.
+		let mut value: string = string();
+
+		//? We can now go on.
+		let mut i = 0;
+
+		//? While we are still in the loop...
+		while i < this.length {
+			if this.equalRange(i, needle.length, needle) {
+				// Increment it by the length of the replacement.
+				i = i + needle.length;
+			}
+
+			else {
+				// Else, we can append this one.
+				value.append(this[i]);
+
+				// Increment the value of i by 1.
+				i = i + 1;
+			}
+		}
+
+		// Return this one.
+		return value;
+	}
+
+	public
 	fn format(mut this, args: Vector<any>) {
 		// Should do the string formatting
 	}
@@ -306,7 +476,7 @@ impl IndexedCollection<int32> for string {
 		if index >= this.length {
 			let mut err = "Unable to read through this string because the index ";
 			err.append(index as string);
-			err.append("is out of bounds since the length of this string is ");
+			err.append(" is out of bounds since the length of this string is ");
 			err.append(this.length as string);
 			panic(err);
 		}
