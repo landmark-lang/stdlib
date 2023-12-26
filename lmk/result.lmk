@@ -1,18 +1,34 @@
 enum ErrorKind {
 	UndefinedBehavior,
+	RuntimeError,
+	FilesystemError,
+
+	fn getName(this): string {
+		if this == Self::RuntimeError {
+			return "Undefined Behaviour";
+		}
+
+		else if this == Self::FilesystemError {
+			return "Filesystem Error";
+		}
+
+		else {
+			return "Undefined Behaviour";
+		}
+	}
 }
 
 class Error {
-	public
+	exclusive
 	code: int32;
 
-	public
+	exclusive
 	report: string;
 
-	public
+	exclusive
 	kind: ErrorKind;
 
-	public
+	exclusive
 	name: string;
 
 	Self(code: int32, kind: ErrorKind, report: string, name: string) {
@@ -39,23 +55,60 @@ class Error {
 	Self() {
 		Self("An unknown error has occurred");
 	}
+
+	public
+	fn getName(this): string {
+		return this.name;
+	}
+
+	public
+	fn getCode(this): int32 {
+		return this.code;
+	}
+
+	public
+	fn getKind(this): ErrorKind {
+		return this.kind;
+	}
+
+	public
+	fn getReport(this): string {
+		return this.report;
+	}
 }
 
 class Result<type T> {
-	public
-	failed: boolean;
-
-	public
+	exclusive
 	value: T;
 
-	public
-	error: Nullable<Error>;
+	exclusive
+	error: Optional<Error>;
 
 	// This is fair enough.
 	Self(value: T) {
 		this.value = value;
-		this.failed = false;
-		this.error = Nullable<Error>();
+		this.error = Optional<Error>();
+	}
+
+	public
+	fn setError(mut this, error: Error) {
+		// Update the error inside here.
+		this.error.update(error);
+	}
+
+	public
+	fn isError(this): boolean {
+		return this.error.isSome();
+	}
+
+	public
+	fn getValue(this): T {
+		return this.value;
+	}
+
+	public
+	fn getError(this): Optional<Error> {
+		return this.error;
 	}
 }
 

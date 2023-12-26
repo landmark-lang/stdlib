@@ -1,9 +1,51 @@
 internal
 base __LmkNullable;
 
-impl __LmkNullable for Nullable {
+impl __LmkNullable for Optional {
+	exclusive
+	isUndefined: boolean;
+
+	exclusive
+	value: T;
+
 	public
 	Self() {
-		
+		this.isUndefined = true;
+	}
+
+	public
+	fn update(mut this, value: T) {
+		// First, this is no longer undefined.
+		this.isUndefined = false;
+
+		// What we typically want to do is keep persistent references to this value by creating a new allocation 
+		// and storing the value from the other one into here. But for now, let's just keep things simple.
+		this.value = value;
+	}
+
+	public
+	fn unwrap(mut this): T {
+		//? If this is not defined.
+		if this.isUndefined {
+			panic("Attempted to dereference a null Option type.");
+		}
+
+		// Since this is defined...
+		return this.value;
+	}
+
+	public
+	fn isNone(this): boolean {
+		return this.isUndefined;
+	}
+
+	public
+	fn isSome(this): boolean {
+		return !this.isUndefined;
+	}
+
+	public
+	fn clear(mut this) {
+		this.isUndefined = true;
 	}
 }

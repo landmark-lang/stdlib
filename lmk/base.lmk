@@ -145,7 +145,7 @@ base Droppable {
     fn drop(this);
 }
 
-class Nullable<type T>;
+class Optional<type T>;
 
 // Now it is time to do this.
 impl NumberType for byte;

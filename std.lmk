@@ -22,7 +22,13 @@ import "std:lmk/strings";
 import "std:lmk/reflect";
 import "std:lmk/result";
 
+
+// For console input and output
+import "std:sys/console";
+
 // For system level stuff
+import "std:fs/file";
+import "std:fs/dir";
 import "std:sys/env";
 
 // For collections that users might need to impl for the most bit...
@@ -31,6 +37,3 @@ import "std:collection/map/base";
 // For concurrent programming
 import "std:task/runnable";
 import "std:task/event";
-
-// For console input and output
-import "std:io/console";
