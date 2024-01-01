@@ -24,12 +24,12 @@ class any;
 class boolean;
 
 class byte;
-class intptr;
+class int;
 class int16;
 class int32;
 class int64;
 class int128;
-class uintptr;
+class uint;
 class uint16;
 class uint32;
 class uint64;
@@ -149,12 +149,12 @@ class Optional<type T>;
 
 // Now it is time to do this.
 impl NumberType for byte;
-impl NumberType for intptr;
+impl NumberType for int;
 impl NumberType for int16;
 impl NumberType for int32;
 impl NumberType for int64;
 impl NumberType for int128;
-impl NumberType for uintptr;
+impl NumberType for uint;
 impl NumberType for uint16;
 impl NumberType for uint32;
 impl NumberType for uint64;
