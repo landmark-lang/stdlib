@@ -23,6 +23,12 @@ class any;
 */
 class boolean;
 
+/**
+ A type that is kind of used to automatically pass the lifetime of the enclosing function inside of it. Useful when we are trying to pass a lifetime to a given allocator to 
+ allow the runtime keep automatic track of allocated memory. This is how we enforce memory safety.
+*/
+class Lifetime;
+
 class byte;
 class int;
 class int16;

@@ -150,7 +150,6 @@ impl Assignable for Vector {
     fn assignMultiply(mut this, other: T) {}
 }
 
-/*
 impl Iterable for Vector {
 	exclusive
 	cursor: int32;
@@ -254,4 +253,3 @@ impl Reducible for Vector {
 
 	}
 }
-*/
