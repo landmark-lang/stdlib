@@ -17,6 +17,12 @@ class Ref<type T>;
 class any;
 
 /**
+ * The class used by the standard library to create and implement all of the expected behavior of memory alocation.
+ * Including string literals.
+ */
+class ByteArray;
+
+/**
  This is the class that represents the boolean type in Landmark. It is worth noting that this type is the logical
  foundation that stores data in one of two states: true or false. Hmm-kay, maybe that was not worth noting. Just
  remember this keeps truthy or falsy values.
@@ -27,10 +33,10 @@ class boolean;
  A type that is kind of used to automatically pass the lifetime of the enclosing function inside of it. Useful when we are trying to pass a lifetime to a given allocator to 
  allow the runtime keep automatic track of allocated memory. This is how we enforce memory safety.
 */
-class Lifetime;
+final class Lifetime;
 
-class byte;
 class int;
+class byte;
 class int16;
 class int32;
 class int64;
@@ -46,12 +52,6 @@ class float64;
 class float128;
 
 /**
- * The class used by the standard library to create and implement all of the expected behavior of memory alocation.
- * Including string literals.
- */
-class ByteArray;
-
-/**
  A string
 */
 class string;
@@ -65,14 +65,28 @@ enum LmkSymbolType {
 */
 class LmkSymbol;
 
+/**
+ * Used to represent a tuple at the foundational level.
+ */
+final
 class tuple;
 
 /**
 * A base that all number types are meant to inherit from.
 */
+internal
 base NumberType;
 
-class Vector<type T>;
+/**
+ * A base class that all reference types must inherit from.
+ */
+internal
+base ReferenceType;
+
+/**
+ * A class that 
+ */
+class Vector<type T !=(ReferenceType)>;
 
 class KeyPair<type K, type V> {
 	public
@@ -85,13 +99,13 @@ class KeyPair<type K, type V> {
 class HashTable<type V>;
 
 /**
- Values returned by `async` functions.
-*/
+ *
+ */
 class Runnable<type T>;
 
 /**
- Values returned by `async**` functions
-*/
+ * 
+ */
 class Stream<type T>;
 
 
@@ -103,7 +117,6 @@ class Stream<type T>;
  instead of the Box type itself. The Box type is a base that does not need to implement any special features so
  it exactly does not.
 */
-
 base Box<type T>;
 
 /**
@@ -112,32 +125,32 @@ base Box<type T>;
 */
 
 base Assignable<type T> {
-    classified
+    exclusive
     fn assignAdd(mut this, other: T) {
         panic("Not implemented by this type.");
     }
 
-    classified
+    exclusive
     fn assignSubtract(mut this, other: T) {
         panic("Not implemented by this type.");
     }
 
-    classified
+    exclusive
     fn assignRemainder(mut this, other: T) {
         panic("Not implemented by this type.");
     }
 
-    classified
+    exclusive
     fn assignDivide(mut this, other: T) {
         panic("Not implemented by this type.");
     }
 
-    classified
+    exclusive
     fn assignMultiply(mut this, other: T) {
         panic("Not implemented by this type.");
     }
 
-    classified
+    exclusive
     fn assignInline(mut this, other: T) {
         panic("Not implemented by this type.");
     }
@@ -150,8 +163,6 @@ base From<type T> {
 base Droppable {
     fn drop(this);
 }
-
-class Optional<type T>;
 
 // Now it is time to do this.
 impl NumberType for byte;
@@ -168,6 +179,11 @@ impl NumberType for uint128;
 impl NumberType for float32;
 impl NumberType for float64;
 impl NumberType for float128;
+
+// For the implementation of reference types.
+impl ReferenceType for any;
+impl ReferenceType for ByteArray;
+impl ReferenceType for Ref;
 
 internal foreign
 fn lmk_runtime_panic(error: ByteArray);
