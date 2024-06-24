@@ -1,6 +1,7 @@
 /**
 * This is fair enough in the and it represents the default type in Landmark.
 */
+final
 class fn;
 
 /**
@@ -8,18 +9,20 @@ class fn;
   the value object of any given variable is stored. Therefore, it is typically a heap reference and not a stack
   reference.
  */
-class Ref<type T>;
+class Ref<type T !=(ReferenceType)>;
 
 /**
 * The foundational class that can be used to represent any object type. It is worth noting that this cannot be used to
 * reprsent scalar types like functions, enums, and so on.
 */
+final
 class any;
 
 /**
  * The class used by the standard library to create and implement all of the expected behavior of memory alocation.
  * Including string literals.
  */
+final
 class ByteArray;
 
 /**
