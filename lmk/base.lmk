@@ -13,13 +13,13 @@ class Ref<type T !=(ReferenceType)>;
 
 /**
 * The foundational class that can be used to represent any object type. It is worth noting that this cannot be used to
-* reprsent scalar types like functions, enums, and so on.
+* represent scalar types like functions, enums, and so on.
 */
 final
 class any;
 
 /**
- * The class used by the standard library to create and implement all of the expected behavior of memory alocation.
+ * The class used by the standard library to create and implement all of the expected behavior of memory allocation.
  * Including string literals.
  */
 final
