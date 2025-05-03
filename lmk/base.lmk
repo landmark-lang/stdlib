@@ -26,6 +26,12 @@ final
 class ByteArray;
 
 /**
+ * Specialty data type used to signify that this function never returns. Essentially, it is 
+ */
+final
+class Never;
+
+/**
  This is the class that represents the boolean type in Landmark. It is worth noting that this type is the logical
  foundation that stores data in one of two states: true or false. Hmm-kay, maybe that was not worth noting. Just
  remember this keeps truthy or falsy values.
@@ -44,6 +50,7 @@ class int16;
 class int32;
 class int64;
 class int128;
+
 class uint;
 class uint16;
 class uint32;
@@ -187,6 +194,7 @@ impl NumberType for float128;
 impl ReferenceType for any;
 impl ReferenceType for ByteArray;
 impl ReferenceType for Ref;
+impl ReferenceType for Lifetime;
 
 internal foreign
 fn lmk_runtime_panic(error: ByteArray);
@@ -211,10 +219,10 @@ fn lmk_str_new(seq: ByteArray, size: int32): string {
 	return string(seq, size);
 }
 
-fn exit(status: int32) {
+fn exit(status: int32): Never {
 	lmk_exit(status);
 }
 
-fn panic(error: string) {
+fn panic(error: string): Never {
     lmk_runtime_panic(error.toCString());
 }

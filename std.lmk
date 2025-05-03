@@ -1,5 +1,7 @@
 // For the normal type system and its functionality
 import "std:lmk/base";
+import "std:lmk/tuple";
+import "std:lmk/function";
 
 // To set the stage for all collections.
 import "std:lmk/collection";
