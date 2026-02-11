@@ -3,10 +3,11 @@ base __LmkCharacter;
 
 impl __LmkCharacter for byte {
     // The default value for a character is 0.
-    public Self() => 0 as byte;
+    public
+    fn new(): Self => 0 as byte;
 }
 
-impl Assignable<int32> for byte {
+impl Assignable[int32] for byte {
     classified
     fn assignAdd(mut this, other: int32) {
         this = (this + other) as byte;

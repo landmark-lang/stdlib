@@ -16,72 +16,75 @@ impl __LmkString for string {
 	data: ByteArray;
 
     // The default value for a string is an empty string literal.
-    public Self() => "";
+    public
+	fn new(): Self => "";
 
 	// This is private.
 	internal
-	public Self(seq: ByteArray, size: int32) {
+	fn new(seq: ByteArray, size: int32) {
 		// Set the length and capacity.
-		this.length = size;
+		let mut self = Self{};
+		self.length = size;
 
 		//? If this size specified is not valid...
 		if size < 1 { // Give it a size preference of our own.
-			this.data = ByteArray::new(2);
-			this.capacity = 2;
+			self.data = ByteArray::new(2);
+			self.capacity = 2;
 		}
 
 		//? Else... you can use it like that.
 		else {
-			this.data = ByteArray::new(size);
-			this.capacity = size;
+			self.data = ByteArray::new(size);
+			self.capacity = size;
 		}
 
 		// Copy it over
-		lmk_ptr_setValueAtOffset(mut this.data as any, 0, size, seq as any, false);
+		lmk_ptr_setValueAtOffset(mut self.data as any, 0, size, seq as any, false);
+		return self;
 	}
 
 	public
-	Self(seq: ByteArray) {
-		Self(seq, true);
+	fn new(seq: ByteArray): Self {
+		return new(seq, true);
 	}
 
 	public
-	Self(seq: ByteArray, safe: boolean) {
-		//? If this is safe... 
-		if safe {
-			this.capacity = seq.size();
-		}	
-
-		//? If this is not safe...
-		else	{
-			this.capacity = lmk_ptrlen(seq);
-		}
-
-		// This is fair enough.
-		this.length = this.capacity;
+	fn new(seq: ByteArray, safe: boolean): Self {
 		
-		// Create the memory for this one.
-		let mut raw = lmk_chunk_alloc(this.capacity);
-		this.data = raw as ByteArray;
+		let mut self = Self{};
+		
+		if safe {
+			self.capacity = seq.size();
+		} else {
+			self.capacity = lmk_ptrlen(seq);
+		}
 
-		// Copy it over
-		lmk_ptr_setValueAtOffset(mut raw, 0, this.length, seq as any, false);
+		self.length = self.capacity;
+		
+		let mut raw = lmk_chunk_alloc(self.capacity);
+		self.data = raw as ByteArray;
+		lmk_ptr_setValueAtOffset(mut raw, 0, self.length, seq as any, false);
+
+		return self;
 	}
 
 	exclusive
-	Self(size: int32) {
-		this.length = 0;
+	fn new(size: int32): Self {
+		let mut self = Self{};
+		self.length = 0;
 
 		//? If this has no size...
 		if size < 1 {
-			this.data = ByteArray::new(2);
-			this.capacity = 2;
+			self.data = ByteArray::new(2);
+			self.capacity = 2;
 		}
 
 		else {
-			this.capacity = size;
-			this.data = ByteArray::new(size);
+			self.capacity = size;
+			self.data = ByteArray::new(size);
 		}
+
+		return self;
 	}
 
 	/**
@@ -258,22 +261,17 @@ impl __LmkString for string {
 
 	public
 	fn trimL(this): string {
-		let mut shaved = 0; // The number of charcters we have shaved of the top of this string.
+		let mut shaved = 0;
 
-		// While this is still going on.
 		while shaved < this.length {
-			// Get the current character.
 			let current = this[shaved];
 
-			// If this is a whitespace character...
 			if string::isWhitespace(current) {
-				shaved = shaved + 1; // Increase the number of shaved characters by 1.
+				shaved = shaved + 1;
 			}
 
-			//? If this is not a whitespace character... you can leave now.
-			else {
+			else 
 				break;
-			}
 		}
 
 		// The final length of the new string.
@@ -306,10 +304,8 @@ impl __LmkString for string {
 
 	public
 	fn trim(this): string {
-		// First, trim the left.
 		let first = this.trimR();
 
-		// Now, return what we get when we trim the other guy.
 		return  first.trimL();
 	}
 
@@ -460,17 +456,17 @@ impl __LmkString for string {
 	}
 
 	public
-	fn format(mut this, args: Vector<any>) {
+	fn format(mut this, args: Vector[any]) {
 		// Should do the string formatting
 	}
 }
 
 
 // This is fair enough
-impl Collection<byte> for string;
+impl Collection[byte] for string;
 
 // This is fair enough too.
-impl IndexedCollection<int32> for string {
+impl IndexedCollection[int32] for string {
 	public
 	fn get(this, index: int32): int32 {
 		if index >= this.length {

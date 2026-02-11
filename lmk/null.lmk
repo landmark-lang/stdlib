@@ -9,8 +9,10 @@ impl __LmkNullable for Optional {
 	value: T;
 
 	public
-	Self() {
-		this.isUndefined = true;
+	fn new(): Self {
+		return Self{
+			isUndefined: true,
+		};
 	}
 
 	public

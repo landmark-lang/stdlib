@@ -5,7 +5,7 @@ enum ErrorKind {
 
 	fn getName(this): string {
 		if this == Self::RuntimeError {
-			return "Undefined Behaviour";
+			return "Undefined Behavior";
 		}
 
 		else if this == Self::FilesystemError {
@@ -13,7 +13,7 @@ enum ErrorKind {
 		}
 
 		else {
-			return "Undefined Behaviour";
+			return "Undefined Behavior";
 		}
 	}
 }
@@ -31,29 +31,29 @@ class Error {
 	exclusive
 	name: string;
 
-	Self(code: int32, kind: ErrorKind, report: string, name: string) {
-		this.kind = kind;
-		this.code = code;
-		this.report = report;
-		this.name = name;
+	fn new(code: int32, kind: ErrorKind, report: string, name: string) {
+		return Self{
+			code: code,
+			kind: kind,
+			report: report,
+			name: name,
+		};
 	}
 
-	Self(kind: ErrorKind, report: string, name: string) {
-		// First set the few of them.
-		Self(0, kind, report, name);
+	fn new(kind: ErrorKind, report: string, name: string) {
+		return new(0, kind, report, name);
 	}
 
-	Self(report: string, name: string) {
-		// Just invoke the other dude.
-		Self(ErrorKind::UndefinedBehavior, report, name);
+	fn new(report: string, name: string) {
+		return new(ErrorKind::UndefinedBehavior, report, name);
 	}
 
-	Self(report: string) {
-		Self(report, "Undefined Behaviour");
+	fn new(report: string) {
+		return new(report, "Undefined Behavior");
 	}
 
-	Self() {
-		Self("An unknown error has occurred");
+	fn new() {
+		return new("An unknown error has occurred");
 	}
 
 	public
@@ -77,17 +77,19 @@ class Error {
 	}
 }
 
-class Result<type T> {
+class Result[type T] {
 	exclusive
 	value: T;
 
 	exclusive
-	error: Optional<Error>;
+	error: Optional[Error];
 
 	// This is fair enough.
-	Self(value: T) {
-		this.value = value;
-		this.error = Optional<Error>();
+	fn new(value: T) {
+		return Self{
+			value: value,
+			error: Optional[Error]::new(),
+		};
 	}
 
 	public
@@ -107,14 +109,13 @@ class Result<type T> {
 	}
 
 	public
-	fn getError(this): Optional<Error> {
+	fn getError(this): Optional[Error] {
 		return this.error;
 	}
 }
 
 fn panic(err: Error) {
 	// TODO: Build an appropriate report for this one.
-	
 }
 
 impl Box for Result;

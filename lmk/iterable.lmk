@@ -1,4 +1,4 @@
-base Iterable<type T> {
+base Iterable[type T] {
 	public fn last(this): T;
 	public fn first(this): T;
 	public fn next(this): T;

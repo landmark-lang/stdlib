@@ -22,45 +22,47 @@ impl __LmkVector for Vector {
 	capacity: int32;
 
 	public
-	Self() {
-		Self(4);
+	fn new(): Self {
+		return Self::new(4);
 	}
 
 	public
-	Self(capacity: int32) {
+	fn new(capacity: int32): Self {
 		let mut computed = sizeof(T) * capacity;
-		this.length =  0;
+		let mut self = Self{};
+		self.length =  0;
 
 		//? If this is not an appropriately sized list.
 		if capacity < 1 {
 			computed = sizeof(T) * 1;
-			this.capacity = 1;
+			self.capacity = 1;
 		}
 
 		//? If Allocate the right capacity.
 		else {
-			this.capacity = capacity;
+			self.capacity = capacity;
 		}
 
 		// Allocate this one.s
-		this.data = lmk_chunk_alloc(computed);
+		self.data = lmk_chunk_alloc(computed);
+		return self;
 	}
 
 	internal exclusive
-	Self(value: any, length: int32) {
+	fn new(value: any, length: int32): Self {
+		let mut self = Self{};
 		let mut computed = sizeof(T) * length;
 
-		//? If this is not a proper size.
 		if length < 1 {
 			computed  = sizeof(T) * 1;
 		}
 
-		this.length =  length;
-		this.capacity = length;
-		this.data = lmk_chunk_alloc(computed);
+		self.length =  length;
+		self.capacity = length;
+		self.data = lmk_chunk_alloc(computed);
 
-		// Initialie this as is.
-		lmk_ptr_setValueAtOffset(mut this.data, 0, length * sizeof(T), value, true);
+		lmk_ptr_setValueAtOffset(mut self.data, 0, length * sizeof(T), value, true);
+		return self;
 	}
 
 	public
@@ -92,13 +94,13 @@ impl __LmkVector for Vector {
 
 	internal
 	fn __new_vector(value: any, length: int32): Self {
-		return Self(value, length);
+		return new(value, length);
 	}
 }
 
 impl Collection for Vector;
 
-impl IndexedCollection<int32> for Vector {
+impl IndexedCollection[int32] for Vector {
 	public
 	fn get(this, index: int32): T {
 		//? If this is out of bounds.

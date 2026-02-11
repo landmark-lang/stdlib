@@ -1,5 +1,5 @@
 
-base IndexedCollection<type K> {
+base IndexedCollection[type K] {
 	public
 	fn get(this, key: K);
 
@@ -10,13 +10,25 @@ base IndexedCollection<type K> {
 	fn size(this): int32;
 }
 
-base Collection<type T>;
+base Collection[type T] {
+	public
+	fn add(mut this, value: T);
 
-base Sortable<type T> {
+	public
+	fn remove(mut this, value: T);
+
+	public
+	fn contains(this, value: T): boolean;
+
+	public
+	fn size(this): int32;
+}
+
+base Sortable[type T] {
 	fn sort(mut this, predicate: fn(T, T) => boolean);
 }
 
-base Sliceable<type T> {
+base Sliceable[type T] {
 	public
 	fn slice(this, start: int32): Ref;
 
@@ -24,10 +36,10 @@ base Sliceable<type T> {
 	fn slice(this, start: int32, end: int32): tuple(Ref, Ref);
 
 	public
-	fn window(this, start: int32, end: int32);
+	fn window(this, start: int32, end: int32): Ref;
 }
 
-base Reducible<type T> {
+base Reducible[type T] {
 	public
-	fn reduce(this, predicate: fn(T, T) => T): T;
+	fn reduce(this, start: T, predicate: fn(T, T) => T): T;
 }

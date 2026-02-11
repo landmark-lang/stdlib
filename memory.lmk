@@ -58,22 +58,22 @@ impl __LmkPointer for Ref {
 	}
 }
 
-impl From<any> for Ref {
+impl From[any] for Ref {
 	fn from(value: any): Self {
 		return value as Self;
 	}
 }
 
-fn new<type T !=(any, ByteArray, NumberType, boolean, Ref)>(): Ref<T> {
+fn new[type T != ReferenceType](): Ref[T] {
 	// Get the info for this type.
-	let size = sizeof(T);
-	let typecode = typeof(T);
+	let size = sizeof T;
+	let typecode = typeof T;
 
 	// Allocate chunk of memory.
 	let allocd = lmk_object_alloc(size, typecode);
 
 	// Return this.
-	return allocd as Ref<T>;
+	return allocd as Ref[T];
 }
 
 fn delete(chunk: any) {

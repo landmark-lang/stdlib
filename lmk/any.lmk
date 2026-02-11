@@ -6,7 +6,7 @@ impl __LmkByteArray for ByteArray {
 	fn new(size: int32): ByteArray {
 		let mut chunk: any;
 		
-		//? If this is not appropriatel sized...
+		//? If this is not appropriately sized...
 		if size < 1 {
 			chunk = lmk_chunk_alloc(2);
 		}
@@ -20,7 +20,7 @@ impl __LmkByteArray for ByteArray {
 	}
 }
 
-impl IndexedCollection<int32>for ByteArray {
+impl IndexedCollection[int32] for ByteArray {
 	public
 	fn get(this, key: int32): byte {
 		return lmk_ptr_getByteAt(this as any, key);

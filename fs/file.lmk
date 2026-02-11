@@ -19,7 +19,7 @@ let ERR_NOT_OPEN = 102;
 
 
 internal foreign
-fn lmk_open(path: ByteArray, flags: int32, permissions: int32, errorCode: Ref<int32>): int32;
+fn lmk_open(path: ByteArray, flags: int32, permissions: int32, errorCode: Ref[int32]): int32;
 
 internal foreign
 fn lmk_close(__fd: int32);
@@ -50,71 +50,74 @@ class File {
 	isOpen: boolean;
 
 	public
-	Self(path: string, openMode: OpenMode, canAppend: boolean, canCreate: boolean) {
-		this.path = path;
-		this.openMode = openMode;
-		this.isTemporary = false;
-		this.isOpen = false;
-		this.lock = 0;
+	fn new(path: string, openMode: OpenMode, canAppend: boolean, canCreate: boolean) {
+		let mut self = Self{};
+		self.path = path;
+		self.openMode = openMode;
+		self.isTemporary = false;
+		self.isOpen = false;
+		self.lock = 0;
 
 		// If this was opened in read mode.
 		if openMode == OpenMode::ReadWrite {
-			this.flags = 02;
+			self.flags = 02;
 		}
 
 		else if openMode == OpenMode::Write {
-			this.flags = 01;
+			self.flags = 01;
 		}
 
 		else {
-			this.flags = 00;
+			self.flags = 00;
 		}
 
 		// Next, we move on to the creation flag.
 		if canCreate
-			this.flags = this.flags | 0100;
+			self.flags = self.flags | 0100;
 
 		// Next, if we can append...
 		if canAppend
-			this.flags = this.flags | 02000;
+			self.flags = self.flags | 02000;
 
 		// Then it should truncat...
 		else 
-			this.flags = this.flags | 01000;
+			self.flags = self.flags | 01000;
+
+		return self;
 	}
 
 	public
-	Self(path: string, openMode: OpenMode, canAppend: boolean) {
-		Self(path, openMode, canAppend, false);
+	fn new(path: string, openMode: OpenMode, canAppend: boolean) {
+		return new(path, openMode, canAppend, false);
 	}
 
 	public
-	Self(path: string, openMode: OpenMode) {
-		Self(path, openMode, false);
+	fn new(path: string, openMode: OpenMode) {
+		return new(path, openMode, false);
 	}
 
 	public
-	Self(path: string) {
-		Self(path, OpenMode::ReadWrite);
+	fn new(path: string) {
+		return new(path, OpenMode::ReadWrite);
 	}
 
 	public
 	fn makeTemporary(path: string): Self {
-		let mut file = Self(path, OpenMode::ReadWrite, false, true);
+		let mut file = new(path, OpenMode::ReadWrite, false, true);
 
 		// Remember, the file is temporary.
 		file.isTemporary = true;
 		file.flags = file.flags | 4259840; // Set the flags for it to be temporary.
 
-		// Return this temporar file.
+		// Return this temporary file.
 		return file;
 	}
 
 	public
-	fn persist(mut this): Result<int32> {
+	fn persist(mut this): Result[int32] {
 		//? If this is not a temporary file...
 		if !this.isTemporary {
-			let mut result = Result<int32>(0);
+			let mut result = Result[int32]::new(0);
 			result.setError(
 				Error(
 					ERR_NOT_TEMPORARY,
@@ -131,8 +134,8 @@ class File {
 	}
 
 	public
-	fn open(mut this, sync: boolean): Result<int32> {
-		//? If we are opening this in a synchronised manner...
+	fn open(mut this, sync: boolean): Result[int32] {
+		//? If we are opening this in a synchronized manner...
 		if sync {
 			this.flags = this.flags | 04010000;
 		}
@@ -146,8 +149,8 @@ class File {
 		let path = this.path.toCString();
 		let mut errorCode = 0;
 
-		// We can move forward with openeing the file now.
-		let fd = lmk_open(path, this.flags, 0777, @errorCode);
+		// We can move forward with opening the file now.
+		let fd = lmk_open(path, this.flags, 0777, ref errorCode);
 
 		//? If this was clean....
 		if errorCode == 0 && fd > 0 {
@@ -156,7 +159,7 @@ class File {
 			this.isOpen = true; // This file is now open.
 
 			// Return a clean result.
-			return Result<int32>(fd);
+			return Result[int32]::new(fd);
 		}
 
 		//? Since this was not a successful endeavour...
@@ -165,7 +168,7 @@ class File {
 			let error = Error(errorCode, ErrorKind::FilesystemError, "Unable to open a file because we encountered an unknown error.", "Filesystem Error");
 
 			// Make the result.
-			let mut result = Result<int32>(fd);
+			let mut result = Result[int32]::new(fd);
 			
 			// Set this error for our result.
 			result.setError(error);
@@ -176,20 +179,20 @@ class File {
 	}
 
 	public
-	fn open(mut this): Result<int32> {
+	fn open(mut this): Result[int32] {
 		return this.open(true);
 	}
 
 	public
-	fn delete(this): Result<int32> {
-		return Result<int32>(0);
+	fn delete(this): Result[int32] {
+		return Result[int32]::new(0);
 	}
 
 	public
-	fn close(this): Result<int32> {
+	fn close(this): Result[int32] {
 		//? If this is not a temporary file...
 		if !this.isOpen {
-			let mut result = Result<int32>(0);
+			let mut result = Result[int32]::new(0);
 			result.setError(
 				Error(
 					ERR_NOT_OPEN,
@@ -205,6 +208,6 @@ class File {
 		lmk_close(this.fileDescriptor);
 
 		// First, we retrieve the result.
-		return Result<int32>(0);
+		return Result[int32]::new(0);
 	}
 }

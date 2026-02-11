@@ -6,7 +6,7 @@ base __LmkMap;
  */ 
 impl __LmkMap for HashTable {
 	public
-	raw: Vector<V>;
+	raw: Vector[V];
 
 	public
 	length: int32;
@@ -18,15 +18,22 @@ impl __LmkMap for HashTable {
 	size: int32;
 
 	public
-	Self(size: int32) {
+	fn new(size: int32) {
+		let mut self = Self{
+			__len: 0,
+			size: size,
+			length: 0,
+		};
+		
 		// Create the size we require...
-		this.raw = Vector<V>(size);
-		this.size = size;
+		self.raw = Vector[V](size);
+		self.size = size;
+		return self;
 	}
 
 	public
-	Self() {
-		Self(32);
+	fn new() {
+		return new(32);
 	}
 }
 
@@ -34,4 +41,4 @@ impl __LmkMap for HashTable {
 impl Collection for HashTable;
 
 // This is an indexed collection
-impl IndexedCollection<string> for HashTable;
+impl IndexedCollection[string] for HashTable;

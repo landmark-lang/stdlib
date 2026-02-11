@@ -9,7 +9,7 @@ class fn;
   the value object of any given variable is stored. Therefore, it is typically a heap reference and not a stack
   reference.
  */
-class Ref<type T !=(ReferenceType)>;
+class Ref[type T != ReferenceType];
 
 /**
 * The foundational class that can be used to represent any object type. It is worth noting that this cannot be used to
@@ -42,7 +42,7 @@ class boolean;
  A type that is kind of used to automatically pass the lifetime of the enclosing function inside of it. Useful when we are trying to pass a lifetime to a given allocator to 
  allow the runtime keep automatic track of allocated memory. This is how we enforce memory safety.
 */
-final class Lifetime;
+final class Context;
 
 class int;
 class byte;
@@ -96,9 +96,9 @@ base ReferenceType;
 /**
  * A class that 
  */
-class Vector<type T !=(ReferenceType)>;
+class Vector[type T != ReferenceType];
 
-class KeyPair<type K, type V> {
+class KeyPair[type K, type V] {
 	public
 	key: K;
 
@@ -106,17 +106,17 @@ class KeyPair<type K, type V> {
 	value: V;
 }
 
-class HashTable<type V>;
+class HashTable[type V];
 
 /**
  *
  */
-class Runnable<type T>;
+class Runnable[type T];
 
 /**
  * 
  */
-class Stream<type T>;
+class Stream[type T];
 
 
 
@@ -127,14 +127,24 @@ class Stream<type T>;
  instead of the Box type itself. The Box type is a base that does not need to implement any special features so
  it exactly does not.
 */
-base Box<type T>;
+base Box[type T] {
+    exclusive
+    fn get(this): T {
+        panic("Not implemented by this type.");
+    }
+
+    exclusive
+    fn set(mut this, value: T) {
+        panic("Not implemented by this type.");
+    }
+}
 
 /**
  This means that this type has inline assignment operators. The `+=`, `-=`, `^=`, and so on operators. These are
  the only operators that Landmark allows you to override for now and support for more can come in later.
 */
 
-base Assignable<type T> {
+base Assignable[type T] {
     exclusive
     fn assignAdd(mut this, other: T) {
         panic("Not implemented by this type.");
@@ -166,8 +176,8 @@ base Assignable<type T> {
     }
 }
 
-base From<type T> {
-    fn from(value: T);
+base From[type T] {
+    fn from(value: T): Self;
 }
 
 base Droppable {
@@ -194,7 +204,7 @@ impl NumberType for float128;
 impl ReferenceType for any;
 impl ReferenceType for ByteArray;
 impl ReferenceType for Ref;
-impl ReferenceType for Lifetime;
+impl ReferenceType for Context;
 
 internal foreign
 fn lmk_runtime_panic(error: ByteArray);
@@ -216,7 +226,7 @@ fn lmk_ptrlen(ptr: ByteArray): int32;
 
 internal export
 fn lmk_str_new(seq: ByteArray, size: int32): string {
-	return string(seq, size);
+	return string::new(seq, size);
 }
 
 fn exit(status: int32): Never {
