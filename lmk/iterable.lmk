@@ -1,8 +1,0 @@
-base Iterable[type T] {
-	public fn last(this): T;
-	public fn first(this): T;
-	public fn next(this): T;
-	public fn previous(this): T;
-	public fn reverse(this);
-	public fn forEach(this, predicate: fn(T));
-}
