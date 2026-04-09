@@ -9,3 +9,5 @@ final class byte;
 final class int;
 
 final class uint;
+
+final class boolean;

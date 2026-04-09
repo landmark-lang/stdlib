@@ -1,17 +1,17 @@
 import "std:lmk/core";
 
 base From[type T] {
-	exclusive
+	public
 	fn from(value: T): Self;
 }
 
 base Into[type T] {
-	exclusive
+	public
 	fn into(this): T;
 }
 
 base Negatable {
-	exclusive
+	public
 	fn negate(this): Self;
 }
 
@@ -88,6 +88,12 @@ base NumberType {
 }
 
 base Comparable {
-	exclusive
-	fn compare(this, other: Self): int;
+	public
+	fn greater(this, other: Self): boolean;
+
+	public
+	fn lesser(this, other: Self): boolean;
+
+	public
+	fn equals(this, other: Self): boolean;
 }
