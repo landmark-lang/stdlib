@@ -1,0 +1,93 @@
+import "std:lmk/core";
+
+base From[type T] {
+	exclusive
+	fn from(value: T): Self;
+}
+
+base Into[type T] {
+	exclusive
+	fn into(this): T;
+}
+
+base Negatable {
+	exclusive
+	fn negate(this): Self;
+}
+
+base Assignable[type T] {
+	exclusive
+	fn assignAdd(mut this, other: T): Self;
+
+	exclusive
+	fn assignSubtract(mut this, other: T): Self;
+
+	exclusive
+	fn assignMultiply(mut this, other: T): Self;
+
+	exclusive
+	fn assignDivide(mut this, other: T): Self;
+
+	exclusive
+	fn assignRemainder(mut this, other: T): Self;
+
+	exclusive
+	fn assignInline(mut this, other: T): Self;
+}
+
+base Evaluatable[type T] {
+	exclusive
+	fn add(this, other: T): Self;
+
+	exclusive
+	fn subtract(this, other: T): Self;
+
+	exclusive
+	fn multiply(this, other: T): Self;
+
+	exclusive
+	fn divide(this, other: T): Self;
+
+	exclusive
+	fn remainder(this, other: T): Self;
+}
+
+base Box[type T] {
+	exclusive
+	fn shadow(this): T;
+}
+
+base Droppable {
+	exclusive
+	fn drop(this);
+}
+
+base ReferenceType[type T != ReferenceType] {
+	public
+	fn deref(this): T;
+
+	public
+	fn getReference(value: T): Self;
+}
+
+base NumberType {
+	public
+	fn max(): Self;
+
+	public
+	fn min(): Self;
+
+	public
+	fn abs(this): Self;
+
+	public
+	fn zero(): Self;
+
+	public
+	fn one(): Self;
+}
+
+base Comparable {
+	exclusive
+	fn compare(this, other: Self): int;
+}
