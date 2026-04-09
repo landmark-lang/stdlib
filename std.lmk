@@ -2,6 +2,15 @@
 import "std:lmk/core";
 import "std:lmk/base";
 import "std:lmk/integer";
+import "std:lmk/string";
+import "std:lmk/iterable";
 import "std:lmk/collection";
 
+// For the capability to work with result opaque types, we need to import the result module.
+import "std:lmk/result";
+
 // For the part of the standard library that adds support for the context abstraction and implementation.
+
+
+// For the part of the standard library for core extensions...
+import "std:lmk/ext/string";

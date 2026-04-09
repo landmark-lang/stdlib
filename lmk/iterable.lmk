@@ -1,0 +1,13 @@
+import "std:lmk/result";
+
+base Iterable[type T] {
+	public fn getIterator(this): Iterator[T, Self];
+	public fn last(this): Optional[T];
+	public fn first(this): Optional[T];
+	public fn next(this): Optional[T];
+	public fn previous(this): Optional[T];
+	public fn reverse(this): Self;
+	public fn forEach(this, predicate: fn(T));
+}
+
+class Iterator[type T, type TIter == Iterable[T]] {	}

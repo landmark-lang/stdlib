@@ -1,0 +1,70 @@
+import "std:lmk/core";
+import "std:lmk/string";
+
+base RuntimeError {
+	// The error message associated with this runtime error.
+	public fn message(this): string;
+
+	// The stack trace associated with this runtime error.
+	public fn stackTrace(this): string;
+
+	// Our error code.
+	public fn code(this): string;
+}
+
+enum Optional[type T] {
+	Some(T),
+	None,
+
+	fn unwrap(this): T {
+		return match this {
+			Some(value) => value,
+			None => panic("Called unwrap on a None value"),
+		};
+	}
+
+	fn isNone(this): boolean {
+		return !this.isSome();
+	}
+
+	fn isSome(this): boolean {
+		return match this {
+			None => false,
+			Some(_) => true,
+		};
+	}
+}
+
+class Error {
+	exclusive
+	rawMessage: string;
+
+	exclusive
+	rawStackTrace: string;
+
+	exclusive
+	rawCode: string;
+}
+
+impl RuntimeError for Error {
+	public fn message(this): string {
+		return this.rawMessage;
+	}
+
+	public fn stackTrace(this): string {
+		return this.rawStackTrace;
+	}
+
+	public fn code(this): string {
+		return this.rawCode;
+	}
+}
+
+class Result[type T, type E == RuntimeError] {
+	exclusive
+	value: Optional[T];
+
+	exclusive
+	error: Optional[E];
+}
+

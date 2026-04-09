@@ -1,0 +1,5 @@
+import "std:lmk/base";
+import "std:lmk/core";
+import "std:lmk/collection";
+
+class string {}
