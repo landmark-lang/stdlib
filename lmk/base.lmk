@@ -62,13 +62,7 @@ base Droppable {
 	fn drop(this);
 }
 
-base ReferenceType[type T != ReferenceType] {
-	public
-	fn deref(this): T;
-
-	public
-	fn getReference(value: T): Self;
-}
+base ReferenceType;
 
 base NumberType {
 	public

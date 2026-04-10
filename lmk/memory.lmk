@@ -1,0 +1,14 @@
+import "std:lmk/core";
+import "std:lmk/base";
+
+class ByteArray;
+
+class Ref[type T != ReferenceType] {
+	public
+	fn deref(this): T {
+	}
+}
+
+impl ReferenceType for ByteArray {}
+
+impl ReferenceType for Ref {}

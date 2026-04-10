@@ -1,0 +1,16 @@
+import "std:lmk/core";
+import "std:lmk/base";
+import "std:lmk/iterable";
+import "std:lmk/collection";
+import "std:lmk/memory";
+
+class List[type T] {
+	exclusive
+	rawElements: Array[T];
+
+	exclusive
+	capacity: uint;
+
+	exclusive
+	size: int;
+}

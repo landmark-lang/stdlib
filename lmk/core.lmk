@@ -11,3 +11,5 @@ final class int;
 final class uint;
 
 final class boolean;
+
+final class any;

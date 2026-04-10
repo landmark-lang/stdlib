@@ -1,0 +1,11 @@
+import "std:lmk/core";
+import "std:lmk/base";
+import "std:lmk/memory";
+
+class Array[type T] {
+	exclusive
+	elements: any;
+
+	exclusive
+	size: uint;
+}

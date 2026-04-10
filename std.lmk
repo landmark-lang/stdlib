@@ -5,11 +5,19 @@ import "std:lmk/integer";
 import "std:lmk/string";
 import "std:lmk/iterable";
 import "std:lmk/collection";
+import "std:lmk/memory";
+import "std:lmk/env";
+import "std:lmk/array";
 
 // For the capability to work with result opaque types, we need to import the result module.
 import "std:lmk/result";
 
+
 // For the part of the standard library that adds support for the context abstraction and implementation.
+
+
+// For collections
+import "std:collection/linear";
 
 
 // For the part of the standard library for core extensions...
