@@ -16,49 +16,49 @@ base Negatable {
 }
 
 base Assignable[type T] {
-	exclusive
+	internal
 	fn assignAdd(mut this, other: T): Self;
 
-	exclusive
+	internal
 	fn assignSubtract(mut this, other: T): Self;
 
-	exclusive
+	internal
 	fn assignMultiply(mut this, other: T): Self;
 
-	exclusive
+	internal
 	fn assignDivide(mut this, other: T): Self;
 
-	exclusive
+	internal
 	fn assignRemainder(mut this, other: T): Self;
 
-	exclusive
+	internal
 	fn assignInline(mut this, other: T): Self;
 }
 
 base Evaluatable[type T] {
-	exclusive
+	internal
 	fn add(this, other: T): Self;
 
-	exclusive
+	internal
 	fn subtract(this, other: T): Self;
 
-	exclusive
+	internal
 	fn multiply(this, other: T): Self;
 
-	exclusive
+	internal
 	fn divide(this, other: T): Self;
 
-	exclusive
+	internal
 	fn remainder(this, other: T): Self;
 }
 
 base Box[type T] {
-	exclusive
+	internal
 	fn shadow(this): T;
 }
 
 base Droppable {
-	exclusive
+	internal
 	fn drop(this);
 }
 
