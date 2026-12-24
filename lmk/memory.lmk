@@ -4,11 +4,134 @@ import "std:lmk/base";
 class ByteArray;
 
 class Ref[type T != ReferenceType] {
+	exclusive
+	data: T;
+
 	public
-	fn deref(this): T {
+	fn of(value: T): Ref[T] {
+		let mut reference = new[T]();
+		reference.data = value;
+		return reference;
 	}
 }
 
 impl ReferenceType for ByteArray {}
 
-impl ReferenceType for Ref {}
+impl ReferenceType for Ref {
+	public
+	fn unwrap(this): any {
+		// First, cast this to an any type.
+		let value = this as any;
+
+		// Return this.
+		return value;
+	}
+
+	public
+	fn isNull(this): boolean {
+		// First, cast this to an any type.
+		let value = this as any;
+
+		// Check if the value is null.
+		return value == null;
+	}
+
+	public
+	fn isValid(this): boolean {
+		let value = this as any;
+		let address = lmk_getReference(value);
+		return lmk_checkValidPointer(address) != null;
+	}
+
+	public
+	fn deref(this): Option[T] {
+		// Retrieve this value as a void*.
+		let value = this.unwrap();
+
+		// Return this value as the designated type.
+		if (value == null || !this.isValid()) {
+			return None;
+		}
+
+		// Return this value as the designated type.
+		return Some(this.data);
+	}
+}
+
+
+
+/**
+	This is a function that removes all the safety abstractions from an object of any type and then returns a packed
+	array of bytes that represents its value.
+
+	Meaning if you have a Landmark object with a structure  based on its class
+	```lmk
+	class SomeClass {
+	b: byte;
+	str: string;
+	i: int32;
+
+	Self(b, str, i);
+	}
+
+	let ss = SomeClass(90, 'Hello', 28);
+	let ssRaw = lmk_getRawOf(ss); // should return [90, 'H', 'e', 'l', 'l', 'o', 28];
+	```
+ */
+internal unsafe foreign
+fn lmk_getRawOf(value: any): ByteArray;
+
+/**
+	This is a function that removes all the safety abstractions from an object of any type and then returns a pointer to
+	the memory address where its value is stored.
+
+	Meaning if you have a Landmark object with a structure  based on its class
+	```lmk
+	class SomeClass {
+	b: byte;
+	str: string;
+	i: int32;
+
+	Self(b, str, i);
+	}
+
+	let ss = SomeClass(90, 'Hello', 28);
+	let ssPtr = lmk_getReference(ss); // should return the pointer to the memory address where the value of ss is stored.
+	```
+ */
+internal unsafe foreign
+fn lmk_getReference(value: any): uint;
+
+internal foreign
+fn lmk_checkValidPointer(value: uint): any;
+
+internal foreign
+fn lmk_ptr_setByteAt(ptr: mut any, i: int32, value: byte);
+
+internal foreign
+fn lmk_object_alloc(size: int32, typecode: int32): any;
+
+internal foreign
+fn lmk_object_dealloc(object: any);
+
+impl From[any] for Ref {
+	fn from(value: any): Self {
+		return value as Self;
+	}
+}
+
+fn new[type T !=(any, ByteArray, NumberType, boolean, Ref)](): Ref[T] {
+	// Get the info for this type.
+	let size = sizeof(T);
+	let typecode = typeof(T);
+
+	// Allocate chunk of memory.
+	let allocd = lmk_object_alloc(size, typecode);
+
+	// Return this.
+	return allocd as Ref[T];
+}
+
+fn delete(chunk: any) {
+	lmk_object_dealloc(chunk);
+}

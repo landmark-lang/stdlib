@@ -46,6 +46,32 @@ class Error {
 	rawCode: string;
 }
 
+impl Error {
+	public fn new(message: string, stackTrace: string, code: string): Self {
+		return Self {
+			rawMessage: message,
+			rawStackTrace: stackTrace,
+			rawCode: code,
+		};
+	}
+
+	public fn new(message: string, code: string): Self {
+		return Self {
+			rawMessage: message,
+			rawStackTrace: "",
+			rawCode: code,
+		};
+	}
+
+	public fn from(error: RuntimeError): Self {
+		return Self {
+			rawMessage: error.message(),
+			rawStackTrace: error.stackTrace(),
+			rawCode: error.code(),
+		};
+	}
+}
+
 impl RuntimeError for Error {
 	public fn message(this): string {
 		return this.rawMessage;

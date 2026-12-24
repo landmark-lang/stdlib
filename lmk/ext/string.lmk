@@ -1,8 +1,8 @@
 import "std:lmk/string";
 import "std:lmk/iterable";
 
-// impl Iterable[byte] for string {
-// 	public fn iter(this): Iterable[byte] {
-// 		// Implementation goes here.
-// 	}
-// }
+impl Iterable[byte] for string {
+	public fn iter(this): Iterable[byte] {
+		return this;
+	}
+}
