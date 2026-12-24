@@ -2,9 +2,11 @@ import "std:lmk/core";
 import "std:lmk/integer";
 
 base IndexedCollection[type K, type V] {
+	#operator("[]")
 	public
 	fn get(this, key: K): V;
 
+	#operator("[]=")
 	public
 	fn set(mut this, key: K, value: V);
 }

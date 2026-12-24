@@ -12,9 +12,9 @@ base RuntimeError {
 	public fn code(this): string;
 }
 
-enum Optional[type T] {
-	Some(T),
+enum Option[type T] {
 	None,
+	Some(T),
 
 	fn unwrap(this): T {
 		return match this {
@@ -88,9 +88,9 @@ impl RuntimeError for Error {
 
 class Result[type T, type E == RuntimeError] {
 	exclusive
-	value: Optional[T];
+	value: Option[T];
 
 	exclusive
-	error: Optional[E];
+	error: Option[E];
 }
 

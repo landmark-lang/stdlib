@@ -3,3 +3,22 @@ import "std:lmk/core";
 import "std:lmk/collection";
 
 class string {}
+impl string {
+    #intrinsic("bytes")
+    public fn bytes(this): Array[byte];
+
+    #native("lm_append")
+    public fn append(mut this, other: string);
+
+    #native("lm_append_code")
+    public fn append(mut this, code: int);
+
+    #native("lm_trim")
+    public fn trim(this): string;
+
+    #native("lm_remove")
+    public fn removeAll(this, pattern: string): string;
+
+    #operator("==") #intrinsic("equal")
+    public fn equals(this, other: string): boolean;
+}

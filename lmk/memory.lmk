@@ -1,137 +1,59 @@
 import "std:lmk/core";
 import "std:lmk/base";
+import "std:lmk/result";
 
 class ByteArray;
-
-class Ref[type T != ReferenceType] {
-	exclusive
-	data: T;
-
-	public
-	fn of(value: T): Ref[T] {
-		let mut reference = new[T]();
-		reference.data = value;
-		return reference;
-	}
-}
-
 impl ReferenceType for ByteArray {}
 
-impl ReferenceType for Ref {
-	public
-	fn unwrap(this): any {
-		// First, cast this to an any type.
-		let value = this as any;
+// Compiler representation: a single T*. No wrapper fields or sentinel values.
+// A default reference is empty. Copies alias the pointee.
+final class Ref[type T != ReferenceType] {
+    #intrinsic("box")
+    public fn of(value: T): Ref[T];
 
-		// Return this.
-		return value;
-	}
+    #intrinsic("address")
+    public fn unwrap(this): any;
 
-	public
-	fn isNull(this): boolean {
-		// First, cast this to an any type.
-		let value = this as any;
+    #intrinsic("empty")
+    public fn isNull(this): boolean;
 
-		// Check if the value is null.
-		return value == null;
-	}
+    #intrinsic("valid")
+    public fn isValid(this): boolean;
 
-	public
-	fn isValid(this): boolean {
-		let value = this as any;
-		let address = lmk_getReference(value);
-		return lmk_checkValidPointer(address) != null;
-	}
+    #intrinsic("read")
+    public fn deref(this): Option[T];
 
-	public
-	fn deref(this): Option[T] {
-		// Retrieve this value as a void*.
-		let value = this.unwrap();
+    #intrinsic("write")
+    public fn set(this, value: T);
 
-		// Return this value as the designated type.
-		if (value == null || !this.isValid()) {
-			return None;
-		}
+    #intrinsic("lock")
+    public fn lock(this);
 
-		// Return this value as the designated type.
-		return Some(this.data);
-	}
+    #intrinsic("unlock")
+    public fn unlock(this);
 }
-
-
-
-/**
-	This is a function that removes all the safety abstractions from an object of any type and then returns a packed
-	array of bytes that represents its value.
-
-	Meaning if you have a Landmark object with a structure  based on its class
-	```lmk
-	class SomeClass {
-	b: byte;
-	str: string;
-	i: int32;
-
-	Self(b, str, i);
-	}
-
-	let ss = SomeClass(90, 'Hello', 28);
-	let ssRaw = lmk_getRawOf(ss); // should return [90, 'H', 'e', 'l', 'l', 'o', 28];
-	```
- */
-internal unsafe foreign
-fn lmk_getRawOf(value: any): ByteArray;
-
-/**
-	This is a function that removes all the safety abstractions from an object of any type and then returns a pointer to
-	the memory address where its value is stored.
-
-	Meaning if you have a Landmark object with a structure  based on its class
-	```lmk
-	class SomeClass {
-	b: byte;
-	str: string;
-	i: int32;
-
-	Self(b, str, i);
-	}
-
-	let ss = SomeClass(90, 'Hello', 28);
-	let ssPtr = lmk_getReference(ss); // should return the pointer to the memory address where the value of ss is stored.
-	```
- */
-internal unsafe foreign
-fn lmk_getReference(value: any): uint;
-
-internal foreign
-fn lmk_checkValidPointer(value: uint): any;
-
-internal foreign
-fn lmk_ptr_setByteAt(ptr: mut any, i: int32, value: byte);
-
-internal foreign
-fn lmk_object_alloc(size: int32, typecode: int32): any;
-
-internal foreign
-fn lmk_object_dealloc(object: any);
+impl ReferenceType for Ref {}
 
 impl From[any] for Ref {
-	fn from(value: any): Self {
-		return value as Self;
-	}
+    // Recover a managed pointer only if the erased pointee type matches.
+    #intrinsic("recover")
+    public fn from(value: any): Self;
 }
 
-fn new[type T !=(any, ByteArray, NumberType, boolean, Ref)](): Ref[T] {
-	// Get the info for this type.
-	let size = sizeof(T);
-	let typecode = typeof(T);
+#intrinsic("new")
+fn new[type T != ReferenceType](): Ref[T];
 
-	// Allocate chunk of memory.
-	let allocd = lmk_object_alloc(size, typecode);
+#intrinsic("delete")
+fn delete[type T](chunk: Ref[T]);
 
-	// Return this.
-	return allocd as Ref[T];
+#intrinsic("move")
+fn move[type T](chunk: Ref[T]): Ref[T];
+
+fn copy[type T](value: T): Ref[T] {
+    return Ref[T]::of(value);
 }
 
-fn delete(chunk: any) {
-	lmk_object_dealloc(chunk);
-}
+internal unsafe foreign fn lmk_getRawOf(value: any): ByteArray;
+internal unsafe foreign fn lmk_getReference(value: any): uint;
+internal unsafe foreign fn lmk_checkValidPointer(value: uint): any;
+internal unsafe foreign fn lmk_ptr_setByteAt(ptr: any, i: int32, value: byte);

@@ -1,15 +1,30 @@
 import "std:lmk/result";
+import "std:lmk/array";
 
 base Iterable[type T] {
-	public fn iter(this): Iterator[T, Self];
-	public fn last(this): Optional[T];
-	public fn first(this): Optional[T];
-	public fn next(this): Optional[T];
-	public fn previous(this): Optional[T];
-	public fn reverse(this): Self;
-	public fn forEach(this, predicate: fn(T));
+    public fn iter(this): Iterator[T, Self];
+    public fn last(this): Option[T];
+    public fn first(this): Option[T];
+    public fn next(this): Option[T];
+    public fn previous(this): Option[T];
+    public fn reverse(this): Self;
+    public fn forEach(this, predicate: fn(T));
 }
 
 class Iterator[type T, type TIter == Iterable[T]] {
-	
+    exclusive items: Array[T];
+    exclusive position: int;
+
+    public fn next(mut this): Option[T] {
+        if this.position >= this.items.size() { return None; }
+        let value = this.items[this.position];
+        this.position += 1;
+        return Some(value);
+    }
+
+    public fn previous(mut this): Option[T] {
+        if this.position == 0 { return None; }
+        this.position -= 1;
+        return Some(this.items[this.position]);
+    }
 }

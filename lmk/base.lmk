@@ -6,48 +6,61 @@ base From[type T] {
 }
 
 base Into[type T] {
+	#operator("as")
 	public
 	fn into(this): T;
 }
 
 base Negatable {
+	#operator("-")
 	public
 	fn negate(this): Self;
 }
 
 base Assignable[type T] {
+	#operator("+=")
 	internal
 	fn assignAdd(mut this, other: T): Self;
 
+	#operator("-=")
 	internal
 	fn assignSubtract(mut this, other: T): Self;
 
+	#operator("*=")
 	internal
 	fn assignMultiply(mut this, other: T): Self;
 
+	#operator("/=")
 	internal
 	fn assignDivide(mut this, other: T): Self;
 
+	#operator("%=")
 	internal
 	fn assignRemainder(mut this, other: T): Self;
 
+	#operator("=")
 	internal
 	fn assignInline(mut this, other: T): Self;
 }
 
 base Evaluatable[type T] {
+	#operator("+")
 	internal
 	fn add(this, other: T): Self;
 
+	#operator("-")
 	internal
 	fn subtract(this, other: T): Self;
 
+	#operator("*")
 	internal
 	fn multiply(this, other: T): Self;
 
+	#operator("/")
 	internal
 	fn divide(this, other: T): Self;
 
+	#operator("%")
 	internal
 	fn remainder(this, other: T): Self;
 }
@@ -82,12 +95,15 @@ base NumberType {
 }
 
 base Comparable {
+	#operator(">")
 	public
 	fn greater(this, other: Self): boolean;
 
+	#operator("<")
 	public
 	fn lesser(this, other: Self): boolean;
 
+	#operator("==")
 	public
 	fn equals(this, other: Self): boolean;
 }

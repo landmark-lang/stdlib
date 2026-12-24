@@ -1,11 +1,16 @@
 import "std:lmk/core";
 import "std:lmk/base";
-import "std:lmk/memory";
 
 class Array[type T] {
-	exclusive
-	elements: any;
+    #intrinsic("array")
+    public fn ofSize(count: int): Array[T];
 
-	exclusive
-	size: uint;
+    #native("lm_count")
+    public fn size(this): int;
+
+    #operator("[]") #intrinsic("get")
+    public fn get(this, index: int): T;
+
+    #operator("[]=") #intrinsic("set")
+    public fn set(mut this, index: int, value: T);
 }

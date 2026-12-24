@@ -2,6 +2,7 @@
 import "std:lmk/core";
 import "std:lmk/base";
 import "std:lmk/integer";
+import "std:lmk/float";
 import "std:lmk/string";
 import "std:lmk/iterable";
 import "std:lmk/collection";
