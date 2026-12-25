@@ -1,0 +1,59 @@
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/base";
+import "std:lmk/result";
+
+class ByteArray;
+impl ReferenceType for ByteArray {}
+
+// Compiler representation: a single T*. No wrapper fields or sentinel values.
+// A default reference is empty. Copies alias the pointee.
+final class Ref[type T != ReferenceType] {
+    #intrinsic("box")
+    public fn of(ctx: Context, value: T): Ref[T];
+
+    #intrinsic("address")
+    public fn unwrap(this): any;
+
+    #intrinsic("empty")
+    public fn isNull(this): boolean;
+
+    #intrinsic("valid")
+    public fn isValid(this): boolean;
+
+    #intrinsic("read")
+    public fn deref(this): Option[T];
+
+    #intrinsic("write")
+    public fn set(this, value: T);
+
+    #intrinsic("lock")
+    public fn lock(this);
+
+    #intrinsic("unlock")
+    public fn unlock(this);
+}
+impl ReferenceType for Ref {}
+
+impl From[any] for Ref {
+    // Recover a managed pointer only if the erased pointee type matches.
+    #intrinsic("recover")
+    public fn from(value: any): Self;
+}
+
+#intrinsic("new")
+fn new[type T != ReferenceType](ctx: Context): Ref[T];
+
+#intrinsic("delete")
+fn delete[type T](chunk: Ref[T]);
+
+#intrinsic("move")
+fn move[type T](ctx: Context, chunk: Ref[T]): Ref[T];
+
+#intrinsic("box")
+fn copy[type T](ctx: Context, value: T): Ref[T];
+
+internal unsafe foreign fn lmk_getRawOf(value: any): ByteArray;
+internal unsafe foreign fn lmk_getReference(value: any): uint;
+internal unsafe foreign fn lmk_checkValidPointer(value: uint): any;
+internal unsafe foreign fn lmk_ptr_setByteAt(ptr: any, i: int32, value: byte);

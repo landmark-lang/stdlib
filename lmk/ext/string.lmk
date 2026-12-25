@@ -1,0 +1,35 @@
+import "std:lmk/string";
+import "std:lmk/iterable";
+
+impl Iterable[byte] for string {
+    public fn iter(this): Iterator[byte, string] {
+        return Iterator[byte, string]::from(this.bytes(__object));
+    }
+
+    public fn first(this): Option[byte] {
+        let mut cursor = this.iter();
+        return cursor.next();
+    }
+
+    public fn last(this): Option[byte] {
+        let items = this.bytes(__object);
+        if items.size() == 0 {return None;}
+        return Some(items[items.size() - 1]);
+    }
+
+    // A string has no cursor. Start at the corresponding boundary.
+    public fn next(this): Option[byte] {return this.first();}
+    public fn previous(this): Option[byte] {return this.last();}
+
+    public fn forEach(this, predicate: fn(byte)) {
+        let items = this.bytes(__object);
+        let mut i = 0;
+        while i < items.size() {
+            predicate(items[i]);
+            i += 1;
+        }
+    }
+
+    #native("lm_reverse")
+    public fn reverse(this): string;
+}

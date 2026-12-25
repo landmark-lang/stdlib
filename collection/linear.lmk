@@ -1,0 +1,43 @@
+import "std:lmk/core";
+import "std:lmk/array";
+import "std:lmk/collection";
+import "std:lmk/result";
+
+class List[type T] {
+    exclusive rawElements: Array[T];
+    exclusive count: int;
+
+    public fn size(this): int { return this.count; }
+
+    public fn add(mut this, value: T) {
+        if this.count == this.rawElements.size() {
+            let mut next = Array[T]::ofSize(__object, this.count * 2 + 4);
+            let mut i = 0;
+            while i < this.count {
+                next[i] = this.rawElements[i];
+                i += 1;
+            }
+            this.rawElements = next;
+        }
+        this.rawElements[this.count] = value;
+        this.count += 1;
+    }
+
+    public fn pop(mut this): Option[T] {
+        if this.count == 0 { return None; }
+        this.count -= 1;
+        return Some(this.rawElements[this.count]);
+    }
+}
+
+impl IndexedCollection[int, T] for List {
+    public fn get(this, key: int): T {
+        if key < 0 || key >= this.count { panic("List index out of bounds"); }
+        return this.rawElements[key];
+    }
+
+    public fn set(mut this, key: int, value: T) {
+        if key < 0 || key >= this.count { panic("List index out of bounds"); }
+        this.rawElements[key] = value;
+    }
+}

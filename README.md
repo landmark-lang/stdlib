@@ -1,1 +1,80 @@
+
+# Landmark standard library
+
 This is where the standard library goes. There is a single file at the root of the standard library which has the name `std.lmk`. This file is imported by the compiler by default every time a program is made. So, you see, the thing is now that by default it includes everything required for Console IO, handling strings, handling numbers, handling types, and that's it.
+
+## Task-based I/O in Landmark
+
+The standard library imports these classes automatically. Creating an operation schedules a task on the current loop. Use `await` to suspend the caller. Use `await operation.outcome()` when the caller should handle a failure or cancellation itself.
+
+### TCP
+
+```landmark
+fn echoOnce(listener: TcpListener) {
+    let connection = await listener.accept();
+    defer connection.close();
+    let data = await connection.read(4096);
+    if data != "" {
+        await connection.write(data);
+    }
+}
+
+fn main() {
+    let listener = await TcpListener::listen("127.0.0.1", 0, 16);
+    defer listener.close();
+    let server = spawn(fn() { echoOnce(listener); });
+    let client = await TcpConnection::connect("127.0.0.1", listener.localPort());
+    defer client.close();
+    await client.write("x");
+    Console::printLine(await client.read(1));
+    await server;
+}
+```
+
+Each accepted connection has its own stream. Copies of a connection share one handle, so closing any copy closes it for all copies. Closing a listener leaves accepted connections usable. Port zero requests an available local port. Use a numeric IPv4 or IPv6 address or resolve a hostname first.
+
+A stream read returns up to the requested number of bytes. An empty result means EOF. Reads can split writes and UTF-8 sequences. Frame application messages explicitly. Only one read or accept can be pending on a given handle. A second request fails with `EBUSY`. A read and a write may overlap. Await `shutdown()` to finish the writable side before closing. Socket and pipe `close()` initiate an idempotent close on the owner loop.
+
+### Files
+
+```landmark
+fn firstChunk(path: string): Task[string] {
+    return spawn(fn(): string {
+        let file = await File::open(path);
+        defer await file.close();
+        return await file.read(4096);
+    });
+}
+```
+
+`File::open` reads an existing file. `openReadWrite` updates an existing file. `create` creates or truncates a file and `append` creates or appends. File operations serialize per object. `readAt` and `writeAt` use byte offsets. Append mode rejects positioned writes. The write task handles short writes. Await `sync()` for a filesystem flush and `close()` to wait for descriptor release.
+
+`FileSystem` supports metadata, directory listing, directory creation and removal, copying, renaming and unlinking. `watch(path)` returns one native change event. `poll(path, interval)` waits for a metadata change using a positive interval in milliseconds. Schedule another task for the next event.
+
+### Other primitives
+
+| Object | Operations |
+| --- | --- |
+| `UdpSocket` | Bind, send to an address, connect to a peer, send, receive and close. Each `Datagram` retains the sender address, port, data and truncation flag. Empty datagrams are valid. |
+| `PipeListener`, `PipeConnection` | Listen, accept and connect using a local pipe name. Connections support read, write, shutdown and close. |
+| `Dns` | Resolve one address, resolve all addresses or perform a reverse lookup. |
+| `Console` | Read standard input and write standard output or error. The original synchronous printing methods remain available. |
+| `Terminal` | Open interactive input exclusively, toggle raw mode, read and close. Close restores normal mode. |
+| `Signal` | Wait for one OS signal by number. Cancel the task to unsubscribe. |
+
+## Failure, cancellation and ownership
+
+```landmark
+fn inspect(path: string): string {
+    let outcome = await firstChunk(path).outcome();
+    return match outcome {
+        Completed(data) => data,
+        Cancelled => "cancelled",
+        Failed(err) => err.code(),
+    };
+}
+```
+
+A plain wait propagates failure or cancellation through the caller's defers. Cancelling a waiter leaves the operation running. Retain and cancel the operation handle itself when you own it. A cancellation request is cooperative. A submitted write or worker operation may have effects and can take time to finish. Wait for its outcome before assuming native work has stopped.
+
+The runtime copies returned values to application storage and releases temporary request buffers after completion. Task results remain available for subsequent waits for the lifetime of the application. Close resources promptly, including when leaving a scope through cancellation.

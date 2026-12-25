@@ -1,120 +1,129 @@
-enum ErrorKind {
-	UndefinedBehavior,
-	RuntimeError,
-	FilesystemError,
+import "std:lmk/core";
+import "std:lmk/string";
 
-	fn getName(this): string {
-		if this == Self::RuntimeError {
-			return "Undefined Behaviour";
-		}
+base RuntimeError {
+	// The error message associated with this runtime error.
+	public fn message(this): string;
 
-		else if this == Self::FilesystemError {
-			return "Filesystem Error";
-		}
+	// The stack trace associated with this runtime error.
+	public fn stackTrace(this): string;
 
-		else {
-			return "Undefined Behaviour";
-		}
+	// Our error code.
+	public fn code(this): string;
+}
+
+enum Option[type T] {
+	None,
+	Some(T),
+
+	fn unwrap(this): T {
+		return match this {
+			Some(value) => value,
+			None => panic("Called unwrap on a None value"),
+		};
+	}
+
+	fn isNone(this): boolean {
+		return !this.isSome();
+	}
+
+	fn isSome(this): boolean {
+		return match this {
+			None => false,
+			Some(_) => true,
+		};
 	}
 }
 
 class Error {
 	exclusive
-	code: int32;
+	rawMessage: string;
 
 	exclusive
-	report: string;
+	rawStackTrace: string;
 
 	exclusive
-	kind: ErrorKind;
+	rawCode: string;
+}
 
-	exclusive
-	name: string;
-
-	Self(code: int32, kind: ErrorKind, report: string, name: string) {
-		this.kind = kind;
-		this.code = code;
-		this.report = report;
-		this.name = name;
+impl Error {
+	public fn new(message: string, stackTrace: string, code: string): Self {
+		return Self {
+			rawMessage: message,
+			rawStackTrace: stackTrace,
+			rawCode: code,
+		};
 	}
 
-	Self(kind: ErrorKind, report: string, name: string) {
-		// First set the few of them.
-		Self(0, kind, report, name);
+	public fn new(message: string, code: string): Self {
+		return Self {
+			rawMessage: message,
+			rawStackTrace: "",
+			rawCode: code,
+		};
 	}
 
-	Self(report: string, name: string) {
-		// Just invoke the other dude.
-		Self(ErrorKind::UndefinedBehavior, report, name);
-	}
-
-	Self(report: string) {
-		Self(report, "Undefined Behaviour");
-	}
-
-	Self() {
-		Self("An unknown error has occurred");
-	}
-
-	public
-	fn getName(this): string {
-		return this.name;
-	}
-
-	public
-	fn getCode(this): int32 {
-		return this.code;
-	}
-
-	public
-	fn getKind(this): ErrorKind {
-		return this.kind;
-	}
-
-	public
-	fn getReport(this): string {
-		return this.report;
+	public fn from[type E == RuntimeError](error: E): Self {
+		return Self {
+			rawMessage: error.message(),
+			rawStackTrace: error.stackTrace(),
+			rawCode: error.code(),
+		};
 	}
 }
 
-class Result<type T> {
-	exclusive
-	value: T;
-
-	exclusive
-	error: Optional<Error>;
-
-	// This is fair enough.
-	Self(value: T) {
-		this.value = value;
-		this.error = Optional<Error>();
+impl RuntimeError for Error {
+	public fn message(this): string {
+		return this.rawMessage;
 	}
 
-	public
-	fn setError(mut this, error: Error) {
-		// Update the error inside here.
-		this.error.update(error);
+	public fn stackTrace(this): string {
+		return this.rawStackTrace;
 	}
 
-	public
-	fn isError(this): boolean {
-		return this.error.isSome();
-	}
-
-	public
-	fn getValue(this): T {
-		return this.value;
-	}
-
-	public
-	fn getError(this): Optional<Error> {
-		return this.error;
+	public fn code(this): string {
+		return this.rawCode;
 	}
 }
 
-fn panic(err: Error) {
-	// TODO: Build an appropriate report for this one.
-	
+// A result contains exactly one active payload. A failed call cannot expose
+// a partially initialized success value, including through pattern matching.
+enum Result[type T, type E == RuntimeError] {
+    Okay(T),
+    Err(E),
+
+    public fn isOkay(this): boolean {
+        return match this { Okay(_) => true, Err(_) => false, };
+    }
+
+    public fn isErr(this): boolean { return !this.isOkay(); }
+
+    public fn value(this): Option[T] {
+        return match this { Okay(item) => Some(item), Err(_) => None, };
+    }
+
+    public fn error(this): Option[E] {
+        return match this { Okay(_) => None, Err(problem) => Some(problem), };
+    }
+
+    public fn unwrap(this): T {
+        return match this { Okay(item) => item, Err(problem) => panic(problem.message()), };
+    }
+
+    public fn unwrapErr(this): E {
+        return match this { Okay(_) => panic("Expected Err"), Err(problem) => problem, };
+    }
+
+    public fn unwrapOr(this, fallback: T): T {
+        return match this { Okay(item) => item, Err(_) => fallback, };
+    }
 }
 
-impl Box for Result;
+// Normalize custom errors at the propagation boundary. Typed Result values
+// constructed directly by a caller may still carry their original error type.
+#intrinsic("raise")
+internal fn raiseError(error: Error): Never;
+
+fn raise[type E == RuntimeError](error: E): Never {
+    raiseError(Error::from(error));
+}

@@ -1,73 +1,18 @@
-internal
-base __LmkByte;
+import "std:lmk/base";
 
-internal
-base __LmkInt;
+final class int16;
 
-impl __LmkInt for int32 {
-    // The default value for a number is 0.
-    public Self() => 0;
-}
+final class int32;
 
-impl Assignable<int32> for int32 {
-    classified
-    fn assignAdd(mut this, other: int32) {
-        this = this + other;
-    }
+final class int64;
 
-    classified
-    fn assignSubtract(mut this, other: int32) {
-        this = this - other;
-    }
+final class int128;
 
-    classified
-    fn assignRemainder(mut this, other: int32) {
-        this = this % other;
-    }
+final class uint16; 
 
-    classified
-    fn assignDivide(mut this, other: int32) {
-        this = this /~ other;
-    }
+final class uint32; 
 
-    classified
-    fn assignMultiply(mut this, other: int32) {
-        this = this * other;
-    }
+final class uint64;
 
-    classified
-    fn assignInline(mut this, other: int32): int32 {
-        this = other;
-        return this;
-    }
-}
+final class uint128;
 
-impl From<int32> for string {
-    exclusive
-    fn from(value: int32): string {
-        let mut str = "";
-        let mut current = value;
-
-        // Base... 37?
-        let map = "0123456789";
-
-        //? If this is less than 0.
-        if current < 0 {
-            str.append('-');
-            current = -current; // This is fair enough.	
-        }
-
-        // This is fair enough.
-        if (current / 10) > 0 {
-            str.append((current / 10) as string);
-            str.append(map[current % 10]);
-        }
-
-        else {
-            // Push this single character to the top of the pack
-            str.append(map[current % 10]);
-        }
-
-        return str;
-    }
-}

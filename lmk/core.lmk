@@ -1,0 +1,15 @@
+final class Never;
+
+final class tuple;
+
+final class fn;
+
+final class byte;
+
+final class int;
+
+final class uint;
+
+final class boolean;
+
+final class any;

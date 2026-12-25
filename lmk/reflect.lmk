@@ -1,7 +1,0 @@
-internal
-base __LmkSymbol;
-
-impl __LmkSymbol for LmkSymbol {
-	public
-	symbolType: LmkSymbolType;
-}

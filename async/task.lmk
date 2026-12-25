@@ -1,0 +1,80 @@
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/result";
+
+// A completed operation with no payload still has an awaitable result.
+final class Unit;
+
+// A copy shares the result, even after the producer has left the scheduler.
+// Use 'await handle' to obtain T. Waiting suspends only the current task.
+final class Task[type T] {
+    // Bind this producer to a source. Copies of the handle share the
+    // cancellation request, even if the source was already cancelled.
+    #native("lm_cancel_bind")
+    public fn withCancellation(this, token:CancellationToken):Task[T];
+
+    // A timeout owns its target and drains it before raising ETIMEDOUT.
+    #native("lm_timeout")
+    public fn timeout(this, ctx: Context, milliseconds:int):Task[T];
+
+    public fn deadline(this, ctx: Context, instant: int):Task[T] {
+        let now = monotonicMilliseconds();
+        if instant <= now { return this.timeout(ctx, 0); }
+        return this.timeout(ctx, instant - now);
+    }
+
+    // Request cooperative cancellation. Only the first accepted request
+    // returns true. Cleanup can still be running when cancel returns.
+    #native("lm_task_cancel")
+    public fn cancel(this): boolean;
+
+    // A successful value is available. isCompleted also includes failure
+    // and cancellation after the last defer has finished.
+    #native("lm_task_ready")
+    public fn isReady(this): boolean;
+
+    #native("lm_task_cancelled")
+    public fn isCancelled(this): boolean;
+
+    #native("lm_task_cancellation_requested")
+    public fn isCancellationRequested(this): boolean;
+
+    #native("lm_task_completed")
+    public fn isCompleted(this): boolean;
+
+    // Observe the producer without propagating its cancellation or failure
+    // to this waiter. Cancelling the waiter itself still interrupts await.
+    #intrinsic("task_outcome")
+    public fn outcome(this, ctx: Context): Task[TaskOutcome[T]];
+
+    #intrinsic("task_then")
+    public fn then[type U](this, ctx: Context, callback: fn(T) => U): Task[U];
+
+    #intrinsic("task_catch")
+    public fn catch(this, ctx: Context, callback: fn(Error) => T): Task[T];
+}
+
+// Schedule a closure or a named function on the current event loop.
+// Captures are evaluated before the caller receives the handle.
+#intrinsic("spawn")
+fn spawn[type T](ctx: Context, work: fn() => T): Task[T];
+
+#intrinsic("spawn")
+fn spawn(ctx: Context, work: fn()): Task[Unit];
+
+// Start a one-shot libuv timer. The caller chooses when to await it.
+#native("lm_sleep")
+fn sleep(ctx: Context, milliseconds: int): Task[Unit];
+
+// Offer the next runnable task a turn immediately.
+#native("lm_yield")
+fn yieldNow();
+
+// The older Promise spelling describes the same handle and result.
+type Promise[type T] = Task[T];
+
+enum TaskOutcome[type T] {
+    Completed(T),
+    Cancelled,
+    Failed(Error),
+}
