@@ -1,0 +1,58 @@
+import "std:lmk/core";
+import "std:lmk/result";
+
+// A completed operation with no payload still has an awaitable result.
+final class Unit;
+
+// A copy shares the result, even after the producer has left the scheduler.
+// Use 'await handle' to obtain T. Waiting suspends only the current task.
+final class Task[type T] {
+    #native("lm_task_cancel")
+    public fn cancel(this): boolean;
+
+    #native("lm_task_ready")
+    public fn isReady(this): boolean;
+
+    #native("lm_task_cancelled")
+    public fn isCancelled(this): boolean;
+
+    #native("lm_task_cancellation_requested")
+    public fn isCancellationRequested(this): boolean;
+
+    #native("lm_task_completed")
+    public fn isCompleted(this): boolean;
+
+    #intrinsic("task_outcome")
+    public fn outcome(this): Task[TaskOutcome[T]];
+
+    #intrinsic("task_then")
+    public fn then[type U](this, callback: fn(T) => U): Task[U];
+
+    #intrinsic("task_catch")
+    public fn catch(this, callback: fn(Error) => T): Task[T];
+}
+
+// Schedule a closure or a named function on the current event loop.
+// Captures are evaluated before the caller receives the handle.
+#intrinsic("spawn")
+fn spawn[type T](work: fn() => T): Task[T];
+
+#intrinsic("spawn")
+fn spawn(work: fn()): Task[Unit];
+
+// Start a one-shot libuv timer. The caller chooses when to await it.
+#native("lm_sleep")
+fn sleep(milliseconds: int): Task[Unit];
+
+// Offer the next runnable task a turn immediately.
+#native("lm_yield")
+fn yieldNow();
+
+// The older Promise spelling describes the same handle and result.
+type Promise[type T] = Task[T];
+
+enum TaskOutcome[type T] {
+    Completed(T),
+    Cancelled,
+    Failed(Error),
+}

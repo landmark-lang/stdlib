@@ -9,6 +9,7 @@ import "std:lmk/collection";
 import "std:lmk/memory";
 import "std:lmk/env";
 import "std:lmk/array";
+import "std:async/task";
 
 // For the capability to work with result opaque types, we need to import the result module.
 import "std:lmk/result";
