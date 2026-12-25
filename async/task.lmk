@@ -7,9 +7,13 @@ final class Unit;
 // A copy shares the result, even after the producer has left the scheduler.
 // Use 'await handle' to obtain T. Waiting suspends only the current task.
 final class Task[type T] {
+    // Request cooperative cancellation. Only the first accepted request
+    // returns true. Cleanup can still be running when cancel returns.
     #native("lm_task_cancel")
     public fn cancel(this): boolean;
 
+    // A successful value is available. isCompleted also includes failure
+    // and cancellation after the last defer has finished.
     #native("lm_task_ready")
     public fn isReady(this): boolean;
 
@@ -22,6 +26,8 @@ final class Task[type T] {
     #native("lm_task_completed")
     public fn isCompleted(this): boolean;
 
+    // Observe the producer without propagating its cancellation or failure
+    // to this waiter. Cancelling the waiter itself still interrupts await.
     #intrinsic("task_outcome")
     public fn outcome(this): Task[TaskOutcome[T]];
 
