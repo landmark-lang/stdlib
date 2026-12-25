@@ -1,9 +1,10 @@
+import "std:lmk/context";
 import "std:lmk/core";
 import "std:lmk/base";
 
 class Array[type T] {
     #intrinsic("array")
-    public fn ofSize(count: int): Array[T];
+    public fn ofSize(ctx: Context, count: int): Array[T];
 
     #native("lm_count")
     public fn size(this): int;

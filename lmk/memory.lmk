@@ -1,3 +1,4 @@
+import "std:lmk/context";
 import "std:lmk/core";
 import "std:lmk/base";
 import "std:lmk/result";
@@ -9,7 +10,7 @@ impl ReferenceType for ByteArray {}
 // A default reference is empty. Copies alias the pointee.
 final class Ref[type T != ReferenceType] {
     #intrinsic("box")
-    public fn of(value: T): Ref[T];
+    public fn of(ctx: Context, value: T): Ref[T];
 
     #intrinsic("address")
     public fn unwrap(this): any;
@@ -41,17 +42,16 @@ impl From[any] for Ref {
 }
 
 #intrinsic("new")
-fn new[type T != ReferenceType](): Ref[T];
+fn new[type T != ReferenceType](ctx: Context): Ref[T];
 
 #intrinsic("delete")
 fn delete[type T](chunk: Ref[T]);
 
 #intrinsic("move")
-fn move[type T](chunk: Ref[T]): Ref[T];
+fn move[type T](ctx: Context, chunk: Ref[T]): Ref[T];
 
-fn copy[type T](value: T): Ref[T] {
-    return Ref[T]::of(value);
-}
+#intrinsic("box")
+fn copy[type T](ctx: Context, value: T): Ref[T];
 
 internal unsafe foreign fn lmk_getRawOf(value: any): ByteArray;
 internal unsafe foreign fn lmk_getReference(value: any): uint;

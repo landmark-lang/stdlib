@@ -11,7 +11,7 @@ class List[type T] {
 
     public fn add(mut this, value: T) {
         if this.count == this.rawElements.size() {
-            let mut next = Array[T]::ofSize(this.count * 2 + 4);
+            let mut next = Array[T]::ofSize(__object, this.count * 2 + 4);
             let mut i = 0;
             while i < this.count {
                 next[i] = this.rawElements[i];

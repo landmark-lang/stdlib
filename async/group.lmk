@@ -1,0 +1,86 @@
+import "std:lmk/context";
+import "std:async/task";
+import "std:lmk/array";
+
+// One source can stop many tasks. Pass its token to observers that should
+// be able to check for cancellation without being able to request it.
+final class CancellationSource {
+    #native("lm_cancel_source")
+    public fn new(ctx: Context):CancellationSource;
+
+    #native("lm_cancel_token")
+    public fn token(this):CancellationToken;
+
+    #native("lm_cancel_request")
+    public fn cancel(this):boolean;
+}
+
+final class CancellationToken {
+    #native("lm_cancel_requested")
+    public fn isCancellationRequested(this): boolean;
+
+    // Cancel the caller at this point if the source was requested.
+    #native("lm_cancel_checkpoint")
+    public fn checkpoint(this);
+}
+
+// Jobs start in submission order. Only running jobs need coroutine stacks.
+// Calling all, race or close ends admission to the group.
+final class TaskGroup[type T] {
+    #native("lm_group_new")
+    public fn new(ctx: Context, limit:int):TaskGroup[T];
+
+    #intrinsic("group_spawn")
+    public fn spawn(this, ctx: Context, work:fn() => T):Task[T];
+
+    #native("lm_group_cancel")
+    public fn cancel(this);
+
+    // A scope guard may call close repeatedly, including after all/race.
+    // Drain owned work and preserve the caller's original outcome.
+    #native("lm_group_close")
+    public fn close(this);
+
+    // Return results in submission order after every child has finished.
+    #intrinsic("group_all")
+    public fn all(this, ctx: Context):Task[Array[T]];
+
+    // The first completion wins, including failure or cancellation.
+    // Cancels and drains all remaining children before publishing.
+    #native("lm_group_race")
+    public fn race(this, ctx: Context):Task[T];
+}
+
+#native("lm_monotonic_ms")
+fn monotonicMilliseconds():int;
+
+// A FIFO mutex for tasks on the current event loop. withLock keeps
+// ownership across awaits and releases on return, failure or cancellation.
+final class Mutex {
+    #native("lm_mutex_new")
+    public fn new(ctx: Context):Mutex;
+
+    #native("lm_mutex_acquire")
+    exclusive fn acquire(this);
+
+    #native("lm_mutex_release")
+    exclusive fn release(this);
+
+    public fn withLock[type T](this, work:fn() => T):T {
+        this.acquire();
+        defer this.release();
+        return work();
+    }
+
+    public fn withLock(this, work:fn()) {
+        this.acquire();
+        defer this.release();
+        work();
+    }
+}
+
+// Match the ordinary spawn overload for functions without a return value.
+impl TaskGroup[Unit] {
+    #intrinsic("group_spawn")
+    public fn spawn(this, ctx: Context, work:fn()):Task[Unit];
+}

@@ -63,7 +63,7 @@ impl Error {
 		};
 	}
 
-	public fn from(error: RuntimeError): Self {
+	public fn from[type E == RuntimeError](error: E): Self {
 		return Self {
 			rawMessage: error.message(),
 			rawStackTrace: error.stackTrace(),
@@ -86,11 +86,44 @@ impl RuntimeError for Error {
 	}
 }
 
-class Result[type T, type E == RuntimeError] {
-	exclusive
-	value: Option[T];
+// A result contains exactly one active payload. A failed call cannot expose
+// a partially initialized success value, including through pattern matching.
+enum Result[type T, type E == RuntimeError] {
+    Okay(T),
+    Err(E),
 
-	exclusive
-	error: Option[E];
+    public fn isOkay(this): boolean {
+        return match this { Okay(_) => true, Err(_) => false, };
+    }
+
+    public fn isErr(this): boolean { return !this.isOkay(); }
+
+    public fn value(this): Option[T] {
+        return match this { Okay(item) => Some(item), Err(_) => None, };
+    }
+
+    public fn error(this): Option[E] {
+        return match this { Okay(_) => None, Err(problem) => Some(problem), };
+    }
+
+    public fn unwrap(this): T {
+        return match this { Okay(item) => item, Err(problem) => panic(problem.message()), };
+    }
+
+    public fn unwrapErr(this): E {
+        return match this { Okay(_) => panic("Expected Err"), Err(problem) => problem, };
+    }
+
+    public fn unwrapOr(this, fallback: T): T {
+        return match this { Okay(item) => item, Err(_) => fallback, };
+    }
 }
 
+// Normalize custom errors at the propagation boundary. Typed Result values
+// constructed directly by a caller may still carry their original error type.
+#intrinsic("raise")
+internal fn raiseError(error: Error): Never;
+
+fn raise[type E == RuntimeError](error: E): Never {
+    raiseError(Error::from(error));
+}

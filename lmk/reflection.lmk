@@ -1,0 +1,60 @@
+import "std:lmk/result";
+import "std:lmk/context";
+import "std:lmk/array";
+
+// Metadata describes the concrete specialization. Inspecting private names
+// does not grant the caller permission to read or invoke those members.
+class TypeAttribute { public name:string; public value:string; }
+
+class TypeField {
+    public name:string;
+    public typeName:string;
+    public visibility:string;
+    public writable:boolean;
+    public offset:int;
+    public size:int;
+    public attributes:Array[TypeAttribute];
+}
+
+class TypeMethod {
+    public name:string;
+    public visibility:string;
+    public hasReceiver:boolean;
+    public mutates:boolean;
+    public parameters:Array[string];
+    public generics:Array[string];
+    public result:string;
+    public symbol:string;
+    public attributes:Array[TypeAttribute];
+}
+
+class TypeVariant {
+    public name:string;
+    public id:int;
+    public tag:int;
+    public visibility:string;
+    public payload:Array[string];
+    public attributes:Array[TypeAttribute];
+}
+
+class TypeInfo {
+    public name:string;
+    public id:int;
+    public size:int;
+    public alignment:int;
+    public visibility:string;
+    public attributes:Array[TypeAttribute];
+    public generics:Array[string];
+    public arguments:Array[string];
+    public bases:Array[string];
+    public fields:Array[TypeField];
+    public methods:Array[TypeMethod];
+    public variants:Array[TypeVariant];
+
+    // IDs are local to the program. Use the name for display.
+    #intrinsic("type_info")
+    public fn of[type T](ctx:Context):TypeInfo;
+
+    #intrinsic("type_lookup")
+    public fn lookup(ctx:Context, id:int):Option[TypeInfo];
+}

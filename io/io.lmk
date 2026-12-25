@@ -1,3 +1,4 @@
+import "std:lmk/context";
 import "std:lmk/core";
 import "std:lmk/string";
 import "std:lmk/array";
@@ -9,9 +10,9 @@ import "std:async/task";
 // Bind an IPv4 or IPv6 address. Port zero asks the OS to choose a free port.
 final class TcpListener {
     #native("lm_tcp_listen")
-    public fn listen(address: string, port: int, backlog: int): Task[TcpListener];
+    public fn listen(ctx: Context, address: string, port: int, backlog: int): Task[TcpListener];
     #native("lm_tcp_accept")
-    public fn accept(this): Task[TcpConnection];
+    public fn accept(this, ctx: Context): Task[TcpConnection];
     #native("lm_io_local_port")
     public fn localPort(this): int;
     #native("lm_io_close")
@@ -21,13 +22,13 @@ final class TcpListener {
 // Each connect or accept owns a separate socket. An empty read means EOF.
 final class TcpConnection {
     #native("lm_tcp_connect")
-    public fn connect(address: string, port: int): Task[TcpConnection];
+    public fn connect(ctx: Context, address: string, port: int): Task[TcpConnection];
     #native("lm_stream_read")
-    public fn read(this, capacity: int): Task[string];
+    public fn read(this, ctx: Context, capacity: int): Task[string];
     #native("lm_stream_write")
-    public fn write(this, data: string): Task[int];
+    public fn write(this, ctx: Context, data: string): Task[int];
     #native("lm_stream_shutdown")
-    public fn shutdown(this): Task[Unit];
+    public fn shutdown(this, ctx: Context): Task[Unit];
     #native("lm_io_local_port")
     public fn localPort(this): int;
     #native("lm_io_peer_port")
@@ -41,15 +42,15 @@ final class TcpConnection {
 // Receive one datagram at a time. A connected socket can use send without a destination.
 final class UdpSocket {
     #native("lm_udp_bind")
-    public fn bind(address: string, port: int): Task[UdpSocket];
+    public fn bind(ctx: Context, address: string, port: int): Task[UdpSocket];
     #native("lm_udp_connect")
-    public fn connect(this, address: string, port: int): Task[Unit];
+    public fn connect(this, ctx: Context, address: string, port: int): Task[Unit];
     #native("lm_udp_send")
-    public fn send(this, data: string): Task[int];
+    public fn send(this, ctx: Context, data: string): Task[int];
     #native("lm_udp_send_to")
-    public fn sendTo(this, data: string, address: string, port: int): Task[int];
+    public fn sendTo(this, ctx: Context, data: string, address: string, port: int): Task[int];
     #native("lm_udp_receive")
-    public fn receive(this, capacity: int): Task[Datagram];
+    public fn receive(this, ctx: Context, capacity: int): Task[Datagram];
     #native("lm_io_local_port")
     public fn localPort(this): int;
     #native("lm_io_close")
@@ -71,9 +72,9 @@ final class Datagram {
 // Local named pipes use the same one-reader rule as TCP.
 final class PipeListener {
     #native("lm_pipe_listen")
-    public fn listen(path: string, backlog: int): Task[PipeListener];
+    public fn listen(ctx: Context, path: string, backlog: int): Task[PipeListener];
     #native("lm_pipe_accept")
-    public fn accept(this): Task[PipeConnection];
+    public fn accept(this, ctx: Context): Task[PipeConnection];
     #native("lm_io_close")
     public fn close(this);
 }
@@ -81,13 +82,13 @@ final class PipeListener {
 // A separate duplex byte stream for each local connection.
 final class PipeConnection {
     #native("lm_pipe_connect")
-    public fn connect(path: string): Task[PipeConnection];
+    public fn connect(ctx: Context, path: string): Task[PipeConnection];
     #native("lm_stream_read")
-    public fn read(this, capacity: int): Task[string];
+    public fn read(this, ctx: Context, capacity: int): Task[string];
     #native("lm_stream_write")
-    public fn write(this, data: string): Task[int];
+    public fn write(this, ctx: Context, data: string): Task[int];
     #native("lm_stream_shutdown")
-    public fn shutdown(this): Task[Unit];
+    public fn shutdown(this, ctx: Context): Task[Unit];
     #native("lm_io_close")
     public fn close(this);
 }
@@ -95,59 +96,59 @@ final class PipeConnection {
 // Resolve a hostname or look up an address. Numeric literals also work.
 final class Dns {
     #native("lm_dns_resolve")
-    public fn resolve(host: string): Task[string];
+    public fn resolve(ctx: Context, host: string): Task[string];
     #native("lm_dns_all")
-    public fn resolveAll(host: string): Task[Array[string]];
+    public fn resolveAll(ctx: Context, host: string): Task[Array[string]];
     #native("lm_dns_reverse")
-    public fn reverse(address: string): Task[string];
+    public fn reverse(ctx: Context, address: string): Task[string];
 }
 
 // Open for reading, open for updates, create and truncate, or append. Await close to drain pending file operations.
 final class File {
     #native("lm_file_open")
-    public fn open(path: string): Task[File];
+    public fn open(ctx: Context, path: string): Task[File];
     #native("lm_file_update")
-    public fn openReadWrite(path: string): Task[File];
+    public fn openReadWrite(ctx: Context, path: string): Task[File];
     #native("lm_file_create")
-    public fn create(path: string): Task[File];
+    public fn create(ctx: Context, path: string): Task[File];
     #native("lm_file_append")
-    public fn append(path: string): Task[File];
+    public fn append(ctx: Context, path: string): Task[File];
     #native("lm_file_read")
-    public fn read(this, capacity: int): Task[string];
+    public fn read(this, ctx: Context, capacity: int): Task[string];
     #native("lm_file_read_at")
-    public fn readAt(this, capacity: int, offset: int): Task[string];
+    public fn readAt(this, ctx: Context, capacity: int, offset: int): Task[string];
     #native("lm_file_write")
-    public fn write(this, data: string): Task[int];
+    public fn write(this, ctx: Context, data: string): Task[int];
     #native("lm_file_write_at")
-    public fn writeAt(this, data: string, offset: int): Task[int];
+    public fn writeAt(this, ctx: Context, data: string, offset: int): Task[int];
     #native("lm_file_sync")
-    public fn sync(this): Task[Unit];
+    public fn sync(this, ctx: Context): Task[Unit];
     #native("lm_file_truncate")
-    public fn truncate(this, length: int): Task[Unit];
+    public fn truncate(this, ctx: Context, length: int): Task[Unit];
     #native("lm_file_close")
-    public fn close(this): Task[Unit];
+    public fn close(this, ctx: Context): Task[Unit];
 }
 
 // Path operations run on the event loop or libuv worker pool. Watch and poll each return one change.
 final class FileSystem {
     #native("lm_fs_stat")
-    public fn stat(path: string): Task[FileInfo];
+    public fn stat(ctx: Context, path: string): Task[FileInfo];
     #native("lm_fs_list")
-    public fn list(path: string): Task[Array[string]];
+    public fn list(ctx: Context, path: string): Task[Array[string]];
     #native("lm_fs_mkdir")
-    public fn mkdir(path: string): Task[Unit];
+    public fn mkdir(ctx: Context, path: string): Task[Unit];
     #native("lm_fs_rmdir")
-    public fn rmdir(path: string): Task[Unit];
+    public fn rmdir(ctx: Context, path: string): Task[Unit];
     #native("lm_fs_remove")
-    public fn remove(path: string): Task[Unit];
+    public fn remove(ctx: Context, path: string): Task[Unit];
     #native("lm_fs_rename")
-    public fn rename(path: string, destination: string): Task[Unit];
+    public fn rename(ctx: Context, path: string, destination: string): Task[Unit];
     #native("lm_fs_copy")
-    public fn copy(path: string, destination: string): Task[Unit];
+    public fn copy(ctx: Context, path: string, destination: string): Task[Unit];
     #native("lm_fs_watch")
-    public fn watch(path: string): Task[FileEvent];
+    public fn watch(ctx: Context, path: string): Task[FileEvent];
     #native("lm_fs_poll")
-    public fn poll(path: string, interval: int): Task[FileInfo];
+    public fn poll(ctx: Context, path: string, interval: int): Task[FileInfo];
 }
 
 // Metadata snapshot. Size is in bytes and modified time is in Unix seconds.
@@ -175,17 +176,17 @@ final class FileEvent {
 // Wait for one OS signal. Cancel the task to remove the subscription.
 final class Signal {
     #native("lm_signal_wait")
-    public fn wait(number: int): Task[int];
+    public fn wait(ctx: Context, number: int): Task[int];
 }
 
 // Interactive stdin is exclusive until close. Closing restores normal mode.
 final class Terminal {
     #native("lm_terminal_open")
-    public fn open(): Task[Terminal];
+    public fn open(ctx: Context): Task[Terminal];
     #native("lm_terminal_mode")
-    public fn setRawMode(this, enabled: boolean): Task[Unit];
+    public fn setRawMode(this, ctx: Context, enabled: boolean): Task[Unit];
     #native("lm_stream_read")
-    public fn read(this, capacity: int): Task[string];
+    public fn read(this, ctx: Context, capacity: int): Task[string];
     #native("lm_io_close")
     public fn close(this);
 }

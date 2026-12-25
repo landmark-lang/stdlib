@@ -1,3 +1,4 @@
+import "std:lmk/context";
 import "std:lmk/core";
 import "std:lmk/result";
 
@@ -7,6 +8,21 @@ final class Unit;
 // A copy shares the result, even after the producer has left the scheduler.
 // Use 'await handle' to obtain T. Waiting suspends only the current task.
 final class Task[type T] {
+    // Bind this producer to a source. Copies of the handle share the
+    // cancellation request, even if the source was already cancelled.
+    #native("lm_cancel_bind")
+    public fn withCancellation(this, token:CancellationToken):Task[T];
+
+    // A timeout owns its target and drains it before raising ETIMEDOUT.
+    #native("lm_timeout")
+    public fn timeout(this, ctx: Context, milliseconds:int):Task[T];
+
+    public fn deadline(this, ctx: Context, instant: int):Task[T] {
+        let now = monotonicMilliseconds();
+        if instant <= now { return this.timeout(ctx, 0); }
+        return this.timeout(ctx, instant - now);
+    }
+
     // Request cooperative cancellation. Only the first accepted request
     // returns true. Cleanup can still be running when cancel returns.
     #native("lm_task_cancel")
@@ -29,26 +45,26 @@ final class Task[type T] {
     // Observe the producer without propagating its cancellation or failure
     // to this waiter. Cancelling the waiter itself still interrupts await.
     #intrinsic("task_outcome")
-    public fn outcome(this): Task[TaskOutcome[T]];
+    public fn outcome(this, ctx: Context): Task[TaskOutcome[T]];
 
     #intrinsic("task_then")
-    public fn then[type U](this, callback: fn(T) => U): Task[U];
+    public fn then[type U](this, ctx: Context, callback: fn(T) => U): Task[U];
 
     #intrinsic("task_catch")
-    public fn catch(this, callback: fn(Error) => T): Task[T];
+    public fn catch(this, ctx: Context, callback: fn(Error) => T): Task[T];
 }
 
 // Schedule a closure or a named function on the current event loop.
 // Captures are evaluated before the caller receives the handle.
 #intrinsic("spawn")
-fn spawn[type T](work: fn() => T): Task[T];
+fn spawn[type T](ctx: Context, work: fn() => T): Task[T];
 
 #intrinsic("spawn")
-fn spawn(work: fn()): Task[Unit];
+fn spawn(ctx: Context, work: fn()): Task[Unit];
 
 // Start a one-shot libuv timer. The caller chooses when to await it.
 #native("lm_sleep")
-fn sleep(milliseconds: int): Task[Unit];
+fn sleep(ctx: Context, milliseconds: int): Task[Unit];
 
 // Offer the next runnable task a turn immediately.
 #native("lm_yield")
