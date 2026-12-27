@@ -1,25 +1,121 @@
 import "std:lmk/core";
 import "std:lmk/float";
+import "std:lmk/base";
 
-/**
- * Utility function used to get the square root of a number. This only accepts
- * `float64` as input. Therefore, you would need to cast the value you are testing
- * to a float64.
- */
-fn squareRoot(num: float64): float64 {
-    let maxIterations: int = 10;
-    let mut iterations: int = 0;
-    let mut result: float64 = num;
+/// Return the binary64 square root, preserving signed zero.
+/// A negative input produces NaN at runtime and fails in `comptime`.
+#native("sqrt")
+fn squareRoot(num: float64): float64;
 
-    // While there are more iterations to make...
-    while iterations < maxIterations {
-        // Then this is found.
-        result = result - (result * result - num) / (2 * result);
+/// Return the sine of an angle in radians.
+#native("sin")
+fn sin(radians: float64): float64;
 
-        // Move this forward.
-        iterations = iterations + 1;
+/// Return the cosine of an angle in radians.
+#native("cos")
+fn cos(radians: float64): float64;
+
+/// Return the tangent of an angle in radians.
+#native("tan")
+fn tan(radians: float64): float64;
+
+/// Return the principal arcsine in radians. The real domain is `[-1, 1]`.
+#native("asin")
+fn asin(value: float64): float64;
+
+/// Return the principal arccosine in radians. The real domain is `[-1, 1]`.
+#native("acos")
+fn acos(value: float64): float64;
+
+/// Return the principal arctangent in radians.
+#native("atan")
+fn atan(value: float64): float64;
+
+/// Return the angle in radians from the positive x-axis to the point `(x, y)`. The vertical coordinate comes first.
+#native("atan2")
+fn atan2(y: float64, x: float64): float64;
+
+/// Return the Euclidean length of `(x, y)`.
+#native("hypot")
+fn hypot(x: float64, y: float64): float64;
+
+/// Raise the base value to the given power.
+#native("pow")
+fn pow(baseValue: float64, exponent: float64): float64;
+
+/// Return Euler's number raised to `value`.
+#native("exp")
+fn exp(value: float64): float64;
+
+/// Return the natural logarithm.
+#native("log")
+fn ln(value: float64): float64;
+
+/// Return the base-two logarithm of `value`.
+#native("log2")
+fn log2(value: float64): float64;
+
+/// Return the base-ten logarithm of `value`.
+#native("log10")
+fn log10(value: float64): float64;
+
+/// Round down to the nearest integer.
+#native("floor")
+fn floor(value: float64): float64;
+
+/// Round up to the nearest integer.
+#native("ceil")
+fn ceil(value: float64): float64;
+
+/// Round half-way cases away from zero.
+#native("round")
+fn round(value: float64): float64;
+
+/// Return the floating-point magnitude, mapping negative zero to positive zero.
+#native("fabs")
+fn absolute(value: float64): float64;
+
+/// Return `true` for finite values, including either signed zero. Infinities and NaN yield
+/// `false`.
+#native("lm_finite")
+fn isFinite(value: float64): boolean;
+
+/// Test whether `value` is a floating-point NaN.
+#native("lm_nan")
+fn isNaN(value: float64): boolean;
+
+/// Return the binary64 approximation of the ratio of a circle's circumference to its diameter.
+fn pi(): float64 {
+    return 3.141592653589793;
+}
+
+/// Return the smaller value. Ties keep `a` and a NaN in either argument propagates.
+fn min[type T == NumberType](a: T, b: T): T {
+    if b != b || b < a {
+        return b;
     }
+    return a;
+}
 
-    // Return the result we have collated.
-    return result;
+/// Return the larger value. Ties keep `a` and a NaN in either argument propagates.
+fn max[type T == NumberType](a: T, b: T): T {
+    if b != b || b > a {
+        return b;
+    }
+    return a;
+}
+
+/// Limit `value` to the inclusive interval `[low, high]`. Reversed or NaN bounds panic. A NaN
+/// input value passes through.
+fn clamp[type T == NumberType](value: T, low: T, high: T): T {
+    if !(low <= high) {
+        panic("Invalid clamp bounds");
+    }
+    if value < low {
+        return low;
+    }
+    if value > high {
+        return high;
+    }
+    return value;
 }

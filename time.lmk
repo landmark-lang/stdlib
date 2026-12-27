@@ -1,0 +1,6 @@
+import "std:lmk/core";
+
+/// Unix epoch milliseconds for timestamps. Use monotonicMilliseconds()
+/// from the prelude for elapsed time, deadlines and benchmarks.
+#native("lm_unix_ms")
+fn unixMilliseconds(): int;

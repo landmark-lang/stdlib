@@ -1,39 +1,56 @@
 import "std:lmk/context";
 import "std:async/task";
 
-// Run a named, isolated calculation on the libuv worker pool. Workers
-// accept scalars or synchronized handles and return a scalar by value.
-// Ordinary spawn remains the entry point for cooperative Landmark code.
+/// Run a named, isolated calculation on the libuv worker pool. Workers
+/// accept scalars or synchronized handles and return a scalar by value.
+/// Ordinary spawn remains the entry point for cooperative Landmark code.
 #intrinsic("parallel")
 fn parallel[type T, type U](ctx: Context, work: fn(T) => U, input: T): Task[U];
 
+/// A shared integer for communication between workers. Operations are sequentially consistent.
 final class AtomicInt {
+    /// Allocate an atomic integer in `ctx` initialized to `value`.
     #native("lm_atomic_new")
     public fn new(ctx: Context, value: int): AtomicInt;
+
+    /// Read the current value atomically.
     #native("lm_atomic_load")
     public fn load(this): int;
+
+    /// Replace the current value atomically.
     #native("lm_atomic_store")
     public fn store(this, value: int);
-    // Returns the old value. All operations are sequentially consistent.
+    /// Returns the old value. All operations are sequentially consistent.
     #native("lm_atomic_add")
     public fn fetchAdd(this, delta: int): int;
+
+    /// Atomically store `replacement` only if the current value equals `expected`. Return whether
+    /// the exchange succeeded.
     #native("lm_atomic_compare")
     public fn compareExchange(this, expected: int, replacement: int): boolean;
 }
 
-// Bounded FIFO. A closed channel rejects writes. Existing items can
-// still be received. Neither operation waits for another participant.
+/// Bounded FIFO. A closed channel rejects writes. Existing items can
+/// still be received. Neither operation waits for another participant.
 final class IntChannel {
+    /// Create an empty channel in `ctx` with room for `capacity` integers. Capacity must be
+    /// positive.
     #native("lm_channel_new")
     public fn new(ctx: Context, capacity: int): IntChannel;
+
+    /// Enqueue one integer immediately. Return `false` if the channel is full or closed.
     #native("lm_channel_send")
     public fn trySend(this, value: int): boolean;
+
+    /// Remove the oldest queued integer. An empty channel yields `None`, even after closure.
     #intrinsic("channel_receive")
     public fn tryReceive(this): Option[int];
-    // A scalar fallback lets an isolated worker consume a message
-    // without transferring an Option or a reference between threads.
+    /// A scalar fallback lets an isolated worker consume a message
+    /// without transferring an Option or a reference between threads.
     #native("lm_channel_receive_or")
     public fn receiveOr(this, fallback: int): int;
+
+    /// Reject future sends while allowing receivers to drain queued values.
     #native("lm_channel_close")
     public fn close(this);
 }

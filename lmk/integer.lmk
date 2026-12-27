@@ -1,17 +1,257 @@
 import "std:lmk/base";
 
+/// A signed 16-bit integer.
 final class int16;
 
+/// A signed 32-bit integer.
 final class int32;
 
+/// A signed 64-bit integer.
 final class int64;
 
+/// A signed 128-bit integer.
 final class int128;
 
+/// An unsigned 16-bit integer.
 final class uint16;
 
+/// An unsigned 32-bit integer.
 final class uint32;
 
+/// An unsigned 64-bit integer.
 final class uint64;
 
+/// An unsigned 128-bit integer.
 final class uint128;
+
+impl int16 {
+    /// Return the largest representable `int16`, `32767`.
+    public fn max(): Self {
+        return 32767 as int16;
+    }
+
+    /// Return the smallest representable `int16`, `-32768`.
+    public fn min(): Self {
+        return -int16::max() - (1 as int16);
+    }
+
+    /// Return zero as `int16`.
+    public fn zero(): Self {
+        return 0 as int16;
+    }
+
+    /// Return one as `int16`.
+    public fn one(): Self {
+        return 1 as int16;
+    }
+
+    /// Return the magnitude. Calling this on `int16::min()` traps because the result would
+    /// overflow.
+    public fn abs(this): Self {
+        if this < int16::zero() {
+            return -this;
+        }
+        return this;
+    }
+}
+
+impl int32 {
+    /// Return the largest representable `int32`, `2147483647`.
+    public fn max(): Self {
+        return 2147483647 as int32;
+    }
+
+    /// Return the smallest representable `int32`, `-2147483648`.
+    public fn min(): Self {
+        return -int32::max() - (1 as int32);
+    }
+
+    /// Return zero as `int32`.
+    public fn zero(): Self {
+        return 0 as int32;
+    }
+
+    /// Return one as `int32`.
+    public fn one(): Self {
+        return 1 as int32;
+    }
+
+    /// Return the magnitude. Calling this on `int32::min()` traps because the result would
+    /// overflow.
+    public fn abs(this): Self {
+        if this < int32::zero() {
+            return -this;
+        }
+        return this;
+    }
+}
+
+impl int64 {
+    /// Return the largest representable `int64`, `9223372036854775807`.
+    public fn max(): Self {
+        return 9223372036854775807 as int64;
+    }
+
+    /// Return the smallest representable `int64`, `-9223372036854775808`.
+    public fn min(): Self {
+        return -int64::max() - (1 as int64);
+    }
+
+    /// Return zero as `int64`.
+    public fn zero(): Self {
+        return 0 as int64;
+    }
+
+    /// Return one as `int64`.
+    public fn one(): Self {
+        return 1 as int64;
+    }
+
+    /// Return the magnitude. Calling this on `int64::min()` traps because the result would
+    /// overflow.
+    public fn abs(this): Self {
+        if this < int64::zero() {
+            return -this;
+        }
+        return this;
+    }
+}
+
+impl int128 {
+    /// Return the largest representable `int128`, `170141183460469231731687303715884105727`.
+    public fn max(): Self {
+        return 170141183460469231731687303715884105727 as int128;
+    }
+
+    /// Return the smallest representable `int128`, `-170141183460469231731687303715884105728`.
+    public fn min(): Self {
+        return -int128::max() - (1 as int128);
+    }
+
+    /// Return zero as `int128`.
+    public fn zero(): Self {
+        return 0 as int128;
+    }
+
+    /// Return one as `int128`.
+    public fn one(): Self {
+        return 1 as int128;
+    }
+
+    /// Return the magnitude. Calling this on `int128::min()` traps because the result would
+    /// overflow.
+    public fn abs(this): Self {
+        if this < int128::zero() {
+            return -this;
+        }
+        return this;
+    }
+}
+
+impl uint16 {
+    /// Return the largest representable `uint16`, `65535`.
+    public fn max(): Self {
+        return 65535 as uint16;
+    }
+
+    /// Return zero, the lower bound of `uint16`.
+    public fn min(): Self {
+        return 0 as uint16;
+    }
+
+    /// Return zero as `uint16`.
+    public fn zero(): Self {
+        return 0 as uint16;
+    }
+
+    /// Return one as `uint16`.
+    public fn one(): Self {
+        return 1 as uint16;
+    }
+
+    /// Return the receiver unchanged. Unsigned values are already nonnegative.
+    public fn abs(this): Self {
+        return this;
+    }
+}
+
+impl uint32 {
+    /// Return the largest representable `uint32`, `4294967295`.
+    public fn max(): Self {
+        return 4294967295 as uint32;
+    }
+
+    /// Return zero, the lower bound of `uint32`.
+    public fn min(): Self {
+        return 0 as uint32;
+    }
+
+    /// Return zero as `uint32`.
+    public fn zero(): Self {
+        return 0 as uint32;
+    }
+
+    /// Return one as `uint32`.
+    public fn one(): Self {
+        return 1 as uint32;
+    }
+
+    /// Return the receiver unchanged. Unsigned values are already nonnegative.
+    public fn abs(this): Self {
+        return this;
+    }
+}
+
+impl uint64 {
+    /// Return the largest representable `uint64`, `18446744073709551615`.
+    public fn max(): Self {
+        return 18446744073709551615 as uint64;
+    }
+
+    /// Return zero, the lower bound of `uint64`.
+    public fn min(): Self {
+        return 0 as uint64;
+    }
+
+    /// Return zero as `uint64`.
+    public fn zero(): Self {
+        return 0 as uint64;
+    }
+
+    /// Return one as `uint64`.
+    public fn one(): Self {
+        return 1 as uint64;
+    }
+
+    /// Return the receiver unchanged. Unsigned values are already nonnegative.
+    public fn abs(this): Self {
+        return this;
+    }
+}
+
+impl uint128 {
+    /// Return the largest representable `uint128`, `340282366920938463463374607431768211455`.
+    public fn max(): Self {
+        return 340282366920938463463374607431768211455 as uint128;
+    }
+
+    /// Return zero, the lower bound of `uint128`.
+    public fn min(): Self {
+        return 0 as uint128;
+    }
+
+    /// Return zero as `uint128`.
+    public fn zero(): Self {
+        return 0 as uint128;
+    }
+
+    /// Return one as `uint128`.
+    public fn one(): Self {
+        return 1 as uint128;
+    }
+
+    /// Return the receiver unchanged. Unsigned values are already nonnegative.
+    public fn abs(this): Self {
+        return this;
+    }
+}

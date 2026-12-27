@@ -1,0 +1,75 @@
+import "std:lmk/core";
+import "std:lmk/float";
+import "std:lmk/result";
+import "std:lmk/string";
+
+/// Parse a signed integer without trimming spaces or accepting radix prefixes.
+/// @param text ASCII digits with an optional leading sign. Letters are case-insensitive.
+/// @param radix Base from 2 through 36, inclusive.
+/// @returns `None` for invalid digits, a bad radix or overflow.
+fn parseInt(text: string, radix: int): Option[int] {
+    let length = text.byteLength();
+    if radix < 2 || radix > 36 || length == 0 {
+        return None;
+    }
+    let first = text.byteAt(0) as int;
+    let negative = first == 45;
+    let mut i = 0;
+    if negative || first == 43 {
+        i = 1;
+    }
+    if i == length {
+        return None;
+    }
+
+    // Accumulate a negative result to represent the minimum signed value.
+    let mut limit = -int::max();
+    if negative {
+        limit = int::min();
+    }
+    let threshold = limit / radix;
+    let mut value = 0;
+    while i < length {
+        let code = text.byteAt(i) as int;
+        let mut digit = code - 48;
+        if code >= 65 && code <= 90 {
+            digit = code - 55;
+        } else if code >= 97 && code <= 122 {
+            digit = code - 87;
+        } else if code < 48 || code > 57 {
+            return None;
+        }
+        if digit >= radix || value < threshold {
+            return None;
+        }
+        value *= radix;
+        if value < limit + digit {
+            return None;
+        }
+        value -= digit;
+        i += 1;
+    }
+    if negative {
+        return Some(value);
+    }
+    return Some(-value);
+}
+
+/// Parse a signed decimal integer. Return `None` on invalid input or overflow.
+fn parseInt(text: string): Option[int] {
+    return parseInt(text, 10);
+}
+
+/// Convert a complete decimal token to a finite binary64 value. The native parser signals failure
+/// with NaN.
+#native("lm_parse_decimal")
+internal fn decimalValue(text: string): float64;
+
+/// Parse a finite decimal number with an optional sign and exponent.
+fn parseFloat(text: string): Option[float64] {
+    let number = decimalValue(text);
+    if number != number {
+        return None;
+    }
+    return Some(number);
+}

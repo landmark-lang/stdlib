@@ -1,0 +1,59 @@
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/result";
+import "std:lmk/array";
+import "std:lmk/string";
+import "std:lmk/ext/string";
+
+/// Encode every byte as two lowercase hexadecimal digits in `ctx`, preserving leading zeroes.
+fn encodeHex(ctx: Context, data: Array[byte]): string {
+    let alphabet = "0123456789abcdef";
+    let mut out = Array[byte]::ofSize(__local, data.size() * 2);
+    let mut i = 0;
+    while i < data.size() {
+        let n = data[i] as int;
+        out[i * 2] = alphabet.byteAt(n >> 4);
+        out[i * 2 + 1] = alphabet.byteAt(n & 15);
+        i += 1;
+    }
+    return string::fromUtf8(ctx, out).unwrap();
+}
+
+/// Decode one ASCII hexadecimal digit of either case. Return `-1` for any other code point.
+fn hexDigit(code: int): int {
+    if code >= 48 && code <= 57 {
+        return code - 48;
+    }
+    if code >= 65 && code <= 70 {
+        return code - 55;
+    }
+    if code >= 97 && code <= 102 {
+        return code - 87;
+    }
+    return -1;
+}
+
+/// Reject odd lengths, separators and prefixes. Check the complete input
+/// before allocating in a potentially long-lived destination.
+fn decodeHex(ctx: Context, text: string): Option[Array[byte]] {
+    let size = text.byteLength();
+    if size % 2 != 0 {
+        return None;
+    }
+    let mut i = 0;
+    while i < size {
+        if hexDigit(text.byteAt(i) as int) < 0 {
+            return None;
+        }
+        i += 1;
+    }
+    let mut out = Array[byte]::ofSize(ctx, size / 2);
+    i = 0;
+    while i < size {
+        let hi = hexDigit(text.byteAt(i) as int);
+        let lo = hexDigit(text.byteAt(i + 1) as int);
+        out[i / 2] = (hi * 16 + lo) as byte;
+        i += 2;
+    }
+    return Some(out);
+}

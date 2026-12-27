@@ -1,25 +1,37 @@
 import "std:lmk/core";
 
-// Primitive handle to a growing arena. A context is obtained from a
-// lifetime declaration, a context literal or a caller. Its statistics
-// distinguish live payload bytes from capacity retained until release.
+/// Primitive handle to a growing arena. A context is obtained from a
+/// lifetime declaration, a context literal or a caller. Its statistics
+/// distinguish live payload bytes from capacity retained until release.
 final class Context {
+    /// Return the number of payload bytes charged to this lifetime.
     #native("lm_region_bytes")
     public fn allocatedBytes(this): int;
+
+    /// Sum the reserved byte capacities of all arena blocks in this lifetime.
     #native("lm_region_capacity")
     public fn capacity(this): int;
+
+    /// Return the number of allocations tracked by this lifetime.
     #native("lm_region_objects")
     public fn objects(this): int;
+
+    /// Return the runtime's current reference count for this lifetime.
     #native("lm_region_refs")
     public fn references(this): int;
+
+    /// Test whether `address` resolves to a managed allocation in this lifetime.
     #native("lm_region_owns")
     public fn owns(this, address: any): boolean;
 
-    // Totals on this event loop, excluding static and native scratch space.
+    /// Totals on this event loop, excluding static and native scratch space.
     #native("lm_region_count")
     public fn activeLifetimes(): int;
+
+    /// Return the total bytes reserved by tracked arenas on the current event loop.
     #native("lm_region_total")
     public fn reservedBytes(): int;
 }
 
+/// Another spelling of `Context` for APIs that accept a lifetime.
 type Lifetime = Context;

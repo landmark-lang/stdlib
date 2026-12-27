@@ -1,0 +1,13 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/array";
+
+/// Compute SHA-256 over all bytes, including embedded zeroes.
+/// @returns A 32-byte digest in `ctx`.
+#native("lm_crypto_sha256")
+fn sha256(ctx: Context, data: Array[byte]): Array[byte];
+
+/// Authenticate every byte of `data` with HMAC-SHA-256.
+/// @returns A 32-byte tag in `ctx`.
+#native("lm_crypto_hmac256")
+fn hmacSha256(ctx: Context, key: Array[byte], data: Array[byte]): Array[byte];

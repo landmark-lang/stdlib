@@ -1,21 +1,26 @@
 import "std:lmk/core";
 import "std:lmk/string";
 
+/// Error details required for propagation through `raise` and recovery with `try`.
 base RuntimeError {
-    // The error message associated with this runtime error.
+    /// The error message associated with this runtime error.
     public fn message(this): string;
 
-    // The stack trace associated with this runtime error.
+    /// The stack trace associated with this runtime error.
     public fn stackTrace(this): string;
 
-    // Our error code.
+    /// Return the machine-readable identifier used to distinguish error conditions.
     public fn code(this): string;
 }
 
+/// An optional value. Match on `Some(value)` or `None`.
 enum Option[type T] {
+    /// No value is present.
     None,
+    /// A value of type `T` is present.
     Some(T),
 
+    /// Return the contained value or panic if this is `None`.
     fn unwrap(this): T {
         return match this {
             Some(value) => value,
@@ -23,10 +28,36 @@ enum Option[type T] {
         };
     }
 
+    /// Return the payload when present, otherwise return `fallback`.
+    fn unwrapOr(this, fallback: T): T {
+        return match this {
+            Some(value) => value,
+            None => fallback,
+        };
+    }
+
+    /// Transform a present value once. An absent value remains `None`.
+    fn map[type U](this, transform: fn(T) => U): Option[U] {
+        return match this {
+            Some(value) => Some(transform(value)),
+            None => None,
+        };
+    }
+
+    /// Call `transform` only for `Some` and return its optional result directly.
+    fn andThen[type U](this, transform: fn(T) => Option[U]): Option[U] {
+        return match this {
+            Some(value) => transform(value),
+            None => None,
+        };
+    }
+
+    /// Return `true` when there is no payload.
     fn isNone(this): boolean {
         return !this.isSome();
     }
 
+    /// Return `true` when there is a payload.
     fn isSome(this): boolean {
         return match this {
             None => false,
@@ -35,6 +66,7 @@ enum Option[type T] {
     }
 }
 
+/// Standard runtime error carrying a message, stack trace and machine-readable code.
 class Error {
     exclusive rawMessage: string;
 
@@ -44,6 +76,7 @@ class Error {
 }
 
 impl Error {
+    /// Construct an error with an existing stack trace, preserving its diagnostic context.
     public fn new(message: string, stackTrace: string, code: string): Self {
         return Self {
             rawMessage: message,
@@ -52,6 +85,7 @@ impl Error {
         };
     }
 
+    /// Construct an error with an empty trace and a code callers can match.
     public fn new(message: string, code: string): Self {
         return Self {
             rawMessage: message,
@@ -60,6 +94,7 @@ impl Error {
         };
     }
 
+    /// Copy the diagnostic fields of any `RuntimeError` into a standard `Error`.
     public fn from[type E == RuntimeError](error: E): Self {
         return Self {
             rawMessage: error.message(),
@@ -70,25 +105,48 @@ impl Error {
 }
 
 impl RuntimeError for Error {
+    /// Return the stored human-readable explanation.
     public fn message(this): string {
         return this.rawMessage;
     }
 
+    /// Return the recorded trace, or an empty string when no trace is available.
     public fn stackTrace(this): string {
         return this.rawStackTrace;
     }
 
+    /// Return the error identifier callers can compare without parsing the message.
     public fn code(this): string {
         return this.rawCode;
     }
 }
 
-// A result contains exactly one active payload. A failed call cannot expose
-// a partially initialized success value, including through pattern matching.
+/// A result contains exactly one active payload. A failed call cannot expose
+/// a partially initialized success value, including through pattern matching.
 enum Result[type T, type E == RuntimeError] {
+    /// The operation succeeded with a value of type `T`.
     Okay(T),
+    /// The operation failed with an error of type `E`.
     Err(E),
 
+    /// Transform a success once and pass failures through unchanged.
+    public fn map[type U](this, transform: fn(T) => U): Result[U, E] {
+        return match this {
+            Okay(item) => Okay(transform(item)),
+            Err(problem) => Err(problem),
+        };
+    }
+
+    /// Chain a fallible operation after success. A failure skips `transform` and propagates
+    /// unchanged.
+    public fn andThen[type U](this, transform: fn(T) => Result[U, E]): Result[U, E] {
+        return match this {
+            Okay(item) => transform(item),
+            Err(problem) => Err(problem),
+        };
+    }
+
+    /// Test whether the operation succeeded.
     public fn isOkay(this): boolean {
         return match this {
             Okay(_) => true,
@@ -96,10 +154,12 @@ enum Result[type T, type E == RuntimeError] {
         };
     }
 
+    /// Test whether the operation failed.
     public fn isErr(this): boolean {
         return !this.isOkay();
     }
 
+    /// Return `Some` with the success payload, or `None` for an error.
     public fn value(this): Option[T] {
         return match this {
             Okay(item) => Some(item),
@@ -107,6 +167,7 @@ enum Result[type T, type E == RuntimeError] {
         };
     }
 
+    /// Return `Some` with the error, or `None` for a success.
     public fn error(this): Option[E] {
         return match this {
             Okay(_) => None,
@@ -114,6 +175,7 @@ enum Result[type T, type E == RuntimeError] {
         };
     }
 
+    /// Return the success payload or panic with the error message.
     public fn unwrap(this): T {
         return match this {
             Okay(item) => item,
@@ -121,6 +183,7 @@ enum Result[type T, type E == RuntimeError] {
         };
     }
 
+    /// Return the error or panic if the operation succeeded.
     public fn unwrapErr(this): E {
         return match this {
             Okay(_) => panic("Expected Err"),
@@ -128,6 +191,7 @@ enum Result[type T, type E == RuntimeError] {
         };
     }
 
+    /// Return the success payload, falling back to `fallback` on failure.
     public fn unwrapOr(this, fallback: T): T {
         return match this {
             Okay(item) => item,
@@ -138,9 +202,12 @@ enum Result[type T, type E == RuntimeError] {
 
 // Normalize custom errors at the propagation boundary. Typed Result values
 // constructed directly by a caller may still carry their original error type.
+/// Transfer a normalized error to the runtime's propagation mechanism.
 #intrinsic("raise")
 internal fn raiseError(error: Error): Never;
 
+/// Propagate a `RuntimeError` as an `Error`. Wrap the calling operation with `try` to receive a
+/// `Result`.
 fn raise[type E == RuntimeError](error: E): Never {
     raiseError(Error::from(error));
 }

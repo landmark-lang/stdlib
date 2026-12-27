@@ -1,85 +1,119 @@
 import "std:lmk/core";
 
+/// Construct a value of the implementing type from a value of type `T`.
 base From[type T] {
+    /// Convert `value` into the implementing type.
     public fn from(value: T): Self;
 }
 
+/// Supply the conversion used by `value as T`. Implement `Into[string]` to support formatting.
 base Into[type T] {
+    /// Convert the receiver to `T` with the `as` operator.
     #operator("as")
     public fn into(this): T;
 }
 
+/// Types that support unary negation.
 base Negatable {
+    /// Return the result of unary `-` applied to the receiver.
     #operator("-")
     public fn negate(this): Self;
 }
 
+/// Assignment operators that update a receiver using a right operand of type `T`.
 base Assignable[type T] {
+    /// Add `other` to the receiver with `+=` and return the result.
     #operator("+=")
     internal fn assignAdd(mut this, other: T): Self;
 
+    /// Subtract `other` from the receiver with `-=` and return the result.
     #operator("-=")
     internal fn assignSubtract(mut this, other: T): Self;
 
+    /// Multiply the receiver by `other` with `*=` and return the result.
     #operator("*=")
     internal fn assignMultiply(mut this, other: T): Self;
 
+    /// Divide the receiver by `other` with `/=` and return the result.
     #operator("/=")
     internal fn assignDivide(mut this, other: T): Self;
 
+    /// Replace the receiver with the remainder from `%=` and return it.
     #operator("%=")
     internal fn assignRemainder(mut this, other: T): Self;
 
+    /// Assign `other` with `=` and return the updated value.
     #operator("=")
     internal fn assignInline(mut this, other: T): Self;
 }
 
+/// Binary arithmetic with a right operand of type `T` and a result of the receiver's type.
 base Evaluatable[type T] {
+    /// Return the sum `this + other`.
     #operator("+")
     internal fn add(this, other: T): Self;
 
+    /// Return the difference `this - other`.
     #operator("-")
     internal fn subtract(this, other: T): Self;
 
+    /// Return the product `this * other`.
     #operator("*")
     internal fn multiply(this, other: T): Self;
 
+    /// Return the quotient `this / other`.
     #operator("/")
     internal fn divide(this, other: T): Self;
 
+    /// Return the remainder `this % other`.
     #operator("%")
     internal fn remainder(this, other: T): Self;
 }
 
+/// A wrapper that exposes an underlying value of type `T`.
 base Box[type T] {
+    /// Return the wrapped representation.
     internal fn shadow(this): T;
 }
 
+/// Types that release resources when their owning value is dropped.
 base Droppable {
+    /// Release the resources owned by this value during destruction.
     internal fn drop(this);
 }
 
+/// Marker for reference representations excluded as direct `Ref` pointees.
 base ReferenceType;
 
+/// Numeric bounds, magnitude and identities for generic arithmetic.
 base NumberType {
+    /// Return the largest finite value of this type.
     public fn max(): Self;
 
+    /// Return the lowest finite value of this type.
     public fn min(): Self;
 
+    /// Return the magnitude. The most negative signed integer has no representable magnitude.
     public fn abs(this): Self;
 
+    /// Return the additive identity.
     public fn zero(): Self;
 
+    /// Return the multiplicative identity.
     public fn one(): Self;
 }
 
+/// Equality and strict comparison operators for values of the same type.
 base Comparable {
+    /// Test whether `this > other`.
     #operator(">")
     public fn greater(this, other: Self): boolean;
 
+    /// Test whether `this < other`.
     #operator("<")
     public fn lesser(this, other: Self): boolean;
 
+    /// Test whether `this == other`.
     #operator("==")
     public fn equals(this, other: Self): boolean;
 }

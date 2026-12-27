@@ -2,18 +2,108 @@ import "std:lmk/context";
 import "std:lmk/core";
 import "std:lmk/base";
 
+/// A fixed-length sequence with zero-based indexing. Copies share the underlying storage.
 class Array[type T] {
+    /// Allocate a fixed-size array of zero-initialized elements.
+    /// @param ctx Lifetime of the backing storage.
+    /// @param count Number of elements.
     #intrinsic("array")
     public fn ofSize(ctx: Context, count: int): Array[T];
 
+    /// Return the number of elements in the array.
     #native("lm_count")
     public fn size(this): int;
 
+    /// Read an element by index. Negative indices and indices at or beyond `size()` trap.
     #operator("[]")
     #intrinsic("get")
     public fn get(this, index: int): T;
 
+    /// Replace an existing element. Out-of-bounds indices trap.
     #operator("[]=")
     #intrinsic("set")
     public fn set(mut this, index: int, value: T);
+}
+
+/// Half-open view into the same allocation. The ordinary Array field keeps
+/// its backing arena alive when a view is returned or captured.
+class Slice[type T] {
+    exclusive data: Array[T];
+    exclusive offset: int;
+    exclusive count: int;
+
+    /// View the range `[start, end)` without copying. Invalid bounds panic.
+    /// @param data Array that supplies the backing storage.
+    /// @param start First index to include, from zero through `end`.
+    /// @param end Exclusive upper bound, at most `data.size()`.
+    public fn from(data: Array[T], start: int, end: int): Self {
+        if start < 0 || start > end || end > data.size() {
+            panic("Invalid slice range");
+        }
+        return Self { data: data, offset: start, count: end - start };
+    }
+
+    /// Return the number of elements visible through this view.
+    public fn size(this): int {
+        return this.count;
+    }
+
+    /// Read an element relative to the start of the view. An invalid index panics.
+    #operator("[]")
+    public fn get(this, index: int): T {
+        if index < 0 || index >= this.count {
+            panic("Slice index out of bounds");
+        }
+        return this.data[this.offset + index];
+    }
+
+    /// Write through to the underlying array. An index outside this view panics.
+    #operator("[]=")
+    public fn set(mut this, index: int, value: T) {
+        if index < 0 || index >= this.count {
+            panic("Slice index out of bounds");
+        }
+        this.data[this.offset + index] = value;
+    }
+
+    /// View the half-open range `[start, end)` relative to this slice. Invalid ranges panic.
+    public fn slice(this, start: int, end: int): Self {
+        if start < 0 || start > end || end > this.count {
+            panic("Invalid slice range");
+        }
+        return Slice[T]::from(this.data, this.offset + start, this.offset + end);
+    }
+
+    /// Assign `value` to every element in the view, leaving the rest of the array unchanged.
+    public fn fill(mut this, value: T) {
+        let mut i = 0;
+        while i < this.count {
+            this.data[this.offset + i] = value;
+            i += 1;
+        }
+    }
+
+    /// Copy all elements from `other` into this slice, even when the two ranges overlap.
+    /// Panics if the lengths differ.
+    public fn copyFrom(mut this, other: Slice[T]) {
+        if this.count != other.count {
+            panic("Slice lengths differ");
+        }
+        let mut i = 0;
+        while i < this.count {
+            let mut index = i;
+            if this.offset > other.offset {
+                index = this.count - 1 - i;
+            }
+            this.data[this.offset + index] = other[index];
+            i += 1;
+        }
+    }
+}
+
+impl Array {
+    /// Share the elements in `[start, end)` with a slice. Invalid ranges panic.
+    public fn slice(this, start: int, end: int): Slice[T] {
+        return Slice[T]::from(this, start, end);
+    }
 }

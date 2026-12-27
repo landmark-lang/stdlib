@@ -1,0 +1,90 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/array";
+import "std:lmk/memory";
+import "std:collection/linear";
+
+/// A single-pass pull stream. Copies share the cursor. Each adapter pulls
+/// only as far as its next output and owns no intermediate collection.
+class LazyIterator[type T] {
+    exclusive pull: fn() => Option[T];
+
+    /// Wrap a callback that produces one item per call and signals exhaustion with `None`.
+    public fn from(source: fn() => Option[T]): Self {
+        return Self { pull: source };
+    }
+
+    /// Pull the next item from the shared cursor. Return `None` at the end.
+    public fn next(this): Option[T] {
+        let read = this.pull;
+        return read();
+    }
+
+    /// Lazily apply `transform` to each item as the resulting stream is consumed.
+    public fn map[type U](this, transform: fn(T) => U): LazyIterator[U] {
+        let input = this;
+        return LazyIterator[U]::from(fn(): Option[U] {
+            return input.next().map(transform);
+        });
+    }
+
+    /// Pull items until `keep` accepts one or the input ends. Rejected items are consumed.
+    public fn filter(this, keep: fn(T) => boolean): Self {
+        let input = this;
+        return LazyIterator[T]::from(fn(): Option[T] {
+            let mut item = input.next();
+            while item.isSome() {
+                if keep(item.unwrap()) {
+                    return item;
+                }
+                item = input.next();
+            }
+            return None;
+        });
+    }
+
+    /// Consume the remaining items in order, passing the accumulator and each item to `combine`.
+    /// Empty input returns `initial`.
+    public fn fold[type U](this, initial: U, combine: fn(U, T) => U): U {
+        let mut value = initial;
+        let mut item = this.next();
+        while item.isSome() {
+            value = combine(value, item.unwrap());
+            item = this.next();
+        }
+        return value;
+    }
+}
+
+impl Slice {
+    /// Allocate a cursor in `ctx` over the existing slice. Writes to unread elements remain
+    /// visible.
+    public fn stream(this, ctx: Context): LazyIterator[T] {
+        let items = this;
+        let position = copy(ctx, 0);
+        return LazyIterator[T]::from(fn(): Option[T] {
+            let i = position.deref().unwrap();
+            if i >= items.size() {
+                return None;
+            }
+            position.set(i + 1);
+            return Some(items[i]);
+        });
+    }
+}
+
+impl Array {
+    /// Traverse the array in index order without copying its elements. The cursor lives in `ctx`.
+    public fn stream(this, ctx: Context): LazyIterator[T] {
+        return this.slice(0, this.size()).stream(ctx);
+    }
+}
+
+impl List {
+    /// Traverse the list's current view. The length is fixed and a later resize can detach the
+    /// list from this storage.
+    public fn stream(this, ctx: Context): LazyIterator[T] {
+        return this.view().stream(ctx);
+    }
+}

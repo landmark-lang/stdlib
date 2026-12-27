@@ -1,7 +1,13 @@
 
 # Landmark standard library
 
-This is where the standard library goes. There is a single file at the root of the standard library which has the name `std.lmk`. This file is imported by the compiler by default every time a program is made. So, you see, the thing is now that by default it includes everything required for Console IO, handling strings, handling numbers, handling types, and that's it.
+The compiler imports `std.lmk` into every program. See [Standard library foundations](FOUNDATIONS.md) for numeric operations, collections, parsers, cryptography, host services, tests and the remaining implementation sequence.
+
+## Writing API documentation
+
+Place Markdown in consecutive `///` lines or a `/** … */` block immediately above the declaration and any attributes. Add `@param name description` and `@returns description` for signature help. Keep implementation notes in ordinary comments. See [Environment](lmk/env.lmk) for examples.
+
+Document each overload where it is declared. Mention units, bounds, failure behavior and whether the caller receives a copy or a shared view when these affect how to use the API. The language server's SDK test checks that public declarations have documentation in the editor index.
 
 ## Unicode strings
 
@@ -25,6 +31,8 @@ fn main() {
 - Decoding substitutes U+FFFD for a malformed UTF-8 prefix. `correct()` rewrites a mutable string with the repaired encoding. Keep incomplete byte sequences across I/O reads until the message is complete.
 
 ### Formatting values
+
+Use `format` for messages with a known structure, such as `"{0} at byte {1}".format(__local, [reason, offset])`. Use `join` for a sequence of fields with a common separator and `StringBuilder` for fragments produced incrementally while parsing or decoding.
 
 `"{1} {0} {1}".format(__local, [42, "hello"])` produces `"hello 42 hello"`. Indexes are zero-based. Double braces `{{` and `}}` escape literal braces. Missing or malformed indexes remain in the template, and braces in argument values are never interpreted again.
 

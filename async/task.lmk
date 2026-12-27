@@ -2,21 +2,27 @@ import "std:lmk/context";
 import "std:lmk/core";
 import "std:lmk/result";
 
-// A completed operation with no payload still has an awaitable result.
+/// A completed operation with no payload still has an awaitable result.
 final class Unit;
 
-// A copy shares the result, even after the producer has left the scheduler.
-// Use 'await handle' to obtain T. Waiting suspends only the current task.
+/// A copy shares the result, even after the producer has left the scheduler.
+/// Use 'await handle' to obtain T. Waiting suspends only the current task.
 final class Task[type T] {
-    // Bind this producer to a source. Copies of the handle share the
-    // cancellation request, even if the source was already cancelled.
+    /// Bind this producer to a source. Copies of the handle share the
+    /// cancellation request, even if the source was already cancelled.
     #native("lm_cancel_bind")
     public fn withCancellation(this, token: CancellationToken): Task[T];
 
-    // A timeout owns its target and drains it before raising ETIMEDOUT.
+    /// If the timer wins, cancel the target and wait for cleanup before raising `ETIMEDOUT`.
+    /// @param ctx Lifetime of the timeout task.
+    /// @param milliseconds Relative timeout. Negative durations trap.
     #native("lm_timeout")
     public fn timeout(this, ctx: Context, milliseconds: int): Task[T];
 
+    /// Apply a deadline using the monotonic clock. An elapsed deadline requests a zero-length
+    /// timeout.
+    /// @param ctx Lifetime of the timeout task.
+    /// @param instant Absolute time in milliseconds from `monotonicMilliseconds()`.
     public fn deadline(this, ctx: Context, instant: int): Task[T] {
         let now = monotonicMilliseconds();
         if instant <= now {
@@ -25,57 +31,71 @@ final class Task[type T] {
         return this.timeout(ctx, instant - now);
     }
 
-    // Request cooperative cancellation. Only the first accepted request
-    // returns true. Cleanup can still be running when cancel returns.
+    /// Request cooperative cancellation. Only the first accepted request
+    /// returns true. Cleanup can still be running when cancel returns.
     #native("lm_task_cancel")
     public fn cancel(this): boolean;
 
-    // A successful value is available. isCompleted also includes failure
-    // and cancellation after the last defer has finished.
+    /// A successful value is available. isCompleted also includes failure
+    /// and cancellation after the last defer has finished.
     #native("lm_task_ready")
     public fn isReady(this): boolean;
 
+    /// Return whether the producer finished with cancellation as its outcome.
     #native("lm_task_cancelled")
     public fn isCancelled(this): boolean;
 
+    /// Check whether cancellation was requested, including while cleanup is still running.
     #native("lm_task_cancellation_requested")
     public fn isCancellationRequested(this): boolean;
 
+    /// Return whether the task has finished successfully, failed or completed cancellation.
     #native("lm_task_completed")
     public fn isCompleted(this): boolean;
 
-    // Observe the producer without propagating its cancellation or failure
-    // to this waiter. Cancelling the waiter itself still interrupts await.
+    /// Observe the producer without propagating its cancellation or failure
+    /// to this waiter. Cancelling the waiter itself still interrupts await.
     #intrinsic("task_outcome")
     public fn outcome(this, ctx: Context): Task[TaskOutcome[T]];
 
+    /// Transform a successful result in a continuation. Failure and cancellation skip the
+    /// callback.
+    /// @param ctx Lifetime of the continuation task.
+    /// @param callback Function called with the producer's value.
     #intrinsic("task_then")
     public fn then[type U](this, ctx: Context, callback: fn(T) => U): Task[U];
 
+    /// Recover from a failed task by returning a replacement value. Successful values pass
+    /// through and cancellation remains distinct.
+    /// @param ctx Lifetime of the continuation task.
+    /// @param callback Error handler that returns a value of type `T`.
     #intrinsic("task_catch")
     public fn catch(this, ctx: Context, callback: fn(Error) => T): Task[T];
 }
 
-// Keep the completer with the producer and give consumers only task().
-// Copies share one result on the current event loop. Creating the result
-// does not schedule a coroutine or reserve a worker.
+/// Keep the completer with the producer and give consumers only task().
+/// Copies share one result on the current event loop. Creating the result
+/// does not schedule a coroutine or reserve a worker.
 final class TaskCompleter[type T] {
     exclusive handle: Task[T];
 
+    /// Create a pending task without scheduling a producer.
+    /// @param ctx Lifetime of the shared result.
     public fn new(ctx: Context): Self {
         return Self { handle: TaskCompleter[T]::pending(ctx) };
     }
 
+    /// Return the shared handle that consumers can await.
     public fn task(this): Task[T] {
         return this.handle;
     }
 
-    // Only the first completion, failure or cancellation returns true.
+    /// Only the first completion, failure or cancellation returns true.
     public fn complete(this, value: T): boolean {
         return TaskCompleter[T]::resolvePending(this.handle, value);
     }
 
-    // Deliver an error to waiters without raising it in the producer.
+    /// Deliver an error to waiters without raising it in the producer.
     public fn completeError[type E == RuntimeError](this, error: E): boolean {
         if this.isCompleted() {
             return false;
@@ -83,54 +103,68 @@ final class TaskCompleter[type T] {
         return TaskCompleter[T]::rejectPending(this.handle, Error::from(error));
     }
 
+    /// Cancel the shared pending task. Return `false` if it has already settled.
     public fn cancel(this): boolean {
         return this.handle.cancel();
     }
 
+    /// Test whether the shared task has a final outcome, including errors and cancellation.
     public fn isCompleted(this): boolean {
         return this.handle.isCompleted();
     }
 
+    /// Allocate the pending result without starting a producer task.
     #intrinsic("task_pending")
     exclusive fn pending(ctx: Context): Task[T];
 
+    /// Publish `value` if this caller wins the first completion.
     #intrinsic("task_resolve")
     exclusive fn resolvePending(handle: Task[T], value: T): boolean;
 
+    /// Publish `error` if the result is still pending.
     #intrinsic("task_reject")
     exclusive fn rejectPending(handle: Task[T], error: Error): boolean;
 }
 
 impl TaskCompleter[Unit] {
+    /// Complete a pending task with `Unit`. Subsequent attempts return `false`.
     public fn complete(this): boolean {
         let value: Unit;
         return this.complete(value);
     }
 }
 
+/// Short name for the producer side of a manually completed task.
 type Completer[type T] = TaskCompleter[T];
 
-// Schedule a closure or a named function on the current event loop.
-// Captures are evaluated before the caller receives the handle.
+/// Schedule a closure or a named function on the current event loop.
+/// Captures are evaluated before the caller receives the handle.
 #intrinsic("spawn")
 fn spawn[type T](ctx: Context, work: fn() => T): Task[T];
 
+/// Schedule a function with no return value. Await its `Task[Unit]` to wait for completion.
 #intrinsic("spawn")
 fn spawn(ctx: Context, work: fn()): Task[Unit];
 
-// Start a one-shot libuv timer. The caller chooses when to await it.
+/// Start a one-shot timer and return its task immediately.
+/// @param ctx Lifetime of the timer task.
+/// @param milliseconds Nonnegative delay. A negative duration traps.
 #native("lm_sleep")
 fn sleep(ctx: Context, milliseconds: int): Task[Unit];
 
-// Offer the next runnable task a turn immediately.
+/// Offer the next runnable task a turn immediately.
 #native("lm_yield")
 fn yieldNow();
 
-// The older Promise spelling describes the same handle and result.
+/// The older Promise spelling describes the same handle and result.
 type Promise[type T] = Task[T];
 
+/// Final state of a producer observed through `Task.outcome(ctx)`.
 enum TaskOutcome[type T] {
+    /// The producer returned a value.
     Completed(T),
+    /// The producer finished cancellation and cleanup.
     Cancelled,
+    /// The producer raised the enclosed error.
     Failed(Error),
 }

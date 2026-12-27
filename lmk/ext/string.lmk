@@ -1,9 +1,12 @@
+import "std:lmk/context";
+import "std:lmk/array";
 import "std:lmk/string";
 import "std:lmk/iterable";
 import "std:lmk/core";
 import "std:lmk/result";
 
 impl Utf8Cursor {
+    /// Decode the next scalar and advance the cursor. Return `None` at the end.
     public fn next(mut this): Option[int] {
         let value = this.read();
         if value < 0 {
@@ -14,7 +17,7 @@ impl Utf8Cursor {
 }
 
 impl string {
-    // Out-of-range indices never wrap around to the other end.
+    /// Read the Unicode scalar at a zero-based index. Negative and out-of-range indices yield `None`.
     public fn codePointAt(this, index: int): Option[int] {
         if index < 0 {
             return None;
@@ -32,17 +35,19 @@ impl string {
 }
 
 impl Iterable[int] for string {
-    // The bidirectional iterator needs a snapshot. Use cursor(ctx) or
-    // forEach for a forward-only stream without a code point array.
+    /// The bidirectional iterator needs a snapshot. Use cursor(ctx) or
+    /// forEach for a forward-only stream without a code point array.
     public fn iter(this): Iterator[int, string] {
         return Iterator[int, string]::from(this.codePoints(__object));
     }
 
+    /// Return the first Unicode scalar, or `None` for empty text.
     public fn first(this): Option[int] {
         let mut input = this.cursor(__local);
         return input.next();
     }
 
+    /// Scan to the last Unicode scalar. Empty text yields `None`.
     public fn last(this): Option[int] {
         let mut input = this.cursor(__local);
         let mut item = input.next();
@@ -56,14 +61,17 @@ impl Iterable[int] for string {
         return None;
     }
 
+    /// Read the first scalar without advancing. Use `cursor(ctx).next()` for repeated reads.
     public fn next(this): Option[int] {
         return this.first();
     }
 
+    /// Read the last scalar without advancing. Use `iter()` for bidirectional traversal.
     public fn previous(this): Option[int] {
         return this.last();
     }
 
+    /// Call `predicate` once per decoded Unicode scalar, in order.
     public fn forEach(this, predicate: fn(int)) {
         let mut input = this.cursor(__local);
         let mut item = input.next();
@@ -73,6 +81,24 @@ impl Iterable[int] for string {
         }
     }
 
+    /// Reverse UTF-8 code points while keeping the bytes within each code point in order.
     #native("lm_reverse")
     public fn reverse(this): string;
+}
+
+impl string {
+    /// Copy valid UTF-8 into `ctx`. Invalid input yields `None` before any destination allocation.
+    public fn fromUtf8(ctx: Context, bytes: Array[byte]): Option[string] {
+        let mut cursor = Utf8Cursor::from(bytes);
+        while cursor.read() >= 0 {
+            if cursor.hasErrors() {
+                return None;
+            }
+        }
+        return Some(string::validatedBytes(ctx, bytes));
+    }
+
+    /// Copy an array already checked by `fromUtf8` into a string in `ctx`.
+    #native("lm_string_bytes")
+    exclusive fn validatedBytes(ctx: Context, bytes: Array[byte]): string;
 }
