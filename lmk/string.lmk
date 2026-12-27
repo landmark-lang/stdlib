@@ -5,7 +5,7 @@ import "std:lmk/array";
 
 // A cursor owns a snapshot of the bytes. Only the cursor changes as it
 // advances. No array of decoded integers is needed for streaming.
-internal class Utf8Cursor {
+class Utf8Cursor {
     exclusive data: Array[byte];
     exclusive offset: int;
 

@@ -56,6 +56,60 @@ final class Task[type T] {
     public fn catch(this, ctx: Context, callback: fn(Error) => T): Task[T];
 }
 
+// Keep the completer with the producer and give consumers only task().
+// Copies share one result on the current event loop. Creating the result
+// does not schedule a coroutine or reserve a worker.
+final class TaskCompleter[type T] {
+    exclusive handle: Task[T];
+
+    public fn new(ctx: Context): Self {
+        return Self { handle: TaskCompleter[T]::pending(ctx) };
+    }
+
+    public fn task(this): Task[T] {
+        return this.handle;
+    }
+
+    // Only the first completion, failure or cancellation returns true.
+    public fn complete(this, value: T): boolean {
+        return TaskCompleter[T]::resolvePending(this.handle, value);
+    }
+
+    // Deliver an error to waiters without raising it in the producer.
+    public fn completeError[type E == RuntimeError](this, error: E): boolean {
+        if this.isCompleted() {
+            return false;
+        }
+        return TaskCompleter[T]::rejectPending(this.handle, Error::from(error));
+    }
+
+    public fn cancel(this): boolean {
+        return this.handle.cancel();
+    }
+
+    public fn isCompleted(this): boolean {
+        return this.handle.isCompleted();
+    }
+
+    #intrinsic("task_pending")
+    exclusive fn pending(ctx: Context): Task[T];
+
+    #intrinsic("task_resolve")
+    exclusive fn resolvePending(handle: Task[T], value: T): boolean;
+
+    #intrinsic("task_reject")
+    exclusive fn rejectPending(handle: Task[T], error: Error): boolean;
+}
+
+impl TaskCompleter[Unit] {
+    public fn complete(this): boolean {
+        let value: Unit;
+        return this.complete(value);
+    }
+}
+
+type Completer[type T] = TaskCompleter[T];
+
 // Schedule a closure or a named function on the current event loop.
 // Captures are evaluated before the caller receives the handle.
 #intrinsic("spawn")

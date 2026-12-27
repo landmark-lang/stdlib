@@ -30,9 +30,31 @@ fn main() {
 
 A mixed array literal passed to `format` or `string::formatArgs` uses the compiler's `#stringify` method attribute. Each element is evaluated once in source order and converted with `as string` before constructing the array. Built-in conversions cover strings, numbers and booleans. Implement `Into[string]` for user types. A value without a conversion produces a compile error. Existing homogeneous arrays also work directly. To save mixed arguments for multiple calls, use `string::formatArgs(ctx, [...])`. Ordinary array literals remain homogeneous.
 
+## Completing a task from a callback
+
+Use `TaskCompleter[T]::new(ctx)` when another part of your program decides when a value is ready. Keep the completer in the callback and give callers the ordinary `Task[T]` returned by `task()`. Creating a completer allocates the result in `ctx` and schedules no work. `Completer[T]` is a shorter spelling.
+
+```landmark
+fn main() {
+    let answer = TaskCompleter[int]::new(__local);
+    let task = answer.task();
+    let producer = spawn(__local, fn() {
+        answer.complete(42);
+    });
+    Console::printLine((await task) as string);
+    await producer;
+}
+```
+
+The first call to `complete(value)`, `completeError(error)` or `cancel()` returns `true` and wakes all waiters. Later attempts return `false`. Copies of the completer share this decision. Use `isCompleted()` to check for any terminal state. For a signal without a payload, call `complete()` on a `TaskCompleter[Unit]`.
+
+Pass any `RuntimeError` to `completeError`. The producer continues, and consumers can use `try(await task)`, `task.catch(ctx, handler)` or `await task.outcome(ctx)`. Cancelling the shared task directly, through a token or through a timeout also settles the completer. Cancelling a separate task that is waiting on it only interrupts that waiter.
+
+Complete on the event loop that created the task. Each await receives a copy of the result, so use `Ref[T]` for values that implement `Droppable`. An unobserved completer can be discarded. If a waiter is still waiting when the event loop drains, the runtime reports unfinished work.
+
 ## Task-based I/O in Landmark
 
-The standard library imports these classes automatically. Creating an operation schedules a task on the current loop. Use `await` to suspend the caller. Use `await operation.outcome()` when the caller should handle a failure or cancellation itself.
+The standard library imports these classes automatically. Creating an operation schedules a task on the current loop. Use `await` to suspend the caller. Use `await operation.outcome(__local)` when the caller should handle a failure or cancellation itself.
 
 ### TCP
 
