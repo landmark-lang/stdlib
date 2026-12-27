@@ -2,47 +2,35 @@ import "std:lmk/core";
 import "std:lmk/integer";
 
 base IndexedCollection[type K, type V] {
-	#operator("[]")
-	public
-	fn get(this, key: K): V;
+    #operator("[]")
+    public fn get(this, key: K): V;
 
-	#operator("[]=")
-	public
-	fn set(mut this, key: K, value: V);
+    #operator("[]=")
+    public fn set(mut this, key: K, value: V);
 }
 
 base Collection[type T] {
-	public
-	fn add(mut this, value: T);
+    public fn add(mut this, value: T);
 
-	public
-	fn remove(mut this, value: T);
+    public fn remove(mut this, value: T);
 
-	public
-	fn contains(this, value: T): boolean;
+    public fn contains(this, value: T): boolean;
 
-	public
-	fn size(this): int;
+    public fn size(this): int;
 }
 
 base Sortable[type T] {
-	public
-	fn sort(mut this, predicate: fn(T, T) => boolean);
+    public fn sort(mut this, predicate: fn(T, T) => boolean);
 }
 
 base Sliceable[type T] {
-	public
-	fn slice(this, start: int): Self;
+    public fn slice(this, start: int): Self;
 
-	public
-	fn slice(this, start: int, end: int): Self;
+    public fn slice(this, start: int, end: int): Self;
 
-
-	public
-	fn window(this, size: fn(int, int)): Self;
+    public fn window(this, size: fn(int, int)): Self;
 }
 
 base Reducible {
-	public
-	fn reduce[type T](this, initialValue: T, reducer: fn(T, Self) => T): T;
+    public fn reduce[type T](this, initialValue: T, reducer: fn(T, Self) => T): T;
 }

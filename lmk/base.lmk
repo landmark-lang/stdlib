@@ -1,109 +1,85 @@
 import "std:lmk/core";
 
 base From[type T] {
-	public
-	fn from(value: T): Self;
+    public fn from(value: T): Self;
 }
 
 base Into[type T] {
-	#operator("as")
-	public
-	fn into(this): T;
+    #operator("as")
+    public fn into(this): T;
 }
 
 base Negatable {
-	#operator("-")
-	public
-	fn negate(this): Self;
+    #operator("-")
+    public fn negate(this): Self;
 }
 
 base Assignable[type T] {
-	#operator("+=")
-	internal
-	fn assignAdd(mut this, other: T): Self;
+    #operator("+=")
+    internal fn assignAdd(mut this, other: T): Self;
 
-	#operator("-=")
-	internal
-	fn assignSubtract(mut this, other: T): Self;
+    #operator("-=")
+    internal fn assignSubtract(mut this, other: T): Self;
 
-	#operator("*=")
-	internal
-	fn assignMultiply(mut this, other: T): Self;
+    #operator("*=")
+    internal fn assignMultiply(mut this, other: T): Self;
 
-	#operator("/=")
-	internal
-	fn assignDivide(mut this, other: T): Self;
+    #operator("/=")
+    internal fn assignDivide(mut this, other: T): Self;
 
-	#operator("%=")
-	internal
-	fn assignRemainder(mut this, other: T): Self;
+    #operator("%=")
+    internal fn assignRemainder(mut this, other: T): Self;
 
-	#operator("=")
-	internal
-	fn assignInline(mut this, other: T): Self;
+    #operator("=")
+    internal fn assignInline(mut this, other: T): Self;
 }
 
 base Evaluatable[type T] {
-	#operator("+")
-	internal
-	fn add(this, other: T): Self;
+    #operator("+")
+    internal fn add(this, other: T): Self;
 
-	#operator("-")
-	internal
-	fn subtract(this, other: T): Self;
+    #operator("-")
+    internal fn subtract(this, other: T): Self;
 
-	#operator("*")
-	internal
-	fn multiply(this, other: T): Self;
+    #operator("*")
+    internal fn multiply(this, other: T): Self;
 
-	#operator("/")
-	internal
-	fn divide(this, other: T): Self;
+    #operator("/")
+    internal fn divide(this, other: T): Self;
 
-	#operator("%")
-	internal
-	fn remainder(this, other: T): Self;
+    #operator("%")
+    internal fn remainder(this, other: T): Self;
 }
 
 base Box[type T] {
-	internal
-	fn shadow(this): T;
+    internal fn shadow(this): T;
 }
 
 base Droppable {
-	internal
-	fn drop(this);
+    internal fn drop(this);
 }
 
 base ReferenceType;
 
 base NumberType {
-	public
-	fn max(): Self;
+    public fn max(): Self;
 
-	public
-	fn min(): Self;
+    public fn min(): Self;
 
-	public
-	fn abs(this): Self;
+    public fn abs(this): Self;
 
-	public
-	fn zero(): Self;
+    public fn zero(): Self;
 
-	public
-	fn one(): Self;
+    public fn one(): Self;
 }
 
 base Comparable {
-	#operator(">")
-	public
-	fn greater(this, other: Self): boolean;
+    #operator(">")
+    public fn greater(this, other: Self): boolean;
 
-	#operator("<")
-	public
-	fn lesser(this, other: Self): boolean;
+    #operator("<")
+    public fn lesser(this, other: Self): boolean;
 
-	#operator("==")
-	public
-	fn equals(this, other: Self): boolean;
+    #operator("==")
+    public fn equals(this, other: Self): boolean;
 }

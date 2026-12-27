@@ -9,9 +9,11 @@ class Array[type T] {
     #native("lm_count")
     public fn size(this): int;
 
-    #operator("[]") #intrinsic("get")
+    #operator("[]")
+    #intrinsic("get")
     public fn get(this, index: int): T;
 
-    #operator("[]=") #intrinsic("set")
+    #operator("[]=")
+    #intrinsic("set")
     public fn set(mut this, index: int, value: T);
 }

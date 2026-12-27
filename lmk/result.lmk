@@ -2,88 +2,85 @@ import "std:lmk/core";
 import "std:lmk/string";
 
 base RuntimeError {
-	// The error message associated with this runtime error.
-	public fn message(this): string;
+    // The error message associated with this runtime error.
+    public fn message(this): string;
 
-	// The stack trace associated with this runtime error.
-	public fn stackTrace(this): string;
+    // The stack trace associated with this runtime error.
+    public fn stackTrace(this): string;
 
-	// Our error code.
-	public fn code(this): string;
+    // Our error code.
+    public fn code(this): string;
 }
 
 enum Option[type T] {
-	None,
-	Some(T),
+    None,
+    Some(T),
 
-	fn unwrap(this): T {
-		return match this {
-			Some(value) => value,
-			None => panic("Called unwrap on a None value"),
-		};
-	}
+    fn unwrap(this): T {
+        return match this {
+            Some(value) => value,
+            None => panic("Called unwrap on a None value"),
+        };
+    }
 
-	fn isNone(this): boolean {
-		return !this.isSome();
-	}
+    fn isNone(this): boolean {
+        return !this.isSome();
+    }
 
-	fn isSome(this): boolean {
-		return match this {
-			None => false,
-			Some(_) => true,
-		};
-	}
+    fn isSome(this): boolean {
+        return match this {
+            None => false,
+            Some(_) => true,
+        };
+    }
 }
 
 class Error {
-	exclusive
-	rawMessage: string;
+    exclusive rawMessage: string;
 
-	exclusive
-	rawStackTrace: string;
+    exclusive rawStackTrace: string;
 
-	exclusive
-	rawCode: string;
+    exclusive rawCode: string;
 }
 
 impl Error {
-	public fn new(message: string, stackTrace: string, code: string): Self {
-		return Self {
-			rawMessage: message,
-			rawStackTrace: stackTrace,
-			rawCode: code,
-		};
-	}
+    public fn new(message: string, stackTrace: string, code: string): Self {
+        return Self {
+            rawMessage: message,
+            rawStackTrace: stackTrace,
+            rawCode: code,
+        };
+    }
 
-	public fn new(message: string, code: string): Self {
-		return Self {
-			rawMessage: message,
-			rawStackTrace: "",
-			rawCode: code,
-		};
-	}
+    public fn new(message: string, code: string): Self {
+        return Self {
+            rawMessage: message,
+            rawStackTrace: "",
+            rawCode: code,
+        };
+    }
 
-	public fn from[type E == RuntimeError](error: E): Self {
-		return Self {
-			rawMessage: error.message(),
-			rawStackTrace: error.stackTrace(),
-			rawCode: error.code(),
-		};
-	}
+    public fn from[type E == RuntimeError](error: E): Self {
+        return Self {
+            rawMessage: error.message(),
+            rawStackTrace: error.stackTrace(),
+            rawCode: error.code(),
+        };
+    }
 }
 
 impl RuntimeError for Error {
-	public fn message(this): string {
-		return this.rawMessage;
-	}
+    public fn message(this): string {
+        return this.rawMessage;
+    }
 
-	public fn stackTrace(this): string {
-		return this.rawStackTrace;
-	}
+    public fn stackTrace(this): string {
+        return this.rawStackTrace;
+    }
 
-	public fn code(this): string {
-		return this.rawCode;
-	}
+    public fn code(this): string {
+        return this.rawCode;
+    }
 }
 
 // A result contains exactly one active payload. A failed call cannot expose
@@ -93,29 +90,49 @@ enum Result[type T, type E == RuntimeError] {
     Err(E),
 
     public fn isOkay(this): boolean {
-        return match this { Okay(_) => true, Err(_) => false, };
+        return match this {
+            Okay(_) => true,
+            Err(_) => false,
+        };
     }
 
-    public fn isErr(this): boolean { return !this.isOkay(); }
+    public fn isErr(this): boolean {
+        return !this.isOkay();
+    }
 
     public fn value(this): Option[T] {
-        return match this { Okay(item) => Some(item), Err(_) => None, };
+        return match this {
+            Okay(item) => Some(item),
+            Err(_) => None,
+        };
     }
 
     public fn error(this): Option[E] {
-        return match this { Okay(_) => None, Err(problem) => Some(problem), };
+        return match this {
+            Okay(_) => None,
+            Err(problem) => Some(problem),
+        };
     }
 
     public fn unwrap(this): T {
-        return match this { Okay(item) => item, Err(problem) => panic(problem.message()), };
+        return match this {
+            Okay(item) => item,
+            Err(problem) => panic(problem.message()),
+        };
     }
 
     public fn unwrapErr(this): E {
-        return match this { Okay(_) => panic("Expected Err"), Err(problem) => problem, };
+        return match this {
+            Okay(_) => panic("Expected Err"),
+            Err(problem) => problem,
+        };
     }
 
     public fn unwrapOr(this, fallback: T): T {
-        return match this { Okay(item) => item, Err(_) => fallback, };
+        return match this {
+            Okay(item) => item,
+            Err(_) => fallback,
+        };
     }
 }
 

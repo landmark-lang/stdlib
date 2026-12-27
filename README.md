@@ -3,6 +3,33 @@
 
 This is where the standard library goes. There is a single file at the root of the standard library which has the name `std.lmk`. This file is imported by the compiler by default every time a program is made. So, you see, the thing is now that by default it includes everything required for Console IO, handling strings, handling numbers, handling types, and that's it.
 
+## Unicode strings
+
+Landmark strings store UTF-8. The default iterator and `forEach` produce integer Unicode scalar values. Combining marks count separately. For example, `"A🌊"` contains two scalars and five bytes. Use `bytes(ctx)` for a byte array or `forEachByte` for a byte callback.
+
+```landmark
+fn main() {
+    let text = "A🌊";
+    let mut cursor = text.cursor(__local);
+    let first = cursor.next().unwrap();
+    let wave = cursor.next().unwrap();
+    let args = string::formatArgs(__local, [text, first, wave, true]);
+    Console::printLine("{0} = {1}, {2} (valid: {3})".format(__local, args));
+}
+```
+
+- `cursor(ctx)` snapshots the bytes and decodes one scalar at a time. `next()` returns `Option[int]`. The lower-level `read()` returns -1 at EOF. Both advance the same cursor. `iter()` materializes a bidirectional snapshot. `codePoints(ctx)` returns an `Array[int]`.
+- `first()`, `last()` and `codePointAt(index)` return `None` when there is no scalar at that position. `length()`, `indexOf(pattern)` and `slice(ctx, start, end)` count scalars from zero. The end is exclusive, bounds are clipped, and a missing search result is -1.
+- `isEmpty()`, `contains(pattern)`, `startsWith(prefix)` and `endsWith(suffix)` use exact comparisons. No case folding or Unicode normalization is performed.
+- `replace(ctx, needle, replacement)` changes the first occurrence. `replaceAll` changes non-overlapping occurrences. An empty needle leaves the string unchanged. `split(ctx, separator)` keeps empty fields and treats an empty separator as no split. Use `separator.join(ctx, fields)` to combine fields.
+- Decoding substitutes U+FFFD for a malformed UTF-8 prefix. `correct()` rewrites a mutable string with the repaired encoding. Keep incomplete byte sequences across I/O reads until the message is complete.
+
+### Formatting values
+
+`"{1} {0} {1}".format(__local, [42, "hello"])` produces `"hello 42 hello"`. Indexes are zero-based. Double braces `{{` and `}}` escape literal braces. Missing or malformed indexes remain in the template, and braces in argument values are never interpreted again.
+
+A mixed array literal passed to `format` or `string::formatArgs` uses the compiler's `#stringify` method attribute. Each element is evaluated once in source order and converted with `as string` before constructing the array. Built-in conversions cover strings, numbers and booleans. Implement `Into[string]` for user types. A value without a conversion produces a compile error. Existing homogeneous arrays also work directly. To save mixed arguments for multiple calls, use `string::formatArgs(ctx, [...])`. Ordinary array literals remain homogeneous.
+
 ## Task-based I/O in Landmark
 
 The standard library imports these classes automatically. Creating an operation schedules a task on the current loop. Use `await` to suspend the caller. Use `await operation.outcome()` when the caller should handle a failure or cancellation itself.

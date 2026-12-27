@@ -1,32 +1,75 @@
 import "std:lmk/string";
 import "std:lmk/iterable";
+import "std:lmk/core";
+import "std:lmk/result";
 
-impl Iterable[byte] for string {
-    public fn iter(this): Iterator[byte, string] {
-        return Iterator[byte, string]::from(this.bytes(__object));
+impl Utf8Cursor {
+    public fn next(mut this): Option[int] {
+        let value = this.read();
+        if value < 0 {
+            return None;
+        }
+        return Some(value);
     }
+}
 
-    public fn first(this): Option[byte] {
-        let mut cursor = this.iter();
-        return cursor.next();
-    }
-
-    public fn last(this): Option[byte] {
-        let items = this.bytes(__object);
-        if items.size() == 0 {return None;}
-        return Some(items[items.size() - 1]);
-    }
-
-    // A string has no cursor. Start at the corresponding boundary.
-    public fn next(this): Option[byte] {return this.first();}
-    public fn previous(this): Option[byte] {return this.last();}
-
-    public fn forEach(this, predicate: fn(byte)) {
-        let items = this.bytes(__object);
+impl string {
+    // Out-of-range indices never wrap around to the other end.
+    public fn codePointAt(this, index: int): Option[int] {
+        if index < 0 {
+            return None;
+        }
+        let mut input = this.cursor(__local);
         let mut i = 0;
-        while i < items.size() {
-            predicate(items[i]);
+        while i < index {
+            if input.read() < 0 {
+                return None;
+            }
             i += 1;
+        }
+        return input.next();
+    }
+}
+
+impl Iterable[int] for string {
+    // The bidirectional iterator needs a snapshot. Use cursor(ctx) or
+    // forEach for a forward-only stream without a code point array.
+    public fn iter(this): Iterator[int, string] {
+        return Iterator[int, string]::from(this.codePoints(__object));
+    }
+
+    public fn first(this): Option[int] {
+        let mut input = this.cursor(__local);
+        return input.next();
+    }
+
+    public fn last(this): Option[int] {
+        let mut input = this.cursor(__local);
+        let mut item = input.next();
+        while item.isSome() {
+            let next = input.next();
+            if next.isNone() {
+                return item;
+            }
+            item = next;
+        }
+        return None;
+    }
+
+    public fn next(this): Option[int] {
+        return this.first();
+    }
+
+    public fn previous(this): Option[int] {
+        return this.last();
+    }
+
+    public fn forEach(this, predicate: fn(int)) {
+        let mut input = this.cursor(__local);
+        let mut item = input.next();
+        while item.isSome() {
+            predicate(item.unwrap());
+            item = input.next();
         }
     }
 

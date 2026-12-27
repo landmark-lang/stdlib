@@ -17,18 +17,22 @@ class Iterator[type T, type TIter == Iterable[T]] {
 
     // Keep the initial cursor position inside the owning type.
     public fn from(items: Array[T]): Self {
-        return Self {items: items, position: 0};
+        return Self { items: items, position: 0 };
     }
 
     public fn next(mut this): Option[T] {
-        if this.position >= this.items.size() { return None; }
+        if this.position >= this.items.size() {
+            return None;
+        }
         let value = this.items[this.position];
         this.position += 1;
         return Some(value);
     }
 
     public fn previous(mut this): Option[T] {
-        if this.position == 0 { return None; }
+        if this.position == 0 {
+            return None;
+        }
         this.position -= 1;
         return Some(this.items[this.position]);
     }

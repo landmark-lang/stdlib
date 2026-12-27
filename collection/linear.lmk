@@ -7,7 +7,9 @@ class List[type T] {
     exclusive rawElements: Array[T];
     exclusive count: int;
 
-    public fn size(this): int { return this.count; }
+    public fn size(this): int {
+        return this.count;
+    }
 
     public fn add(mut this, value: T) {
         if this.count == this.rawElements.size() {
@@ -24,7 +26,9 @@ class List[type T] {
     }
 
     public fn pop(mut this): Option[T] {
-        if this.count == 0 { return None; }
+        if this.count == 0 {
+            return None;
+        }
         this.count -= 1;
         return Some(this.rawElements[this.count]);
     }
@@ -32,12 +36,16 @@ class List[type T] {
 
 impl IndexedCollection[int, T] for List {
     public fn get(this, key: int): T {
-        if key < 0 || key >= this.count { panic("List index out of bounds"); }
+        if key < 0 || key >= this.count {
+            panic("List index out of bounds");
+        }
         return this.rawElements[key];
     }
 
     public fn set(mut this, key: int, value: T) {
-        if key < 0 || key >= this.count { panic("List index out of bounds"); }
+        if key < 0 || key >= this.count {
+            panic("List index out of bounds");
+        }
         this.rawElements[key] = value;
     }
 }

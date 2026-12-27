@@ -1,9 +1,124 @@
 import "std:lmk/context";
 import "std:lmk/base";
 import "std:lmk/core";
-import "std:lmk/collection";
+import "std:lmk/array";
+
+// A cursor owns a snapshot of the bytes. Only the cursor changes as it
+// advances. No array of decoded integers is needed for streaming.
+internal class Utf8Cursor {
+    exclusive data: Array[byte];
+    exclusive offset: int;
+
+    public fn from(data: Array[byte]): Self {
+        return Self { data: data, offset: 0 };
+    }
+
+    // Decode one Unicode scalar or return -1 at EOF. A malformed prefix produces U+FFFD and
+    // leaves the first unrelated byte for the next call, even at EOF.
+    public fn read(mut this): int {
+        if this.offset >= this.data.size() {
+            return -1;
+        }
+        let lead = this.data[this.offset] as int;
+        this.offset += 1;
+        if lead < 128 {
+            return lead;
+        }
+        if lead < 194 || lead > 244 {
+            return 65533;
+        }
+
+        let mut remaining = 1;
+        let mut code = lead & 31;
+        let mut low = 128;
+        let mut high = 191;
+        if lead >= 240 {
+            remaining = 3;
+            code = lead & 7;
+            if lead == 240 {
+                low = 144;
+            }
+            if lead == 244 {
+                high = 143;
+            }
+        } else if lead >= 224 {
+            remaining = 2;
+            code = lead & 15;
+            if lead == 224 {
+                low = 160;
+            }
+            if lead == 237 {
+                high = 159;
+            }
+        }
+
+        while remaining > 0 {
+            if this.offset >= this.data.size() {
+                return 65533;
+            }
+            let trail = this.data[this.offset] as int;
+            if trail < low || trail > high {
+                return 65533;
+            }
+            this.offset += 1;
+            code = (code << 6) | (trail & 63);
+            low = 128;
+            high = 191;
+            remaining -= 1;
+        }
+        return code;
+    }
+}
+
+// Appending to a string copies the previous contents. Merge equally sized
+// groups of fragments so a long transformation avoids copying every prefix.
+// Only the final result is allocated in the caller's requested lifetime.
+class StringBuilder {
+    exclusive parts: Array[string];
+    exclusive count: int;
+
+    public fn create(ctx: Context): Self {
+        return Self { parts: Array[string]::ofSize(ctx, 64), count: 0 };
+    }
+
+    public fn add(mut this, piece: string) {
+        let mut value = piece;
+        let mut level = 0;
+        let mut used = this.count;
+        while (used & 1) != 0 {
+            let mut left = this.parts[level];
+            left.append(__object, value);
+            value = left;
+            level += 1;
+            used = used >> 1;
+        }
+        this.parts[level] = value;
+        this.count += 1;
+    }
+
+    public fn addCode(mut this, code: int) {
+        let mut piece = "";
+        piece.append(__object, code);
+        this.add(piece);
+    }
+
+    public fn finish(this, ctx: Context): string {
+        let mut value = "";
+        let mut level = 63;
+        while level >= 0 {
+            if ((this.count >> level) & 1) != 0 {
+                value.append(__local, this.parts[level]);
+            }
+            level -= 1;
+        }
+        let mut result = "";
+        result.append(ctx, value);
+        return result;
+    }
+}
 
 class string {}
+
 impl string {
     #intrinsic("bytes")
     public fn bytes(this, ctx: Context): Array[byte];
@@ -20,6 +135,260 @@ impl string {
     #native("lm_remove")
     public fn removeAll(this, ctx: Context, pattern: string): string;
 
-    #operator("==") #intrinsic("equal")
+    #operator("==")
+    #intrinsic("equal")
     public fn equals(this, other: string): boolean;
+
+    public fn isEmpty(this): boolean {
+        return this == "";
+    }
+
+    public fn cursor(this, ctx: Context): Utf8Cursor {
+        return Utf8Cursor::from(this.bytes(ctx));
+    }
+
+    // Count Unicode scalar values, not UTF-8 bytes or grapheme clusters.
+    public fn length(this): int {
+        let mut input = this.cursor(__local);
+        let mut count = 0;
+        while input.read() >= 0 {
+            count += 1;
+        }
+        return count;
+    }
+
+    public fn codePoints(this, ctx: Context): Array[int] {
+        let raw = this.bytes(__local);
+        let mut input = Utf8Cursor::from(raw);
+        let mut count = 0;
+        while input.read() >= 0 {
+            count += 1;
+        }
+        let mut result = Array[int]::ofSize(ctx, count);
+        input = Utf8Cursor::from(raw);
+        let mut i = 0;
+        while i < count {
+            result[i] = input.read();
+            i += 1;
+        }
+        return result;
+    }
+
+    public fn forEachByte(this, predicate: fn(byte)) {
+        let raw = this.bytes(__local);
+        let mut i = 0;
+        while i < raw.size() {
+            predicate(raw[i]);
+            i += 1;
+        }
+    }
+
+    // Re-encode the decoded scalars. append(int) already implements UTF-8
+    // encoding, so multibyte sequences are never appended as separate scalars.
+    public fn correct(mut this) {
+        let mut input = this.cursor(__local);
+        let mut output = StringBuilder::create(__local);
+        let mut item = input.read();
+        while item >= 0 {
+            output.addCode(item);
+            item = input.read();
+        }
+        this = output.finish(__object);
+    }
+
+    // Check lengths by subtraction to avoid overflowing start + length.
+    exclusive fn matchesAt(items: Array[int], start: int, length: int, needle: Array[int]): boolean {
+        if start < 0 || length < 0 || length > needle.size() || start > items.size() - length {
+            return false;
+        }
+        let mut i = 0;
+        while i < length {
+            if items[start + i] != needle[i] {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    exclusive fn equalRange(this, start: int, length: int, other: string): boolean {
+        return string::matchesAt(this.codePoints(__local), start, length, other.codePoints(__local));
+    }
+
+    public fn startsWith(this, prefix: string): boolean {
+        return this.equalRange(0, prefix.length(), prefix);
+    }
+
+    public fn endsWith(this, suffix: string): boolean {
+        let items = this.codePoints(__local);
+        let needle = suffix.codePoints(__local);
+        return string::matchesAt(items, items.size() - needle.size(), needle.size(), needle);
+    }
+
+    // Return the first zero-based scalar index, or -1 for a missing match.
+    public fn indexOf(this, pattern: string): int {
+        let items = this.codePoints(__local);
+        let needle = pattern.codePoints(__local);
+        let mut i = 0;
+        while i <= items.size() - needle.size() {
+            if string::matchesAt(items, i, needle.size(), needle) {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    public fn contains(this, pattern: string): boolean {
+        return this.indexOf(pattern) >= 0;
+    }
+
+    // Half-open interval, clipped to the available scalar indices.
+    public fn slice(this, ctx: Context, start: int, end: int): string {
+        let mut input = this.cursor(__local);
+        let mut output = StringBuilder::create(__local);
+        let mut i = 0;
+        while i < end {
+            let item = input.read();
+            if item < 0 {
+                break;
+            }
+            if i >= start {
+                output.addCode(item);
+            }
+            i += 1;
+        }
+        return output.finish(ctx);
+    }
+
+    exclusive fn substitute(this, ctx: Context, pattern: string, replacement: string, all: boolean): string {
+        if pattern.isEmpty() {
+            return this;
+        }
+        let items = this.codePoints(__local);
+        let needle = pattern.codePoints(__local);
+        let mut output = StringBuilder::create(__local);
+        let mut i = 0;
+        let mut found = false;
+        while i < items.size() {
+            if (all || !found) && string::matchesAt(items, i, needle.size(), needle) {
+                output.add(replacement);
+                i += needle.size();
+                found = true;
+            } else {
+                output.addCode(items[i]);
+                i += 1;
+            }
+        }
+        return output.finish(ctx);
+    }
+
+    public fn replace(this, ctx: Context, needle: string, replacement: string): string {
+        return this.substitute(ctx, needle, replacement, false);
+    }
+
+    public fn replaceAll(this, ctx: Context, needle: string, replacement: string): string {
+        return this.substitute(ctx, needle, replacement, true);
+    }
+
+    // Split on non-overlapping separators. Keep leading, trailing and
+    // adjacent empty fields. An empty separator leaves the input intact.
+    public fn split(this, ctx: Context, separator: string): Array[string] {
+        let items = this.codePoints(__local);
+        let needle = separator.codePoints(__local);
+        let mut count = 1;
+        let mut i = 0;
+        while needle.size() > 0 && i < items.size() {
+            if string::matchesAt(items, i, needle.size(), needle) {
+                count += 1;
+                i += needle.size();
+            } else {
+                i += 1;
+            }
+        }
+
+        let mut fields = Array[string]::ofSize(ctx, count);
+        let mut field = StringBuilder::create(__local);
+        let mut index = 0;
+        i = 0;
+        while i < items.size() {
+            if needle.size() > 0 && string::matchesAt(items, i, needle.size(), needle) {
+                fields[index] = field.finish(ctx);
+                index += 1;
+                field = StringBuilder::create(__local);
+                i += needle.size();
+            } else {
+                field.addCode(items[i]);
+                i += 1;
+            }
+        }
+        fields[index] = field.finish(ctx);
+        return fields;
+    }
+
+    public fn join(this, ctx: Context, parts: Array[string]): string {
+        let mut output = StringBuilder::create(__local);
+        let mut i = 0;
+        while i < parts.size() {
+            if i > 0 {
+                output.add(this);
+            }
+            output.add(parts[i]);
+            i += 1;
+        }
+        return output.finish(ctx);
+    }
+
+    // Convert each argument once. Literal arrays opt in to element-wise
+    // 'as string' before array construction, so their source types may differ.
+    #stringify
+    public fn formatArgs[type T](ctx: Context, args: Array[T]): Array[string] {
+        let mut values = Array[string]::ofSize(ctx, args.size());
+        let mut i = 0;
+        while i < args.size() {
+            values[i] = args[i] as string;
+            i += 1;
+        }
+        return values;
+    }
+
+    #stringify
+    public fn format[type T](this, ctx: Context, args: Array[T]): string {
+        return this.interpolate(ctx, string::formatArgs(__local, args));
+    }
+
+    // Scan the original template once. Never reparse a substituted value.
+    // Double braces escape a brace. Invalid and missing indices stay literal.
+    exclusive fn interpolate(this, ctx: Context, values: Array[string]): string {
+        let items = this.codePoints(__local);
+        let mut output = StringBuilder::create(__local);
+        let mut i = 0;
+        while i < items.size() {
+            let code = items[i];
+            i += 1;
+            if (code == 123 || code == 125) && i < items.size() && items[i] == code {
+                output.addCode(code);
+                i += 1;
+                continue;
+            }
+            if code == 123 {
+                let mut j = i;
+                let mut index = 0;
+                while j < items.size() && items[j] >= 48 && items[j] <= 57 {
+                    // Stop accumulating once the index cannot be in bounds.
+                    if index <= values.size() {
+                        index = index * 10 + (items[j] - 48);
+                    }
+                    j += 1;
+                }
+                if j > i && j < items.size() && items[j] == 125 && index < values.size() {
+                    output.add(values[index]);
+                    i = j + 1;
+                    continue;
+                }
+            }
+            output.addCode(code);
+        }
+        return output.finish(ctx);
+    }
 }

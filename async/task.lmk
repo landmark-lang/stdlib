@@ -11,15 +11,17 @@ final class Task[type T] {
     // Bind this producer to a source. Copies of the handle share the
     // cancellation request, even if the source was already cancelled.
     #native("lm_cancel_bind")
-    public fn withCancellation(this, token:CancellationToken):Task[T];
+    public fn withCancellation(this, token: CancellationToken): Task[T];
 
     // A timeout owns its target and drains it before raising ETIMEDOUT.
     #native("lm_timeout")
-    public fn timeout(this, ctx: Context, milliseconds:int):Task[T];
+    public fn timeout(this, ctx: Context, milliseconds: int): Task[T];
 
-    public fn deadline(this, ctx: Context, instant: int):Task[T] {
+    public fn deadline(this, ctx: Context, instant: int): Task[T] {
         let now = monotonicMilliseconds();
-        if instant <= now { return this.timeout(ctx, 0); }
+        if instant <= now {
+            return this.timeout(ctx, 0);
+        }
         return this.timeout(ctx, instant - now);
     }
 

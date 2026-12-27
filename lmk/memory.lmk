@@ -33,6 +33,7 @@ final class Ref[type T != ReferenceType] {
     #intrinsic("unlock")
     public fn unlock(this);
 }
+
 impl ReferenceType for Ref {}
 
 impl From[any] for Ref {
