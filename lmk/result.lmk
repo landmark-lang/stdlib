@@ -200,6 +200,8 @@ enum Result[type T, type E == RuntimeError] {
     }
 }
 
+type SimpleResult[type T] = Result[T, Error];
+
 // Normalize custom errors at the propagation boundary. Typed Result values
 // constructed directly by a caller may still carry their original error type.
 /// Transfer a normalized error to the runtime's propagation mechanism.
