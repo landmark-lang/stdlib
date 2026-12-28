@@ -1,0 +1,538 @@
+import "std:io/io";
+import "std:net/address";
+import "std:async/task";
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:lmk/string";
+import "std:lmk/memory";
+import "std:lmk/result";
+
+/// Select the versions allowed by a TLS endpoint.
+enum TlsVersion {
+    /// Prefer TLS 1.3 and permit TLS 1.2. This is the default.
+    Automatic,
+    /// Require exactly TLS 1.2.
+    Tls12,
+    /// Require exactly TLS 1.3.
+    Tls13,
+}
+
+/// Settings copied into an immutable TLS configuration at construction.
+class TlsOptions {
+    /// Protocol version policy. Older versions are never offered.
+    public version: TlsVersion;
+    /// PEM trust bundle. Clients use the provider's default roots when empty.
+    /// On a server a nonempty bundle requires an authenticated client certificate.
+    public trustFile: string;
+    /// PEM certificate chain, leaf first. Required on servers, optional on clients.
+    public certificateFile: string;
+    /// Matching unencrypted PEM private key. The provider never prompts for a password.
+    public keyFile: string;
+    /// ALPN identifiers in preference order. An empty list disables ALPN.
+    public protocols: Array[string];
+
+    /// Serialize opaque ALPN identifiers as one-byte lengths followed by bytes.
+    internal fn wire(this, ctx: Context): string {
+        let mut size = 0;
+        let mut index = 0;
+        while index < this.protocols.size() {
+            let protocol = this.protocols[index];
+            index += 1;
+            let n = protocol.byteLength();
+            if n < 1 || n > 255 || size + n + 1 > 65533 {
+                raise(Error::new("Invalid TLS application protocol list", "TLS_CONFIG"));
+            }
+            size += n + 1;
+        }
+        if size == 0 {
+            return "";
+        }
+        let mut bytes = Array[byte]::ofSize(__local, size);
+        let mut offset = 0;
+        index = 0;
+        while index < this.protocols.size() {
+            let protocol = this.protocols[index];
+            index += 1;
+            let n = protocol.byteLength();
+            bytes[offset] = n as byte;
+            offset += 1;
+            let mut i = 0;
+            while i < n {
+                bytes[offset] = protocol.byteAt(i);
+                i += 1;
+                offset += 1;
+            }
+        }
+        unsafe {
+            return tlsBytes(ctx, bytes);
+        }
+    }
+}
+
+/// A reusable TLS endpoint. Configuration reads PEM files synchronously once.
+/// Each handshake creates independent record queues and a fresh session.
+final class TlsConfig {
+    exclusive profile: any;
+    exclusive serving: boolean;
+
+    /// Load the provider's default trust roots and enable peer verification.
+    public fn client(ctx: Context): Self {
+        let options: TlsOptions;
+        return TlsConfig::client(ctx, options);
+    }
+
+    /// Create a verifying client. An optional certificate and key enable client authentication.
+    public fn client(ctx: Context, options: TlsOptions): Self {
+        return TlsConfig::create(ctx, options, false);
+    }
+
+    /// Serve a PEM certificate chain using its matching private key.
+    public fn server(ctx: Context, certificateFile: string, keyFile: string): Self {
+        return TlsConfig::server(ctx, TlsOptions { certificateFile: certificateFile, keyFile: keyFile });
+    }
+
+    /// Create a server. Set trustFile to require and verify client certificates.
+    public fn server(ctx: Context, options: TlsOptions): Self {
+        return TlsConfig::create(ctx, options, true);
+    }
+
+    /// Validate the credential pair before calling the provider.
+    exclusive fn create(ctx: Context, options: TlsOptions, serving: boolean): Self {
+        if options.certificateFile.isEmpty() != options.keyFile.isEmpty() || (serving && options.keyFile.isEmpty()) {
+            raise(Error::new("Expected a certificate chain and private key", "TLS_CONFIG"));
+        }
+        let version = match options.version {
+            Automatic => 0,
+            Tls12 => 12,
+            Tls13 => 13,
+        };
+        let protocols = options.wire(__local);
+        unsafe {
+            let handle = tlsProfile(
+                ctx,
+                serving,
+                version,
+                options.trustFile,
+                options.certificateFile,
+                options.keyFile,
+                protocols
+            );
+            return Self { profile: handle, serving: serving };
+        }
+    }
+
+    /// Require a complete DNS name or numeric IP, never a URL, wildcard or suffix.
+    /// Use ASCII A-labels for internationalized names.
+    exclusive fn numeric(this, host: string): boolean {
+        if this.serving || host.isEmpty() || host.byteLength() > 253 {
+            raise(Error::new("Expected a TLS client and peer name", "TLS_CONFIG"));
+        }
+        if IpAddress::parse(__local, host).isSome() {
+            return true;
+        }
+        let mut size = 0;
+        let mut dash = false;
+        let mut i = 0;
+        while i < host.byteLength() {
+            let c = host.byteAt(i) as int;
+            if c == 46 {
+                if size == 0 || dash {
+                    raise(Error::new("Invalid TLS DNS name", "TLS_CONFIG"));
+                }
+                size = 0;
+            } else {
+                dash = c == 45;
+                if size >= 63 || !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || (dash && size > 0)) {
+                    raise(Error::new("Invalid TLS DNS name", "TLS_CONFIG"));
+                }
+                size += 1;
+            }
+            i += 1;
+        }
+        if size == 0 || dash {
+            raise(Error::new("Invalid TLS DNS name", "TLS_CONFIG"));
+        }
+        return false;
+    }
+
+    /// Resolve a hostname through libuv or connect directly to a numeric IP.
+    /// Verify the original name. A TLS error never triggers a plaintext retry.
+    public fn connect(this, ctx: Context, host: string, port: int): Task[TlsConnection] {
+        let config = this;
+        return spawn(
+            ctx,
+            fn(): TlsConnection {
+                let numeric = config.numeric(host);
+                if numeric {
+                    return config.dial(ctx, host, port, host, true);
+                }
+                let lookup = Dns::resolveAll(__local, host);
+                defer lookup.cancel();
+                let addresses = await lookup;
+                let mut i = 0;
+                while i < addresses.size() {
+                    lifetime attempt;
+                    let pending = TcpConnection::connect(attempt, addresses[i], port);
+                    defer pending.cancel();
+                    let result = try(await pending);
+                    if result.isOkay() {
+                        return TlsConnection::start(ctx, result.unwrap(), config.profile, host, false);
+                    }
+                    i += 1;
+                    if i == addresses.size() {
+                        raise(result.unwrapErr());
+                    }
+                }
+                raise(Error::new("No TLS destination address", "ENOENT"));
+            }
+        );
+    }
+
+    /// Connect to a specific numeric address while authenticating peerName.
+    public fn connect(this, ctx: Context, address: string, port: int, peerName: string): Task[TlsConnection] {
+        let config = this;
+        return spawn(
+            ctx,
+            fn(): TlsConnection {
+                return config.dial(ctx, address, port, peerName, config.numeric(peerName));
+            }
+        );
+    }
+
+    /// Cancel a still-pending TCP connect if the enclosing task is interrupted.
+    exclusive fn dial(
+        this,
+        ctx: Context,
+        address: string,
+        port: int,
+        peerName: string,
+        numeric: boolean
+    ): TlsConnection {
+        let pending = TcpConnection::connect(ctx, address, port);
+        defer pending.cancel();
+        let tcp = await pending;
+        return TlsConnection::start(ctx, tcp, this.profile, peerName, numeric);
+    }
+
+    /// Upgrade an existing TCP connection as a client, including after STARTTLS.
+    /// Finish plaintext I/O first and stop using all TCP aliases.
+    public fn upgrade(this, ctx: Context, tcp: TcpConnection, peerName: string): Task[TlsConnection] {
+        let numeric = this.numeric(peerName);
+        let profile = this.profile;
+        return spawn(
+            ctx,
+            fn(): TlsConnection {
+                return TlsConnection::start(ctx, tcp, profile, peerName, numeric);
+            }
+        );
+    }
+
+    /// Perform the server handshake on a freshly accepted TCP connection.
+    /// Ownership transfers when the handshake starts. Do not reuse TCP aliases.
+    public fn accept(this, ctx: Context, tcp: TcpConnection): Task[TlsConnection] {
+        if !this.serving {
+            raise(Error::new("Expected a TLS server configuration", "TLS_CONFIG"));
+        }
+        let profile = this.profile;
+        return spawn(
+            ctx,
+            fn(): TlsConnection {
+                return TlsConnection::start(ctx, tcp, profile, "", false);
+            }
+        );
+    }
+}
+
+/// An authenticated TLS byte stream. Copies share both the socket and session.
+/// One read and one write may be pending. Failure or cancellation during I/O
+/// closes the stream because the progress of an encrypted record is uncertain.
+final class TlsConnection {
+    exclusive socket: TcpConnection;
+    exclusive session: any;
+    exclusive reading: Ref[boolean];
+    exclusive writing: Ref[boolean];
+    exclusive sent: Ref[boolean];
+
+    /// Close a transport whose session construction or handshake failed.
+    exclusive fn discard(tcp: TcpConnection, ready: boolean) {
+        if !ready {
+            tcp.close();
+        }
+    }
+
+    /// Drive the handshake to completion before exposing application I/O.
+    internal fn start(ctx: Context, tcp: TcpConnection, profile: any, name: string, numeric: boolean): Self {
+        let mut ready = false;
+        defer TlsConnection::discard(tcp, ready);
+        let mut handle: any;
+        unsafe {
+            handle = tlsSession(ctx, profile, name, numeric);
+        }
+        let stream = Self {
+            socket: tcp,
+            session: handle,
+            reading: copy(ctx, false),
+            writing: copy(ctx, false),
+            sent: copy(ctx, false)
+        };
+        defer stream.discardSession(ready);
+        while !ready {
+            let mut complete = false;
+            unsafe {
+                complete = tlsHandshake(handle);
+            }
+            stream.flush();
+            if complete {
+                ready = true;
+            } else {
+                stream.receive();
+            }
+        }
+        return stream;
+    }
+
+    /// Free the incomplete handshake immediately, even in a long-lived arena.
+    exclusive fn discardSession(this, ready: boolean) {
+        if !ready {
+            unsafe {
+                tlsClose(this.session);
+            }
+        }
+    }
+
+    /// Read one bounded batch of encrypted input. A TCP FIN alone cannot
+    /// authenticate the end of a message.
+    exclusive fn receive(this) {
+        let pending = this.socket.read(__local, 16384);
+        defer pending.cancel();
+        let input = await pending;
+        if input.byteLength() == 0 {
+            raise(Error::new("TLS transport ended before close_notify", "TLS_TRUNCATED"));
+        }
+        unsafe {
+            tlsFeed(this.session, input);
+        }
+    }
+
+    /// Drain provider output before waiting for more input. TCP writes
+    /// complete the entire byte range or fail.
+    exclusive fn flush(this) {
+        let mut output = "";
+        unsafe {
+            output = tlsDrain(__local, this.session);
+        }
+        if output.byteLength() > 0 {
+            let written = await this.socket.write(__local, output);
+            if written != output.byteLength() {
+                raise(Error::new("Incomplete TLS record write", "EIO"));
+            }
+        }
+    }
+
+    /// Reserve one direction without blocking a simultaneous operation in the other.
+    exclusive fn enter(flag: Ref[boolean]) {
+        if flag.isNull() {
+            raise(Error::new("Uninitialized TLS stream", "EBADF"));
+        }
+        if flag.deref().unwrap() {
+            raise(Error::new("TLS operation already in progress", "EBUSY"));
+        }
+        flag.set(true);
+    }
+
+    /// A success clears the reservation before returning. Abandoning a
+    /// suspended operation invalidates all aliases and wakes outstanding I/O.
+    exclusive fn abortIfPending(this, flag: Ref[boolean]) {
+        if flag.deref().unwrap() {
+            this.close();
+            flag.set(false);
+        }
+    }
+
+    /// Return decrypted data or authenticated EOF, pumping control records as needed.
+    exclusive fn readPlain(this, ctx: Context, capacity: int): string {
+        if capacity <= 0 {
+            raise(Error::new("Expected positive TLS read capacity", "EINVAL"));
+        }
+        TlsConnection::enter(this.reading);
+        defer this.abortIfPending(this.reading);
+        while true {
+            let mut data = "";
+            let mut ended = false;
+            unsafe {
+                data = tlsRead(ctx, this.session, capacity);
+                ended = tlsEof(this.session);
+            }
+            this.flush();
+            if ended || data.byteLength() > 0 {
+                this.reading.set(false);
+                return data;
+            }
+            this.receive();
+        }
+        return "";
+    }
+
+    /// Limit each iteration to one provider fragment and release scratch
+    /// ciphertext after the corresponding write.
+    exclusive fn writePlain(this, data: string): int {
+        TlsConnection::enter(this.writing);
+        defer this.abortIfPending(this.writing);
+        if this.sent.deref().unwrap() {
+            this.writing.set(false);
+            raise(Error::new("TLS output is shut down", "EPIPE"));
+        }
+        let mut offset = 0;
+        while offset < data.byteLength() {
+            let mut count = 0;
+            unsafe {
+                count = tlsWrite(this.session, data, offset);
+            }
+            this.flush();
+            offset += count;
+        }
+        this.writing.set(false);
+        return offset;
+    }
+
+    /// Send close_notify once. The peer can still send final data.
+    public fn shutdown(this, ctx: Context): Task[Unit] {
+        let stream = this;
+        return spawn(ctx, fn() {
+            stream.finish();
+        });
+    }
+
+    /// Serialize the close alert with application writes.
+    exclusive fn finish(this) {
+        TlsConnection::enter(this.writing);
+        defer this.abortIfPending(this.writing);
+        if !this.sent.deref().unwrap() {
+            unsafe {
+                tlsShutdown(this.session);
+            }
+            this.flush();
+            this.sent.set(true);
+        }
+        this.writing.set(false);
+    }
+
+    /// Release the socket and provider immediately. Await shutdown first
+    /// to send an authenticated end of stream. Repeated close calls are safe.
+    public fn close(this) {
+        if this.sent.isNull() {
+            return;
+        }
+        this.sent.set(true);
+        unsafe {
+            tlsClose(this.session);
+        }
+        this.socket.close();
+    }
+
+    /// Negotiated protocol version, either TLSv1.2 or TLSv1.3.
+    public fn version(this, ctx: Context): string {
+        unsafe {
+            return tlsVersion(ctx, this.session);
+        }
+    }
+
+    /// Provider name of the negotiated cipher suite.
+    public fn cipher(this, ctx: Context): string {
+        unsafe {
+            return tlsCipher(ctx, this.session);
+        }
+    }
+
+    /// Negotiated application protocol. An empty result means no ALPN selection.
+    public fn protocol(this, ctx: Context): string {
+        unsafe {
+            return tlsProtocol(ctx, this.session);
+        }
+    }
+}
+
+impl Reader for TlsConnection {
+    /// Read at most capacity plaintext bytes. A short read can split UTF-8.
+    public fn read(this, ctx: Context, capacity: int): Task[string] {
+        let stream = this;
+        return spawn(ctx, fn(): string {
+            return stream.readPlain(ctx, capacity);
+        });
+    }
+}
+
+impl Writer for TlsConnection {
+    /// Encrypt and write all bytes, including embedded zeroes.
+    public fn write(this, ctx: Context, data: string): Task[int] {
+        let stream = this;
+        return spawn(ctx, fn(): int {
+            return stream.writePlain(data);
+        });
+    }
+}
+
+/// Pack length-prefixed application protocols without UTF-8 conversion.
+#native("lm_string_bytes")
+internal unsafe fn tlsBytes(ctx: Context, bytes: Array[byte]): string;
+
+/// Load immutable provider policy and certificate material into an arena-owned handle.
+#native("lm_tls_profile")
+internal unsafe fn tlsProfile(
+    ctx: Context,
+    server: boolean,
+    version: int,
+    trust: string,
+    chain: string,
+    key: string,
+    protocols: string
+): any;
+
+/// Create a session and attach memory queues. No socket is passed to the provider.
+#native("lm_tls_session")
+internal unsafe fn tlsSession(ctx: Context, profile: any, name: string, numeric: boolean): any;
+
+/// Advance a handshake. False means the next step needs encrypted input.
+#native("lm_tls_handshake")
+internal unsafe fn tlsHandshake(session: any): boolean;
+
+/// Copy incoming TCP bytes into the session.
+#native("lm_tls_feed")
+internal unsafe fn tlsFeed(session: any, data: string);
+
+/// Take pending encrypted output into a fresh Landmark string.
+#native("lm_tls_drain")
+internal unsafe fn tlsDrain(ctx: Context, session: any): string;
+
+/// Read one fragment. An empty result may also request further input.
+#native("lm_tls_read")
+internal unsafe fn tlsRead(ctx: Context, session: any, capacity: int): string;
+
+/// Test for receipt of the peer's authenticated close alert.
+#native("lm_tls_eof")
+internal unsafe fn tlsEof(session: any): boolean;
+
+/// Encrypt a fragment from an offset, returning the plaintext byte count.
+#native("lm_tls_write")
+internal unsafe fn tlsWrite(session: any, data: string, offset: int): int;
+
+/// Produce the local close alert without waiting for the peer.
+#native("lm_tls_shutdown")
+internal unsafe fn tlsShutdown(session: any);
+
+/// Copy the negotiated provider version label.
+#native("lm_tls_version")
+internal unsafe fn tlsVersion(ctx: Context, session: any): string;
+
+/// Copy the negotiated cipher suite name.
+#native("lm_tls_cipher")
+internal unsafe fn tlsCipher(ctx: Context, session: any): string;
+
+/// Copy the selected application protocol, which may contain arbitrary bytes.
+#native("lm_tls_protocol")
+internal unsafe fn tlsProtocol(ctx: Context, session: any): string;
+
+/// Free the session and both memory queues for all aliases.
+#native("lm_tls_close")
+internal unsafe fn tlsClose(session: any);

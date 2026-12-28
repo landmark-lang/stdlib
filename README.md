@@ -18,6 +18,7 @@ A Landmark program starts in `main`. Functions describe work, classes group data
 - [Tasks and shared state](#tasks-and-shared-state)
 - [Timers and the event loop](#timers-and-the-event-loop)
 - [Files and networking](#files-and-networking)
+  - [TLS streams](#tls-streams)
 - [Failure, cancellation and ownership](#failure-cancellation-and-ownership)
 - [Calling C](#calling-c)
 - [Writing tests](#writing-tests)
@@ -700,6 +701,47 @@ fn main() {
 The client sends one byte and prints the echoed `x`. Each accepted connection has a separate stream. Copies of a connection share its handle, so closing one copy closes them all. Closing the listener leaves accepted connections usable.
 
 TCP preserves byte order. A single write can arrive across several reads. A read and a write may overlap. A second pending read on a stream or a second pending accept on a listener fails with `EBUSY`. `await connection.shutdown(ctx)` finishes the writable side while leaving the readable side open.
+
+### TLS streams
+
+Import `std:net/tls` to authenticate a peer and encrypt a TCP byte stream. The default `TlsVersion::Automatic` prefers TLS 1.3 and also accepts TLS 1.2. To require a specific version, set `TlsOptions.version` to `TlsVersion::Tls12` or `TlsVersion::Tls13`. Applications that use TLS need OpenSSL 3 headers and libraries at build time. Set `LMK_OPENSSL` to the absolute installation prefix if it is outside the compiler's search paths.
+
+This example uses a local server with a PEM certificate named `local.pem` and its matching unencrypted private key in `local.key`. The certificate has a DNS subject alternative name of `localhost`. The client explicitly trusts this self-signed certificate. Starting the client's task before accepting the socket lets both handshakes make progress.
+
+```landmark
+import "std:net/tls";
+
+fn main() {
+    let server = TlsConfig::server(__local, "local.pem", "local.key");
+    let client = TlsConfig::client(__local, TlsOptions { trustFile: "local.pem" });
+    let listener = await TcpListener::listen(__local, "127.0.0.1", 0, 8);
+    defer listener.close();
+
+    let connecting = client.connect(__local, "localhost", listener.localPort());
+    let socket = await listener.accept(__local);
+    let peer = await server.accept(__local, socket);
+    defer peer.close();
+    let stream = await connecting;
+    defer stream.close();
+
+    await stream.write(__local, "x");
+    Console::printLine(await peer.read(__local, 1));
+    await stream.shutdown(__local);
+    let end = await peer.read(__local, 1);
+    await peer.shutdown(__local);
+    let reply = await stream.read(__local, 1);
+}
+```
+
+The program prints `x`. Both final reads return empty strings after receiving a TLS `close_notify` alert. A premature TCP end raises `TLS_TRUNCATED`. Use `shutdown(ctx)` to finish writing and `close()` to release the connection immediately. Closing any copy closes all copies.
+
+Use `TlsConfig::client(ctx)` for OpenSSL's default trust paths. A client always checks the certificate chain and the requested DNS name or IP address. A DNS name is also sent as the server name (SNI). To route to a specific IP while verifying a DNS identity, call `client.connect(ctx, "127.0.0.1", port, "localhost")`. To upgrade a connected socket, finish all plaintext operations and call `client.upgrade(ctx, socket, "localhost")`. Once a handshake starts, use the TLS stream for all further I/O.
+
+Configurations load files synchronously once and can serve multiple independent connections. Use `TlsConfig::server(ctx, options)` with `certificateFile` (leaf first), `keyFile` and a `trustFile` of trusted client authorities to require mutual TLS. Supply the client's certificate and key through its own options. A valid client certificate establishes trust in its issuer. Application permissions remain separate.
+
+Set `protocols` on both configurations for application protocol negotiation (ALPN). The server selects its first shared protocol. Disjoint lists fail the handshake. Read `stream.protocol(ctx)` to check the selection before sending application data. An empty string means no protocol was selected. Use `stream.version(ctx)` and `stream.cipher(ctx)` to inspect the negotiated parameters.
+
+`TlsConnection` implements `Reader` and `Writer`. One read and one write can overlap. A second operation in the same direction raises `EBUSY`. Use `try(await connecting.timeout(ctx, 5000))` to bound a handshake to five seconds. A failed certificate check raises `TLS_VERIFY`. Cancelling an active handshake, read or write closes the transport.
 
 ### Files
 
