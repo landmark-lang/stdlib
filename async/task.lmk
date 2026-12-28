@@ -5,6 +5,13 @@ import "std:lmk/result";
 /// A completed operation with no payload still has an awaitable result.
 final class Unit;
 
+impl Unit {
+    public fn default(): Self {
+        let value: Unit;
+        return value;
+    }
+}
+
 /// A copy shares the result, even after the producer has left the scheduler.
 /// Use 'await handle' to obtain T. Waiting suspends only the current task.
 final class Task[type T] {
