@@ -6,6 +6,7 @@ import "std:lmk/result";
 final class Unit;
 
 impl Unit {
+    /// Return the empty value used when an operation completes without a payload.
     public fn default(): Self {
         let value: Unit;
         return value;
