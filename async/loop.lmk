@@ -1,0 +1,74 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:lmk/string";
+import "std:async/task";
+
+/// Observe the current event loop. Phase notifications enqueue the waiting
+/// task on its usual scheduler. No user code runs inside a libuv callback.
+final class EventLoop {
+    /// Snapshot poll counters. Older providers can raise ENOSYS.
+    #native("lm_loop_metrics")
+    public fn metrics(ctx: Context): LoopMetrics;
+
+    /// Wait for an idle phase before polling. An idle phase forces a nonblocking poll.
+    #native("lm_loop_idle")
+    public fn idle(ctx: Context): Task[Unit];
+
+    /// Receive one notification immediately before an I/O poll.
+    #native("lm_loop_prepare")
+    public fn prepare(ctx: Context): Task[Unit];
+
+    /// Receive one notification after an I/O poll, even on an otherwise idle loop.
+    #native("lm_loop_check")
+    public fn check(ctx: Context): Task[Unit];
+
+    /// Wait for readiness on a borrowed Unix descriptor. Use 1 for readable,
+    /// 2 for writable, 4 for disconnect and 8 for priority data. Combine with |.
+    /// The caller owns the descriptor, permits nonblocking mode and must keep it
+    /// open and exclusively polled until the task completes, including cancellation.
+    #native("lm_loop_poll")
+    public unsafe fn poll(ctx: Context, descriptor: int, interests: int): Task[int];
+
+    /// Refresh the loop clock and return its monotonic time in milliseconds.
+    #native("lm_loop_now")
+    public fn now(): uint;
+
+    /// Return the nanoseconds spent waiting inside the I/O provider.
+    #native("lm_loop_idle_time")
+    public fn idleNanoseconds(): uint;
+
+    /// Snapshot the kinds of active handles, including unreferenced timers.
+    /// The order is unspecified. A handle can disappear after the snapshot.
+    #native("lm_loop_types")
+    public fn activeHandleTypes(ctx: Context): Array[string];
+
+    /// Maximum poll delay in milliseconds given the current loop state.
+    /// A value of -1 means that no timer sets a deadline.
+    #native("lm_loop_timeout")
+    public fn backendTimeout(): int;
+
+    /// Borrow the provider descriptor for an external host to observe.
+    /// Returns -1 when unsupported. Never close, read or poll it from this loop.
+    #native("lm_loop_descriptor")
+    public unsafe fn backendDescriptor(): int;
+
+    /// Count active handles on this loop, including internal scheduler handles.
+    #native("lm_loop_handles")
+    public fn activeHandles(): int;
+}
+
+/// Cumulative poll metrics for this event loop.
+final class LoopMetrics {
+    /// Number of event loop iterations.
+    #native("lm_metrics_loop_count")
+    public fn iterations(this): uint;
+
+    /// Events processed by the loop.
+    #native("lm_metrics_events")
+    public fn events(this): uint;
+
+    /// Events already waiting when the provider was called.
+    #native("lm_metrics_events_waiting")
+    public fn waiting(this): uint;
+}

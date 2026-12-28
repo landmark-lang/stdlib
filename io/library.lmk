@@ -1,0 +1,22 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/string";
+
+/// A shared native library. Loading and unloading can run arbitrary native
+/// initialization and cleanup code. All uses require an unsafe scope.
+final class DynamicLibrary {
+    /// Load a trusted shared library. Retain the handle while using any
+    /// returned address. Loader failures raise EDLOPEN.
+    #native("lm_library_open")
+    public unsafe fn open(ctx: Context, path: string): DynamicLibrary;
+
+    /// Borrow a symbol address for a foreign binding. The caller must verify
+    /// its ABI and keep the library alive. Missing symbols raise EDLSYM.
+    #native("lm_library_symbol")
+    public unsafe fn symbol(this, name: string): any;
+
+    /// Invalidate all aliases and symbol addresses. The caller guarantees
+    /// no native code or outstanding callback still depends on this module.
+    #native("lm_library_close")
+    public unsafe fn close(this);
+}

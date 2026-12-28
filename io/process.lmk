@@ -9,6 +9,44 @@ import "std:lmk/base";
 /// Start a child process on the owner event loop. Arguments are passed
 /// separately. The child inherits the current directory and environment.
 final class Process {
+    /// Ask the OS to prevent future children from inheriting open descriptors.
+    /// This best-effort operation affects the entire process. Coordinate with
+    /// native libraries and perform it before concurrent descriptor changes.
+    #native("uv_disable_stdio_inheritance")
+    public unsafe fn disableStdioInheritance();
+
+    /// Read this process identifier.
+    #native("lm_process_id")
+    public fn id(): int;
+
+    /// Read the parent process identifier.
+    #native("lm_process_parent")
+    public fn parentId(): int;
+
+    /// Read the current process title where supported.
+    #native("lm_process_title")
+    public fn title(ctx: Context): string;
+
+    /// Set the nonempty process title where supported.
+    #native("lm_set_title")
+    public fn setTitle(title: string);
+
+    /// Return current resident memory in bytes.
+    #native("lm_resident_memory")
+    public fn residentBytes(): uint;
+
+    /// Snapshot process CPU usage and resource counters.
+    #native("lm_resource_usage")
+    public fn usage(ctx: Context): ResourceUsage;
+
+    /// Read a process priority. PID zero selects this process.
+    #native("lm_priority")
+    public fn priority(pid: int): int;
+
+    /// Set process priority subject to OS permissions. PID zero selects this process.
+    #native("lm_set_priority")
+    public fn setPriority(pid: int, priority: int);
+
     /// Start immediately and return an owner of three independent pipes.
     /// Spawn failures raise here. Drain both readers concurrently with any
     /// large writes. Close stdin when finished so the child can observe EOF.
@@ -56,6 +94,14 @@ final class ProcessOutput {
 /// Own a running child and its three pipes. Moving this value transfers
 /// cleanup responsibility. Keep the owner alive while using the streams.
 final class ChildProcess {
+    /// Read the identifier assigned at launch.
+    #native("lm_child_pid")
+    public fn id(this): int;
+
+    /// Signal this running child. A child already reaped reports ESRCH.
+    #native("lm_child_signal")
+    public fn sendSignal(this, number: int);
+
     /// Return the writable end of the child's standard input.
     #native("lm_child_input")
     public fn stdin(this): ProcessInput;
@@ -127,4 +173,71 @@ final class ProcessStatus {
     public fn success(this): boolean {
         return this.signal() == 0 && this.exitCode() == 0;
     }
+}
+
+/// Cumulative process resource counters. Unavailable OS counters can be zero.
+final class ResourceUsage {
+    /// CPU time spent executing user code.
+    #native("lm_usage_ru_utime")
+    public fn userMicroseconds(this): uint;
+
+    /// CPU time spent in the kernel.
+    #native("lm_usage_ru_stime")
+    public fn systemMicroseconds(this): uint;
+
+    /// Peak resident set size in KiB.
+    #native("lm_usage_ru_maxrss")
+    public fn maxResidentKilobytes(this): uint;
+
+    /// Page reclaims.
+    #native("lm_usage_ru_minflt")
+    public fn minorFaults(this): uint;
+
+    /// Hard page faults.
+    #native("lm_usage_ru_majflt")
+    public fn majorFaults(this): uint;
+
+    /// Block input operations.
+    #native("lm_usage_ru_inblock")
+    public fn blockReads(this): uint;
+
+    /// Block output operations.
+    #native("lm_usage_ru_oublock")
+    public fn blockWrites(this): uint;
+
+    /// Voluntary context switches.
+    #native("lm_usage_ru_nvcsw")
+    public fn voluntarySwitches(this): uint;
+
+    /// Involuntary context switches.
+    #native("lm_usage_ru_nivcsw")
+    public fn involuntarySwitches(this): uint;
+
+    /// Delivered signals.
+    #native("lm_usage_ru_nsignals")
+    public fn signals(this): uint;
+
+    /// Swap operations.
+    #native("lm_usage_ru_nswap")
+    public fn swaps(this): uint;
+
+    /// IPC messages sent.
+    #native("lm_usage_ru_msgsnd")
+    public fn messagesSent(this): uint;
+
+    /// IPC messages received.
+    #native("lm_usage_ru_msgrcv")
+    public fn messagesReceived(this): uint;
+
+    /// Integral shared memory usage.
+    #native("lm_usage_ru_ixrss")
+    public fn sharedMemory(this): uint;
+
+    /// Integral unshared data usage.
+    #native("lm_usage_ru_idrss")
+    public fn dataMemory(this): uint;
+
+    /// Integral unshared stack usage.
+    #native("lm_usage_ru_isrss")
+    public fn stackMemory(this): uint;
 }

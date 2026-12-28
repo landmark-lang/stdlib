@@ -1,0 +1,67 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:async/task";
+
+/// A shared timer on the current event loop. Only a pending next() keeps the
+/// loop alive. An unobserved timer retains at most its latest tick.
+final class Timer {
+    /// Start a timer that fires once after a nonnegative delay in milliseconds.
+    public fn once(ctx: Context, delay: int): Self {
+        return Timer::start(ctx, delay, 0);
+    }
+
+    /// Start a repeating timer. The first tick arrives after one positive interval.
+    public fn periodic(ctx: Context, interval: int): Self {
+        if interval <= 0 {
+            raise(Error::new("Timer interval must be positive", "EINVAL"));
+        }
+        return Timer::start(ctx, interval, interval);
+    }
+
+    /// Schedule the first tick after delay milliseconds and subsequent ticks
+    /// every interval milliseconds. Zero interval selects one-shot operation.
+    #native("lm_timer_start")
+    public fn start(ctx: Context, delay: int, interval: int): Self;
+
+    /// Wait for the next unread tick, numbered from one. Skipped ticks coalesce.
+    /// A second pending wait fails with EBUSY. An exhausted timer reports EOF.
+    /// Cancelling the returned task leaves the timer running.
+    #native("lm_timer_next")
+    public fn next(this, ctx: Context): Task[int];
+
+    /// Replace the schedule, discard unread ticks and restart numbering at one.
+    /// A pending wait on the previous schedule fails with ECANCELED.
+    #native("lm_timer_reset")
+    public fn reset(this, delay: int, interval: int);
+
+    /// Stop scheduling and discard unread ticks. Pending waits fail with ECANCELED.
+    #native("lm_timer_stop")
+    public fn stop(this);
+
+    /// Schedule the next tick one positive repeat interval from now.
+    /// Continue the existing sequence and interrupt any pending wait.
+    #native("lm_timer_again")
+    public fn again(this);
+
+    /// Set the interval for subsequent ticks without moving the current deadline.
+    /// Zero stops repetition after the scheduled tick.
+    #native("lm_timer_set_repeat")
+    public fn setInterval(this, interval: int);
+
+    /// Return the configured repeat interval in milliseconds.
+    #native("lm_timer_repeat")
+    public fn interval(this): int;
+
+    /// Milliseconds before the next scheduled tick, or zero when inactive or due.
+    #native("lm_timer_due")
+    public fn remaining(this): int;
+
+    /// Return whether another tick is scheduled.
+    #native("lm_timer_active")
+    public fn isActive(this): boolean;
+
+    /// Release the native timer for all aliases. Closing twice is harmless.
+    #native("lm_io_close")
+    public fn close(this);
+}

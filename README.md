@@ -11,10 +11,12 @@ A Landmark program starts in `main`. Functions describe work, classes group data
 - [Classes and methods](#classes-and-methods)
 - [Generics, bases and operators](#generics-bases-and-operators)
 - [Arrays, slices and collections](#arrays-slices-and-collections)
+- [SIMD vectors](#simd-vectors)
 - [Unicode strings](#unicode-strings)
 - [Lifetimes and references](#lifetimes-and-references)
 - [Compile-time evaluation](#compile-time-evaluation)
 - [Tasks and shared state](#tasks-and-shared-state)
+- [Timers and the event loop](#timers-and-the-event-loop)
 - [Files and networking](#files-and-networking)
 - [Failure, cancellation and ownership](#failure-cancellation-and-ownership)
 - [Calling C](#calling-c)
@@ -385,6 +387,57 @@ fn main() {
 | `std:collection/ordered` | `BTreeMap[K, V]`, `BTreeSet[K]` | Traverse sorted keys or find the first key at or above a bound with `lowerBound` |
 | `std:collection/deque` | `VecDeque[T]` | Push and pop at either end |
 
+## SIMD vectors
+
+A SIMD vector holds several numbers called lanes. One expression applies the same operation to every lane. Import `std:math/simd` to use these fixed-size values. A vector owns its 16 bytes and needs no lifetime argument.
+
+| Type | Lanes | Result of `reduceAdd()` |
+| --- | --- | --- |
+| `U8x16` | 16 unsigned bytes | `int` |
+| `I32x4` | 4 signed `int32` values | `int` |
+| `F32x4` | 4 `float32` values | `float32` |
+| `F64x2` | 2 `float64` values | `float64` |
+
+This program adds the positive entries in an array. Each full block handles four entries. The final loop handles any entries left over.
+
+```landmark
+import "std:math/simd";
+
+fn positiveSum(values: Array[int32]): int {
+    let zero = I32x4::splat(0 as int32);
+    let mut total = 0;
+    let mut i = 0;
+    while values.size() - i >= I32x4::lanes() {
+        let block = I32x4::load(values, i);
+        let positive = zero.cmpLt(block);
+        total += positive.select(block, zero).reduceAdd();
+        i += I32x4::lanes();
+    }
+    while i < values.size() {
+        if values[i] > int32::zero() {
+            total += values[i] as int;
+        }
+        i += 1;
+    }
+    return total;
+}
+
+fn main() {
+    let values = [3 as int32, -2 as int32, 4 as int32, 0 as int32, 5 as int32];
+    Console::printLine(positiveSum(values) as string);
+}
+```
+
+The program prints `12`. The mask from `cmpLt` selects lanes zero and two, giving `[3, 0, 4, 0]`. The scalar loop adds the last `5`. The other comparison, `cmpEq`, marks equal lanes. A mask supports `any()`, `all()` and `toBitmask()`. Lane zero occupies the lowest bit, so the example mask gives the integer `5`.
+
+`splat(x)` fills every lane with `x`. `load(values, i)` copies one block starting at element `i`, and `block.store(values, i)` writes one block into the shared array. Both operations accept unaligned starting positions and trap if the entire block does not fit. `block[0]` reads the first lane.
+
+The operators `+`, `-` and `*` act on corresponding lanes. Integer vectors and masks also support bitwise `&`, `|` and `^`. Integer lanes wrap at their own width. Integer reductions widen each lane to `int` before adding. The four-lane floating-point sum adds adjacent pairs first. Both floating-point comparisons return false for a lane containing NaN.
+
+`U8x16::asciiPrefix(bytes, start, end)` counts consecutive ASCII bytes from `start` up to the first non-ASCII byte or the exclusive bound `end`. It accepts a range of any length. The UTF-8 decoder uses the same scan to skip runs of ASCII when validating and counting text.
+
+`simdEnabled()` reports whether the build selected hardware vectors. The same code runs with scalar operations on unsupported targets. To select the scalar implementation explicitly, build with `LMK_NO_SIMD=1 lmc build`.
+
 ## Unicode strings
 
 The string `"A🌊"` has two Unicode scalar values and five UTF-8 bytes. `length()` counts scalars and `byteLength()` counts bytes. A visible character can contain multiple scalars, for example a letter followed by a combining accent.
@@ -578,7 +631,39 @@ The second send waits until the first message leaves the single slot. Closing th
 
 `Mutex::new(ctx)` provides `withLock` for exclusive access to shared state. Import `std:async/sync` for `RwLock`, which admits several `withRead` callbacks together or one `withWrite` callback alone. These callbacks keep their access across `await` and release it on return, failure or cancellation.
 
+The same `std:async/sync` module provides `Semaphore::new(ctx, permits)` and `Barrier::new(ctx, participants)`. Use `withPermit` to limit the number of tasks using a resource at once. At a barrier, each call to `wait()` suspends until the round fills. The final arrival receives `true` and the others receive `false`. Cancelling a waiting task withdraws its arrival.
+
 `TaskGroup[T]::new(ctx, limit)` bounds the number of active jobs. `all(ctx)` collects their results in submission order. `race(ctx)` selects the first completion and cancels the other jobs. For CPU work, `parallel(ctx, work, input)` runs a named, isolated calculation on a worker. Workers exchange scalar values or synchronized handles such as `AtomicInt` and `IntChannel`.
+
+## Timers and the event loop
+
+Use `await sleep(__local, 100)` for a single pause of 100 milliseconds. Use a `Timer` to start a countdown now and wait for it later. A periodic timer keeps its schedule while your code processes each tick.
+
+```landmark
+fn main() {
+    let ticker = Timer::periodic(__local, 5);
+    defer ticker.close();
+    let first = await ticker.next(__local);
+    let second = await ticker.next(__local);
+    ticker.stop();
+    let once = Timer::once(__local, 1);
+    defer once.close();
+    let tick = await once.next(__local);
+    Console::printLine("Advanced {0}, one-shot {1}".format(__local, [second > first, tick]));
+}
+```
+
+This prints `Advanced true, one-shot 1`. Tick numbers start at one. If several ticks arrive between calls to `next`, only the latest remains available. A one-shot timer retains its tick until consumed. An active timer with no pending wait lets the program exit.
+
+- `Timer::start(ctx, delay, interval)` accepts a separate first delay. All times are in milliseconds. A zero interval selects a one-shot timer. `Timer::periodic` requires a positive interval.
+- `remaining()` returns the time until the deadline or zero if due or inactive. `isActive()` tells you whether another tick is scheduled.
+- `setInterval(ms)` changes the repeat interval and preserves the current deadline. `again()` schedules the next tick one positive interval from now. `reset(delay, interval)` starts a new sequence.
+- `stop()` discards unread ticks. `close()` releases the timer for all aliases. Both interrupt pending waits, as do `reset` and `again`. Interrupted waits fail with `ECANCELED`. Cancelling just the task returned by `next` leaves the timer running.
+- A second simultaneous wait fails with `EBUSY`. A stopped or exhausted timer reports `EOF`. Waiting after close reports `EBADF`. Use [task outcomes](#failure-cancellation-and-ownership) to distinguish these errors from task cancellation.
+
+Import `std:async/loop` to await a single `EventLoop::idle(ctx)`, `prepare(ctx)` or `check(ctx)` notification. These mark the idle phase, the point before polling and the point after polling. The scheduler resumes your task when it can run. Use `EventLoop::now()` for monotonic milliseconds and `EventLoop::metrics(ctx)` for cumulative poll counters where supported.
+
+Use `EventLoop::activeHandleTypes(ctx)` to see which handles are active. This list includes the scheduler and timers that allow the loop to exit. `backendTimeout()` reports the current poll deadline in milliseconds. A result of `-1` means there is no deadline. Import `std:time` for `monotonicNanoseconds()` to measure elapsed time or `unixNanoseconds()` for wall-clock timestamps.
 
 ## Files and networking
 
@@ -646,6 +731,22 @@ fn firstChunk(ctx: Context, path: string): Task[string] {
 
 `FileSystem` provides metadata, directory listing, copying, renaming and removal. `watch(ctx, path)` returns one change event. `poll(ctx, path, interval)` waits for a metadata change, checking at a positive interval in milliseconds.
 
+Use `await Directory::open(ctx, path)` to walk a large directory in batches. Each `await dir.read(ctx, 64)` returns up to 64 names. An empty array marks the end. Finish with `await dir.close(ctx)`. Use `FileSystem::space(ctx, path)` for block and file counts, `realPath` to resolve a path, `lstat` to inspect a link itself and `readLink` to read its target.
+
+`await File::temporary(ctx, "report-XXXXXX")` creates a unique open file. Read its name with `path()`. Closing the file preserves its contents. Call `FileSystem::remove` when the file is no longer needed. `temporaryDirectory` on `FileSystem` uses the same template convention. On an open file, `stat` inspects metadata, `syncData` flushes data and `transferTo` copies a byte range to a second file. Use the returned count to handle short transfers.
+
+### Sockets and local pipes
+
+`connection.setNoDelay(true)` disables TCP write coalescing. `setKeepAlive(true, 30)` requests a keepalive probe after 30 idle seconds. `tryWrite(data)` returns the number of bytes accepted immediately and can raise `EAGAIN`. Resume at that byte offset to avoid sending a prefix twice. Use `await connection.write(ctx, data)` to wait for a full write.
+
+UDP sockets provide `trySendTo` for individual destinations and `trySend` after `connect`. Call `disconnect()` to clear the default destination. Use `setMembership(group, address, source, join)` to join or leave a multicast group. Empty address and source strings select the default interface and all senders.
+
+`PipeConnection::pair(ctx)` returns two duplex endpoints. With `oneWay(ctx)`, read from index zero and write to index one. Use `ipcPair(ctx)` to pass an open TCP connection or pipe between endpoints.
+
+1. Send the handle with a nonempty message using `await channel[0].pass(ctx, connection, "c")`.
+2. Read the message on `channel[1]`. Inspect `pendingHandles()` and `pendingIsTcp()` on that endpoint.
+3. Receive a TCP connection with `takeTcp(ctx)` or a pipe with `takePipe(ctx, false)`. Both sides now own descriptors for the same stream. Coordinate reads and close both copies.
+
 ### Other I/O operations
 
 - `UdpSocket` sends and receives datagrams. Each received `Datagram` contains the sender address, port, data and truncation flag. An empty datagram is a valid message.
@@ -654,6 +755,16 @@ fn firstChunk(ctx: Context, path: string): Task[string] {
 - `Environment::variable(ctx, name)` returns `None` for a missing variable and `Some("")` for an empty one. `setVariable(name, value)` and `unsetVariable(name)` change the current process environment.
 - Import `std:io/path` for `Path::parse(text)`. Its `join`, `parent`, `fileName` and `extension` methods work on path spelling without accessing the filesystem.
 - Import `std:io/process` for `Process::run(ctx, program, args)`. It returns a task with the exit status and up to 8 MiB each of stdout and stderr. `Process::start(ctx, program, args)` returns a child with separate `stdin()`, `stdout()` and `stderr()` streams. Closing stdin delivers EOF. Both output streams need draining while the child runs, since a full pipe can block the child before it exits.
+
+### Host and process information
+
+`Environment::variables(ctx)` returns a snapshot of names and values. Use `currentDirectory(ctx)`, `homeDirectory(ctx)`, `temporaryDirectory(ctx)` and `executablePath(ctx)` to find host paths. A change through `setCurrentDirectory` affects all tasks in the process.
+
+Import `std:system` for `System::cpus(ctx)`, `interfaces(ctx)`, `currentUser(ctx)`, memory counters, load averages and OS details. `CurrentThread` queries priority and CPU affinity where supported. A scheduling change affects every task on that thread. A platform may report `ENOSYS` for an unsupported query.
+
+Import `std:io/process` to read `Process::id()`, `parentId()` and `usage(ctx)`. Send a signal to a live child with `child.sendSignal(number)` or to a positive process ID with `Signal::send(pid, number)`. Signal zero checks reachability. An open terminal reports its window size with `columns()` and `rows()`.
+
+Import `std:crypto/random` for `await randomBytesAsync(ctx, count)`. Each request accepts up to 1,048,576 bytes and can be cancelled while native work is outstanding.
 
 ## Failure, cancellation and ownership
 
@@ -707,6 +818,12 @@ fn main() {
 The string argument is a temporary NUL-terminated copy valid only for the call. Embedded NULs trap. An `Array[byte]` argument passes a pointer and a length, so it can carry embedded zeroes. A scalar `Ref[T]` argument passes a `T*` and an empty reference passes `NULL`.
 
 Unsafe code is responsible for native ownership, pointer validity, synchronization and release. C code must leave borrowed Landmark storage under Landmark's control. Each native resource uses the release operation specified by its C API. A nested closure needs its own unsafe scope to call a foreign function.
+
+### Native handles and shared libraries
+
+Inside `unsafe`, `descriptor()` borrows a file or socket descriptor. Leave it open under the original object's control. `fromDescriptor` duplicates a descriptor you already own. The duplicate shares file offsets and OS status flags with the original. When using `EventLoop::poll(ctx, fd, interests)` on an external Unix descriptor, keep it open and exclusively available to the poll until the task finishes, including cancellation. Use `1` for reading, `2` for writing or `1 | 2` for either. Polling may enable nonblocking mode.
+
+Import `std:io/library` to load a trusted native library with `DynamicLibrary::open(ctx, path)` in an unsafe block. `symbol(name)` borrows a raw address. Verify the symbol's ABI before passing that address to a foreign binding. Keep the library alive until all calls and callbacks finish. `close()` invalidates every alias and address from the library.
 
 ## Writing tests
 

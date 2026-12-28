@@ -22,6 +22,22 @@ base Writer {
 
 /// Bind an IPv4 or IPv6 address. Port zero asks the OS to choose a free port.
 final class TcpListener {
+    /// Borrow the OS descriptor. Do not close, poll, reconfigure or retain it beyond this handle’s lifetime.
+    #native("lm_descriptor")
+    public unsafe fn descriptor(this): int;
+
+    /// Start a listener with explicit IPv6-only binding.
+    #native("lm_tcp_listen_options")
+    public fn listen(ctx: Context, address: string, port: int, backlog: int, ipv6Only: boolean): Task[TcpListener];
+
+    /// Configure simultaneous accepts where supported.
+    #native("lm_tcp_accepts")
+    public fn setSimultaneousAccepts(this, enabled: boolean);
+
+    /// Read the bound local IP address.
+    #native("lm_io_local_address")
+    public fn localAddress(this): string;
+
     /// Start a TCP listener on a numeric IP address.
     /// @param ctx Lifetime of the listener task.
     /// @param address IPv4 or IPv6 bind address.
@@ -45,6 +61,62 @@ final class TcpListener {
 
 /// Each connect or accept owns a separate socket. An empty read means EOF.
 final class TcpConnection {
+    /// Borrow the OS descriptor. Do not close, poll, reconfigure or retain it beyond this handle’s lifetime.
+    #native("lm_descriptor")
+    public unsafe fn descriptor(this): int;
+
+    /// Duplicate a connected TCP socket. Caller guarantees exclusive I/O and permits nonblocking mode.
+    #native("lm_tcp_from_fd")
+    public unsafe fn fromDescriptor(ctx: Context, fd: int): TcpConnection;
+
+    /// Close with a TCP reset. Cancel a pending read first. Cannot follow shutdown.
+    #native("lm_tcp_reset")
+    public fn reset(this);
+
+    /// Configure TCP keepalive with a positive initial idle delay in seconds when enabled.
+    #native("lm_tcp_keepalive")
+    public fn setKeepAlive(this, enabled: boolean, seconds: int);
+
+    /// Enable or disable TCP_NODELAY on this connection.
+    #native("lm_tcp_no_delay")
+    public fn setNoDelay(this, enabled: boolean);
+
+    /// Write immediately without queuing. Return the accepted prefix or raise EAGAIN.
+    #native("lm_stream_try_write")
+    public fn tryWrite(this, data: string): int;
+
+    /// Return the bytes queued for writing.
+    #native("lm_stream_queued")
+    public fn queuedBytes(this): int;
+
+    /// Test whether the open stream supports writing.
+    #native("lm_stream_writable")
+    public fn isWritable(this): boolean;
+
+    /// Test whether the open stream supports reading.
+    #native("lm_stream_readable")
+    public fn isReadable(this): boolean;
+
+    /// Request a positive OS receive buffer size. The kernel may adjust it.
+    #native("lm_socket_receive_buffer")
+    public fn setReceiveBufferSize(this, bytes: int);
+
+    /// Query the OS receive buffer size in bytes.
+    #native("lm_socket_receive_size")
+    public fn receiveBufferSize(this): int;
+
+    /// Request a positive OS send buffer size. The kernel may adjust it.
+    #native("lm_socket_send_buffer")
+    public fn setSendBufferSize(this, bytes: int);
+
+    /// Query the OS send buffer size in bytes.
+    #native("lm_socket_send_size")
+    public fn sendBufferSize(this): int;
+
+    /// Read the bound local IP address.
+    #native("lm_io_local_address")
+    public fn localAddress(this): string;
+
     /// Connect to a numeric IPv4 or IPv6 address and remote port. Resolve hostnames first with
     /// `Dns::resolve`.
     #native("lm_tcp_connect")
@@ -86,6 +158,94 @@ impl Reader for TcpConnection {
 
 /// Receive one datagram at a time. A connected socket can use send without a destination.
 final class UdpSocket {
+    /// Borrow the OS descriptor. Do not close, poll, reconfigure or retain it beyond this handle’s lifetime.
+    #native("lm_descriptor")
+    public unsafe fn descriptor(this): int;
+
+    /// Duplicate a bound UDP socket. Caller guarantees exclusive I/O and permits nonblocking mode.
+    #native("lm_udp_from_fd")
+    public unsafe fn fromDescriptor(ctx: Context, fd: int): UdpSocket;
+
+    /// Send directly to a numeric address without queuing.
+    #native("lm_udp_try_send_to")
+    public fn trySendTo(this, data: string, address: string, port: int): int;
+
+    /// Send to the connected peer immediately or raise an error such as EAGAIN.
+    #native("lm_udp_try_send")
+    public fn trySend(this, data: string): int;
+
+    /// Join or leave a multicast group. Empty address uses the default interface. Empty source accepts all senders.
+    #native("lm_udp_membership")
+    public fn setMembership(this, group: string, address: string, source: string, join: boolean);
+
+    /// Select the outgoing multicast interface. An empty address selects the default.
+    #native("lm_udp_interface")
+    public fn setMulticastInterface(this, address: string);
+
+    /// Set the multicast hop limit from 0 to 255.
+    #native("lm_udp_multicast_ttl")
+    public fn setMulticastTtl(this, hops: int);
+
+    /// Control delivery of outgoing multicast packets to local subscribers.
+    #native("lm_udp_loop")
+    public fn setMulticastLoop(this, enabled: boolean);
+
+    /// Set the unicast hop limit from 1 to 255.
+    #native("lm_udp_ttl")
+    public fn setTtl(this, hops: int);
+
+    /// Allow or disallow sending to broadcast addresses.
+    #native("lm_udp_broadcast")
+    public fn setBroadcast(this, enabled: boolean);
+
+    /// Read the number of datagrams awaiting transmission.
+    #native("lm_udp_pending")
+    public fn queuedDatagrams(this): int;
+
+    /// Read the number of bytes awaiting transmission.
+    #native("lm_udp_queued")
+    public fn queuedBytes(this): int;
+
+    /// Return the connected peer port. Unconnected sockets raise ENOTCONN.
+    #native("lm_udp_peer_port")
+    public fn peerPort(this): int;
+
+    /// Copy the connected peer address into ctx.
+    #native("lm_udp_peer_name")
+    public fn peerAddress(this, ctx: Context): string;
+
+    /// Remove the default destination without closing the socket.
+    #native("lm_udp_disconnect")
+    public fn disconnect(this);
+
+    /// Bind with explicit address reuse and IPv6-only flags.
+    #native("lm_udp_bind_options")
+    public fn bind(ctx: Context, address: string, port: int, reuse: boolean, ipv6Only: boolean): Task[UdpSocket];
+
+    /// Request a positive OS receive buffer size. The kernel may adjust it.
+    #native("lm_socket_receive_buffer")
+    public fn setReceiveBufferSize(this, bytes: int);
+
+    /// Query the OS receive buffer size in bytes.
+    #native("lm_socket_receive_size")
+    public fn receiveBufferSize(this): int;
+
+    /// Request a positive OS send buffer size. The kernel may adjust it.
+    #native("lm_socket_send_buffer")
+    public fn setSendBufferSize(this, bytes: int);
+
+    /// Query the OS send buffer size in bytes.
+    #native("lm_socket_send_size")
+    public fn sendBufferSize(this): int;
+
+    /// Return the original local address recorded at bind time.
+    #native("lm_io_local_address")
+    public fn localAddress(this): string;
+
+    /// Query the current local address after routing or connection changes.
+    #native("lm_udp_local_name")
+    public fn localAddress(this, ctx: Context): string;
+
     /// Bind a UDP socket to a numeric IP address. Port zero requests an available local port.
     #native("lm_udp_bind")
     public fn bind(ctx: Context, address: string, port: int): Task[UdpSocket];
@@ -107,8 +267,8 @@ final class UdpSocket {
     #native("lm_udp_receive")
     public fn receive(this, ctx: Context, capacity: int): Task[Datagram];
 
-    /// Return the bound UDP port, including the port selected by the OS.
-    #native("lm_io_local_port")
+    /// Return the current UDP port, including the port selected by the OS.
+    #native("lm_udp_local_port")
     public fn localPort(this): int;
 
     /// Close this UDP socket and stop receiving datagrams.
@@ -137,6 +297,18 @@ final class Datagram {
 
 /// Local named pipes use the same one-reader rule as TCP.
 final class PipeListener {
+    /// Borrow the OS descriptor. Do not close, poll, reconfigure or retain it beyond this handle’s lifetime.
+    #native("lm_descriptor")
+    public unsafe fn descriptor(this): int;
+
+    /// Grant read or write access to other users where supported.
+    #native("lm_pipe_permissions")
+    public fn allowAccess(this, read: boolean, write: boolean);
+
+    /// Read the bound pipe name.
+    #native("lm_pipe_local")
+    public fn localName(this, ctx: Context): string;
+
     /// Start listening at the local pipe path with the requested connection backlog.
     #native("lm_pipe_listen")
     public fn listen(ctx: Context, path: string, backlog: int): Task[PipeListener];
@@ -152,6 +324,84 @@ final class PipeListener {
 
 /// A separate duplex byte stream for each local connection.
 final class PipeConnection {
+    /// Queue a pipe and a nonempty message on an IPC channel. Keep both
+    /// endpoints open until completion. Cancellation cannot retract sent bytes.
+    #native("lm_pipe_pass_async")
+    public fn pass(this, ctx: Context, connection: PipeConnection, data: string): Task[int];
+
+    /// Queue a connected TCP socket and nonempty message on an IPC channel.
+    /// Read the payload on the receiving end before calling takeTcp.
+    #native("lm_pipe_pass_async")
+    public fn pass(this, ctx: Context, connection: TcpConnection, data: string): Task[int];
+
+    /// Pass a copy of a pipe with nonempty data. Return the accepted byte count or raise EAGAIN.
+    #native("lm_pipe_pass")
+    public fn tryPass(this, connection: PipeConnection, data: string): int;
+
+    /// Pass a copy of a TCP socket with nonempty data. On success send any remaining bytes without passing the descriptor again.
+    #native("lm_pipe_pass")
+    public fn tryPass(this, connection: TcpConnection, data: string): int;
+
+    /// Accept the next pending local pipe, optionally enabling further handle transfers.
+    #native("lm_pipe_take_pipe")
+    public fn takePipe(this, ctx: Context, ipc: boolean): PipeConnection;
+
+    /// Accept the next pending connected TCP socket after reading its payload.
+    #native("lm_pipe_take_tcp")
+    public fn takeTcp(this, ctx: Context): TcpConnection;
+
+    /// Test whether the first pending descriptor is TCP.
+    #native("lm_pipe_pending_tcp")
+    public fn pendingIsTcp(this): boolean;
+
+    /// Count descriptors received with earlier reads on an IPC pipe.
+    #native("lm_pipe_pending")
+    public fn pendingHandles(this): int;
+
+    /// Create a pipe with the reader at index zero and writer at index one.
+    #native("lm_pipe_one_way")
+    public fn oneWay(ctx: Context): Array[PipeConnection];
+
+    /// Create two connected local endpoints that support passing native handles.
+    #native("lm_ipc_pair")
+    public fn ipcPair(ctx: Context): Array[PipeConnection];
+
+    /// Borrow the OS descriptor. Do not close, poll, reconfigure or retain it beyond this handle’s lifetime.
+    #native("lm_descriptor")
+    public unsafe fn descriptor(this): int;
+
+    /// Duplicate a pipe or local socket. Caller guarantees exclusive I/O and permits nonblocking mode.
+    #native("lm_pipe_from_fd")
+    public unsafe fn fromDescriptor(ctx: Context, fd: int, ipc: boolean): PipeConnection;
+
+    /// Read the remote pipe name. Unnamed endpoints can return an empty string.
+    #native("lm_pipe_peer")
+    public fn peerName(this, ctx: Context): string;
+
+    /// Read the local pipe name. Unnamed endpoints can return an empty string.
+    #native("lm_pipe_local")
+    public fn localName(this, ctx: Context): string;
+
+    /// Create two connected duplex endpoints with independent close operations.
+    #native("lm_pipe_pair")
+    public fn pair(ctx: Context): Array[PipeConnection];
+
+    /// Write immediately without queuing. Return the accepted prefix or raise EAGAIN.
+    #native("lm_stream_try_write")
+    public fn tryWrite(this, data: string): int;
+
+    /// Return the bytes queued for writing.
+    #native("lm_stream_queued")
+    public fn queuedBytes(this): int;
+
+    /// Test whether the open stream supports writing.
+    #native("lm_stream_writable")
+    public fn isWritable(this): boolean;
+
+    /// Test whether the open stream supports reading.
+    #native("lm_stream_readable")
+    public fn isReadable(this): boolean;
+
     /// Open a duplex connection to the named local pipe at `path`.
     #native("lm_pipe_connect")
     public fn connect(ctx: Context, path: string): Task[PipeConnection];
@@ -194,6 +444,46 @@ final class Dns {
 
 /// Open for reading, open for updates, create and truncate, or append. Await close to drain pending file operations.
 final class File {
+    /// Borrow the OS descriptor. Do not close, poll, reconfigure or retain it beyond this handle’s lifetime.
+    #native("lm_descriptor")
+    public unsafe fn descriptor(this): int;
+
+    /// Duplicate a valid file descriptor. Its offset remains shared with the caller.
+    #native("lm_file_from_fd")
+    public unsafe fn fromDescriptor(ctx: Context, fd: int): File;
+
+    /// Return the path used to open the file, including a generated temporary name.
+    #native("lm_file_path")
+    public fn path(this): string;
+
+    /// Create and open a unique file. The template must end in XXXXXX. Read path() to obtain its name.
+    #native("lm_fs_mkstemp")
+    public fn temporary(ctx: Context, path: string): Task[File];
+
+    /// Copy up to length bytes from the absolute source offset to the destination position. Return the actual byte count.
+    #native("lm_fs_sendfile")
+    public fn transferTo(this, ctx: Context, target: File, offset: int, length: int): Task[int];
+
+    /// Set access and modification times in Unix milliseconds.
+    #native("lm_fs_futime")
+    public fn setTimes(this, ctx: Context, accessed: int, modified: int): Task[Unit];
+
+    /// Set numeric user and group ownership. Use -1 to keep either unchanged.
+    #native("lm_fs_fchown")
+    public fn chown(this, ctx: Context, uid: int, gid: int): Task[Unit];
+
+    /// Set permission and special bits using a mode from 0 to 4095.
+    #native("lm_fs_fchmod")
+    public fn chmod(this, ctx: Context, mode: int): Task[Unit];
+
+    /// Flush file data without requiring unrelated metadata updates.
+    #native("lm_fs_fdatasync")
+    public fn syncData(this, ctx: Context): Task[Unit];
+
+    /// Read metadata for the open descriptor, even after renaming the file.
+    #native("lm_fs_fstat")
+    public fn stat(this, ctx: Context): Task[FileInfo];
+
     /// Open an existing file for reading. Await `close(ctx)` when finished.
     #native("lm_file_open")
     public fn open(ctx: Context, path: string): Task[File];
@@ -253,6 +543,58 @@ impl Reader for File {
 
 /// Path operations run on the event loop or libuv worker pool. Watch and poll each return one change.
 final class FileSystem {
+    /// Set times on the symbolic link itself in Unix milliseconds.
+    #native("lm_fs_lutime")
+    public fn setLinkTimes(ctx: Context, path: string, accessed: int, modified: int): Task[Unit];
+
+    /// Set access and modification times in Unix milliseconds.
+    #native("lm_fs_utime")
+    public fn setTimes(ctx: Context, path: string, accessed: int, modified: int): Task[Unit];
+
+    /// Set ownership of the link itself. Use -1 to leave a field unchanged.
+    #native("lm_fs_lchown")
+    public fn lchown(ctx: Context, path: string, uid: int, gid: int): Task[Unit];
+
+    /// Set numeric ownership, following symbolic links. Use -1 to leave a field unchanged.
+    #native("lm_fs_chown")
+    public fn chown(ctx: Context, path: string, uid: int, gid: int): Task[Unit];
+
+    /// Change permissions using the low twelve mode bits.
+    #native("lm_fs_chmod")
+    public fn chmod(ctx: Context, path: string, mode: int): Task[Unit];
+
+    /// Check existence with zero or combine read (4), write (2) and execute (1). Failure raises the OS error.
+    #native("lm_fs_access")
+    public fn access(ctx: Context, path: string, mode: int): Task[Unit];
+
+    /// Replace the final XXXXXX in a template with a unique directory name and return the created path.
+    #native("lm_fs_mkdtemp")
+    public fn temporaryDirectory(ctx: Context, path: string): Task[string];
+
+    /// Create a symbolic link at destination with target path.
+    #native("lm_fs_symlink")
+    public fn symlink(ctx: Context, path: string, destination: string): Task[Unit];
+
+    /// Create a hard link at destination to the existing path.
+    #native("lm_fs_link")
+    public fn link(ctx: Context, path: string, destination: string): Task[Unit];
+
+    /// Read a symbolic link target exactly as stored.
+    #native("lm_fs_readlink")
+    public fn readLink(ctx: Context, path: string): Task[string];
+
+    /// Resolve an existing path to its canonical absolute name.
+    #native("lm_fs_realpath")
+    public fn realPath(ctx: Context, path: string): Task[string];
+
+    /// Read filesystem capacity and free space for an existing path.
+    #native("lm_fs_statfs")
+    public fn space(ctx: Context, path: string): Task[FileSystemInfo];
+
+    /// Inspect a symbolic link itself without following it.
+    #native("lm_fs_lstat")
+    public fn lstat(ctx: Context, path: string): Task[FileInfo];
+
     /// Fetch a snapshot of the metadata at `path`.
     #native("lm_fs_stat")
     public fn stat(ctx: Context, path: string): Task[FileInfo];
@@ -293,6 +635,54 @@ final class FileSystem {
 
 /// Metadata snapshot. Size is in bytes and modified time is in Unix seconds.
 final class FileInfo {
+    /// True when lstat found a symbolic link.
+    #native("lm_stat_symlink")
+    public fn isSymlink(this): boolean;
+
+    /// Preferred I/O block size in bytes.
+    #native("lm_stat_block_size")
+    public fn blockSize(this): int;
+
+    /// Allocated block count.
+    #native("lm_stat_blocks")
+    public fn blocks(this): int;
+
+    /// Creation time in Unix seconds where available.
+    #native("lm_stat_created")
+    public fn created(this): int;
+
+    /// Last metadata change in Unix seconds.
+    #native("lm_stat_changed")
+    public fn changed(this): int;
+
+    /// Last access in Unix seconds.
+    #native("lm_stat_accessed")
+    public fn accessed(this): int;
+
+    /// Numeric group identifier.
+    #native("lm_stat_gid")
+    public fn gid(this): int;
+
+    /// Numeric owner identifier.
+    #native("lm_stat_uid")
+    public fn uid(this): int;
+
+    /// Number of hard links.
+    #native("lm_stat_links")
+    public fn links(this): int;
+
+    /// File identifier on this device.
+    #native("lm_stat_inode")
+    public fn inode(this): int;
+
+    /// Device identifier.
+    #native("lm_stat_device")
+    public fn device(this): int;
+
+    /// File type and permission bits.
+    #native("lm_stat_mode")
+    public fn mode(this): int;
+
     /// Return the size recorded in this snapshot, in bytes.
     #native("lm_stat_size")
     public fn size(this): int;
@@ -327,6 +717,10 @@ final class FileEvent {
 
 /// Wait for one OS signal. Cancel the task to remove the subscription.
 final class Signal {
+    /// Send a signal to a positive process ID. Zero checks reachability without sending a signal.
+    #native("lm_signal_send")
+    public fn send(pid: int, number: int);
+
     /// Wait for one occurrence of the OS signal identified by `number` and return its signal
     /// number.
     #native("lm_signal_wait")
@@ -335,6 +729,18 @@ final class Signal {
 
 /// Interactive stdin is exclusive until close. Closing restores normal mode.
 final class Terminal {
+    /// Borrow the OS descriptor. Do not close, poll, reconfigure or retain it beyond this handle’s lifetime.
+    #native("lm_descriptor")
+    public unsafe fn descriptor(this): int;
+
+    /// Query the current window width in columns.
+    #native("lm_tty_columns")
+    public fn columns(this): int;
+
+    /// Query the current window height in rows.
+    #native("lm_tty_rows")
+    public fn rows(this): int;
+
     /// Acquire exclusive access to interactive standard input until `close()`.
     #native("lm_terminal_open")
     public fn open(ctx: Context): Task[Terminal];
@@ -352,4 +758,50 @@ impl Reader for Terminal {
     /// Wait for up to `capacity` bytes of terminal input. An empty result means EOF.
     #native("lm_stream_read")
     public fn read(this, ctx: Context, capacity: int): Task[string];
+}
+
+/// An open directory cursor. Reads and close operations run in submission order.
+final class Directory {
+    /// Release this directory after earlier reads complete. Repeated closes succeed.
+    #native("lm_fs_closedir")
+    public fn close(this, ctx: Context): Task[Unit];
+
+    /// Read up to 4096 names per batch. Capacity must be positive. An empty array indicates end of directory.
+    #native("lm_fs_readdir")
+    public fn read(this, ctx: Context, capacity: int): Task[Array[string]];
+
+    /// Open a cursor without loading the entire directory.
+    #native("lm_fs_opendir")
+    public fn open(ctx: Context, path: string): Task[Directory];
+}
+
+/// Allocation and capacity information for a mounted filesystem.
+final class FileSystemInfo {
+    /// Filesystem type code where reported.
+    #native("lm_space_type")
+    public fn typeCode(this): uint;
+
+    /// Available file nodes where reported.
+    #native("lm_space_ffree")
+    public fn freeFiles(this): uint;
+
+    /// Total file nodes where reported.
+    #native("lm_space_files")
+    public fn files(this): uint;
+
+    /// Free blocks available to ordinary users.
+    #native("lm_space_bavail")
+    public fn availableBlocks(this): uint;
+
+    /// Free blocks including reserved blocks.
+    #native("lm_space_bfree")
+    public fn freeBlocks(this): uint;
+
+    /// Total number of blocks.
+    #native("lm_space_blocks")
+    public fn blocks(this): uint;
+
+    /// Bytes per allocation block.
+    #native("lm_space_bsize")
+    public fn blockSize(this): uint;
 }

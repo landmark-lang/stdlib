@@ -40,6 +40,58 @@ class Utf8Cursor {
         return this.data[this.offset] as int;
     }
 
+    /// Count the leading ASCII bytes in a borrowed text range.
+    #native("lm_ascii_text")
+    exclusive fn asciiText(text: string, start: int, end: int): int;
+
+    /// Count the leading ASCII bytes in a borrowed array range.
+    #native("lm_ascii_bytes")
+    exclusive fn asciiBytes(data: Array[byte], start: int, end: int): int;
+
+    /// Scan the remaining scalars. ASCII runs each contribute one scalar per
+    /// byte. Leave every non-ASCII sequence to read(), including malformed
+    /// prefixes. After a non-ASCII scalar, wait for an ASCII byte before
+    /// attempting another block scan on predominantly non-ASCII input.
+    exclusive fn scan(mut this, stopOnError: boolean): int {
+        let mut count = 0;
+        let mut ascii = true;
+        while this.offset < this.limit {
+            if ascii && this.limit - this.offset >= 16 {
+                let mut run = 0;
+                if this.borrowedText {
+                    run = Utf8Cursor::asciiText(this.text, this.offset, this.limit);
+                } else {
+                    run = Utf8Cursor::asciiBytes(this.data, this.offset, this.limit);
+                }
+                this.offset += run;
+                count += run;
+                if this.offset == this.limit {
+                    break;
+                }
+            }
+            ascii = this.read() < 128;
+            if stopOnError && this.malformed {
+                break;
+            }
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Consume the rest of the input and count scalars, including replacement characters.
+    public fn countRemaining(mut this): int {
+        return this.scan(false);
+    }
+
+    /// Validate from the current position until the first error or end of input.
+    /// A previous decoding error leaves the cursor invalid.
+    public fn validateRemaining(mut this): boolean {
+        if !this.malformed {
+            this.scan(true);
+        }
+        return !this.malformed;
+    }
+
     /// Decode one Unicode scalar or return -1 at EOF. A malformed prefix produces U+FFFD and
     /// leaves the first unrelated byte for the next call, even at EOF.
     public fn read(mut this): int {
@@ -190,12 +242,7 @@ impl string {
     /// Return `true` if the entire input decodes without malformed UTF-8 sequences.
     public fn isValidUtf8(this): boolean {
         let mut input = this.cursor();
-        while input.read() >= 0 {
-            if input.hasErrors() {
-                return false;
-            }
-        }
-        return true;
+        return input.validateRemaining();
     }
 
     /// Return `true` when the byte length is zero.
@@ -227,11 +274,7 @@ impl string {
     /// Count Unicode scalar values, not UTF-8 bytes or grapheme clusters.
     public fn length(this): int {
         let mut input = this.cursor();
-        let mut count = 0;
-        while input.read() >= 0 {
-            count += 1;
-        }
-        return count;
+        return input.countRemaining();
     }
 
     /// Decode the text into an array of Unicode scalar values in `ctx`.

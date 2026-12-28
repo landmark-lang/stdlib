@@ -90,10 +90,8 @@ impl string {
     /// Copy valid UTF-8 into `ctx`. Invalid input yields `None` before any destination allocation.
     public fn fromUtf8(ctx: Context, bytes: Array[byte]): Option[string] {
         let mut cursor = Utf8Cursor::from(bytes);
-        while cursor.read() >= 0 {
-            if cursor.hasErrors() {
-                return None;
-            }
+        if !cursor.validateRemaining() {
+            return None;
         }
         return Some(string::validatedBytes(ctx, bytes));
     }
@@ -155,11 +153,7 @@ class StringView {
     /// Count Unicode scalars in this range.
     public fn length(this): int {
         let mut input = this.cursor();
-        let mut count = 0;
-        while input.read() >= 0 {
-            count += 1;
-        }
-        return count;
+        return input.countRemaining();
     }
 
     /// Copy the selected UTF-8 bytes into a new string in ctx.

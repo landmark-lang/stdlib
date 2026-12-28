@@ -149,3 +149,99 @@ class RwLock {
         work();
     }
 }
+
+/// A counting semaphore for tasks on the current loop. Waiting suspends the
+/// current task. Copies share the available permits and notification queue.
+final class Semaphore {
+    exclusive permits: Ref[int];
+    exclusive changed: Condition;
+
+    /// Start with a nonnegative number of available permits.
+    public fn new(ctx: Context, permits: int): Self {
+        if permits < 0 {
+            raise(Error::new("Negative semaphore count", "EINVAL"));
+        }
+        return Self { permits: copy(ctx, permits), changed: Condition::new(ctx) };
+    }
+
+    /// Reserve one permit immediately, returning false if none is available.
+    public fn tryAcquire(this): boolean {
+        let count = this.permits.deref().unwrap();
+        if count == 0 {
+            return false;
+        }
+        this.permits.set(count - 1);
+        return true;
+    }
+
+    /// Wait until a permit can be reserved. A cancelled waiter consumes none.
+    public fn acquire(this) {
+        let mut ticket = this.changed.generation();
+        while !this.tryAcquire() {
+            this.changed.wait(ticket);
+            ticket = this.changed.generation();
+        }
+    }
+
+    /// Add a permit and wake waiting tasks.
+    public fn release(this) {
+        this.permits.set(this.permits.deref().unwrap() + 1);
+        this.changed.notifyAll();
+    }
+
+    /// Reserve a permit across a callback and return it after cleanup.
+    public fn withPermit(this, work: fn()) {
+        this.acquire();
+        defer this.release();
+        work();
+    }
+
+    /// Return a callback's result and release the permit on every exit.
+    public fn withPermit[type T](this, work: fn() => T): T {
+        this.acquire();
+        defer this.release();
+        return work();
+    }
+}
+
+/// A cyclic rendezvous for tasks on one event loop. Cancellation before
+/// release withdraws an arrival, so another participant can take its place.
+final class Barrier {
+    exclusive parties: int;
+    exclusive arrivals: Ref[int];
+    exclusive changed: Condition;
+
+    /// Create a barrier for a positive participant count.
+    public fn new(ctx: Context, parties: int): Self {
+        if parties <= 0 {
+            raise(Error::new("Barrier needs participants", "EINVAL"));
+        }
+        return Self {
+            parties: parties,
+            arrivals: copy(ctx, 0),
+            changed: Condition::new(ctx),
+        };
+    }
+
+    /// Undo an interrupted arrival only while its own round is still open.
+    exclusive fn withdraw(this, ticket: int) {
+        if this.changed.generation() == ticket {
+            this.arrivals.set(this.arrivals.deref().unwrap() - 1);
+        }
+    }
+
+    /// Wait for all participants. Exactly the last arrival returns true.
+    public fn wait(this): boolean {
+        let ticket = this.changed.generation();
+        let count = this.arrivals.deref().unwrap() + 1;
+        if count == this.parties {
+            this.arrivals.set(0);
+            this.changed.notifyAll();
+            return true;
+        }
+        this.arrivals.set(count);
+        defer this.withdraw(ticket);
+        this.changed.wait(ticket);
+        return false;
+    }
+}

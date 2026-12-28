@@ -1,0 +1,205 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/float";
+import "std:lmk/string";
+import "std:lmk/array";
+
+/// Host queries copy their results into the supplied lifetime. Unsupported
+/// platform-specific queries raise ENOSYS or the native libuv error.
+final class System {
+    /// Read the linked libuv version.
+    #native("lm_uv_version")
+    public fn libuvVersion(ctx: Context): string;
+
+    /// Get the local hostname.
+    #native("lm_hostname")
+    public fn hostname(ctx: Context): string;
+
+    /// Read the operating system name.
+    #native("lm_os_name")
+    public fn name(ctx: Context): string;
+
+    /// Read the operating system release.
+    #native("lm_os_release")
+    public fn release(ctx: Context): string;
+
+    /// Read the operating system version.
+    #native("lm_os_version")
+    public fn version(ctx: Context): string;
+
+    /// Read the host machine architecture.
+    #native("lm_os_machine")
+    public fn machine(ctx: Context): string;
+
+    /// Read seconds since boot.
+    #native("lm_uptime")
+    public fn uptime(): float64;
+
+    /// Total physical memory in bytes.
+    #native("uv_get_total_memory")
+    public fn totalMemory(): uint;
+
+    /// Free physical memory in bytes.
+    #native("uv_get_free_memory")
+    public fn freeMemory(): uint;
+
+    /// OS-imposed memory limit in bytes, or zero when unknown.
+    #native("uv_get_constrained_memory")
+    public fn constrainedMemory(): uint;
+
+    /// Available bytes accounting for OS limits where reported.
+    #native("lm_available_memory")
+    public fn availableMemory(): uint;
+
+    /// Estimate the number of CPUs available for parallel work.
+    #native("lm_parallelism")
+    public fn parallelism(): int;
+
+    /// Snapshot logical processors and CPU counters.
+    #native("lm_cpus")
+    public fn cpus(ctx: Context): Array[CpuInfo];
+
+    /// Read one-, five- and fifteen-minute load averages.
+    #native("lm_load_average")
+    public fn loadAverage(ctx: Context): Array[float64];
+
+    /// Snapshot network addresses and masks.
+    #native("lm_interfaces")
+    public fn interfaces(ctx: Context): Array[NetworkInterface];
+
+    /// Convert a positive OS interface index to its name.
+    #native("lm_interface_name")
+    public fn interfaceName(ctx: Context, index: int): string;
+
+    /// Convert an interface index to its IPv6 scope identifier.
+    #native("lm_interface_id")
+    public fn interfaceId(ctx: Context, index: int): string;
+
+    /// Read the current user account.
+    #native("lm_current_user")
+    public fn currentUser(ctx: Context): UserInfo;
+
+    /// Look up a user by numeric identifier.
+    #native("lm_user_info")
+    public fn user(ctx: Context, uid: int): UserInfo;
+
+    /// Look up a group by numeric identifier.
+    #native("lm_group_info")
+    public fn group(ctx: Context, gid: int): GroupInfo;
+}
+
+/// Controls for the calling event loop's OS thread. Changes affect all
+/// cooperative tasks that share that thread.
+final class CurrentThread {
+    /// Read the CPU number for the current thread where supported.
+    #native("lm_current_cpu")
+    public fn cpu(): int;
+
+    /// Query the scheduling priority of the current thread.
+    #native("lm_thread_priority")
+    public fn priority(): int;
+
+    /// Request a priority from -2 through 2.
+    #native("lm_thread_set_priority")
+    public fn setPriority(priority: int);
+
+    /// Read the CPU affinity mask, one byte per CPU slot.
+    #native("lm_affinity")
+    public fn affinity(ctx: Context): Array[byte];
+
+    /// Set affinity from a full mask the same size as affinity(ctx).
+    #native("lm_set_affinity")
+    public fn setAffinity(mask: Array[byte]);
+}
+
+/// A logical processor snapshot. CPU time counters are in milliseconds.
+final class CpuInfo {
+    /// Processor model.
+    #native("lm_cpu_model")
+    public fn model(this): string;
+
+    /// Reported clock speed in MHz.
+    #native("lm_cpu_speed")
+    public fn speed(this): int;
+
+    /// User CPU time.
+    #native("lm_cpu_time_user")
+    public fn user(this): uint;
+
+    /// Time spent running low-priority user code.
+    #native("lm_cpu_time_nice")
+    public fn nice(this): uint;
+
+    /// System CPU time.
+    #native("lm_cpu_time_sys")
+    public fn system(this): uint;
+
+    /// Idle CPU time.
+    #native("lm_cpu_time_idle")
+    public fn idle(this): uint;
+
+    /// Interrupt handling time.
+    #native("lm_cpu_time_irq")
+    public fn interrupt(this): uint;
+}
+
+/// A network interface address. An interface can have several addresses.
+final class NetworkInterface {
+    /// OS interface name.
+    #native("lm_net_name")
+    public fn name(this): string;
+
+    /// Numeric IPv4 or IPv6 address.
+    #native("lm_net_address")
+    public fn address(this): string;
+
+    /// Numeric network mask.
+    #native("lm_net_mask")
+    public fn netmask(this): string;
+
+    /// True for an internal interface.
+    #native("lm_net_local")
+    public fn isInternal(this): boolean;
+
+    /// Six link-layer bytes where supplied.
+    #native("lm_net_mac")
+    public fn hardwareAddress(this): Array[byte];
+}
+
+/// A snapshot of a local user account.
+final class UserInfo {
+    /// Login name.
+    #native("lm_user_name")
+    public fn name(this): string;
+
+    /// Home directory.
+    #native("lm_user_home")
+    public fn home(this): string;
+
+    /// Login shell where available.
+    #native("lm_user_shell")
+    public fn shell(this): string;
+
+    /// Numeric user identifier.
+    #native("lm_user_uid")
+    public fn uid(this): int;
+
+    /// Primary group identifier.
+    #native("lm_user_gid")
+    public fn gid(this): int;
+}
+
+/// A snapshot of a local group.
+final class GroupInfo {
+    /// Group name.
+    #native("lm_user_name")
+    public fn name(this): string;
+
+    /// Group identifier.
+    #native("lm_user_gid")
+    public fn gid(this): int;
+
+    /// Explicit group member names.
+    #native("lm_user_members")
+    public fn members(this): Array[string];
+}
