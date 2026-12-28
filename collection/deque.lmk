@@ -1,0 +1,83 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/array";
+import "std:collection/stream";
+
+/// Grow geometrically and copy live entries in logical order. The default
+/// value is an empty queue and needs no storage until the first insertion.
+class VecDeque[type T] {
+    exclusive data: Array[T];
+    exclusive start: int;
+    exclusive count: int;
+
+    /// Return the number of elements between the front and back, including both ends.
+    public fn size(this): int {
+        return this.count;
+    }
+
+    /// Grow a full ring and move its logical front to index zero.
+    exclusive fn reserve(mut this) {
+        if this.count < this.data.size() {
+            return;
+        }
+        this.data = this.snapshot(__object, this.count * 2 + 4);
+        this.start = 0;
+    }
+
+    /// Copy the live elements in front-to-back order into an array with room for `length`
+    /// entries.
+    exclusive fn snapshot(this, ctx: Context, length: int): Array[T] {
+        let mut out = Array[T]::ofSize(ctx, length);
+        let mut i = 0;
+        while i < this.count {
+            out[i] = this.data[(this.start + i) % this.data.size()];
+            i += 1;
+        }
+        return out;
+    }
+
+    /// Insert `item` before the current front, growing the ring if needed.
+    public fn pushFront(mut this, item: T) {
+        this.reserve();
+        if this.start == 0 {
+            this.start = this.data.size();
+        }
+        this.start -= 1;
+        this.data[this.start] = item;
+        this.count += 1;
+    }
+
+    /// Insert `item` after the current back, growing the ring if needed.
+    public fn pushBack(mut this, item: T) {
+        this.reserve();
+        this.data[(this.start + this.count) % this.data.size()] = item;
+        this.count += 1;
+    }
+
+    /// Remove and return the front element, or `None` if empty.
+    public fn popFront(mut this): Option[T] {
+        if this.count == 0 {
+            return None;
+        }
+        let value = this.data[this.start];
+        this.start = (this.start + 1) % this.data.size();
+        this.count -= 1;
+        return Some(value);
+    }
+
+    /// Remove and return the back element, or `None` if empty.
+    public fn popBack(mut this): Option[T] {
+        if this.count == 0 {
+            return None;
+        }
+        this.count -= 1;
+        return Some(this.data[(this.start + this.count) % this.data.size()]);
+    }
+
+    /// Snapshot the elements in `ctx` from front to back. Later queue operations leave this
+    /// stream unchanged.
+    public fn stream(this, ctx: Context): LazyIterator[T] {
+        return this.snapshot(ctx, this.count).stream(ctx);
+    }
+}

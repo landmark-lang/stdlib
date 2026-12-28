@@ -1,48 +1,52 @@
 import "std:lmk/core";
 import "std:lmk/integer";
 
+/// Keyed access through the indexing operators.
 base IndexedCollection[type K, type V] {
-	#operator("[]")
-	public
-	fn get(this, key: K): V;
+    /// Read the value associated with `key` using `collection[key]`.
+    #operator("[]")
+    public fn get(this, key: K): V;
 
-	#operator("[]=")
-	public
-	fn set(mut this, key: K, value: V);
+    /// Store `value` using `collection[key] = value`.
+    #operator("[]=")
+    public fn set(mut this, key: K, value: V);
 }
 
+/// A mutable collection with membership and size queries.
 base Collection[type T] {
-	public
-	fn add(mut this, value: T);
+    /// Add `value` according to the collection's duplicate policy.
+    public fn add(mut this, value: T);
 
-	public
-	fn remove(mut this, value: T);
+    /// Remove a matching value according to the collection's removal policy.
+    public fn remove(mut this, value: T);
 
-	public
-	fn contains(this, value: T): boolean;
+    /// Return whether the collection holds a match for `value`.
+    public fn contains(this, value: T): boolean;
 
-	public
-	fn size(this): int;
+    /// Return the current number of elements.
+    public fn size(this): int;
 }
 
+/// A collection whose elements can be reordered in place.
 base Sortable[type T] {
-	public
-	fn sort(mut this, predicate: fn(T, T) => boolean);
+    /// Order elements using a predicate that determines which of two elements comes first.
+    public fn sort(mut this, predicate: fn(T, T) => boolean);
 }
 
+/// A collection that can produce ranges of its own type.
 base Sliceable[type T] {
-	public
-	fn slice(this, start: int): Self;
+    /// Return the portion from `start` to the end.
+    public fn slice(this, start: int): Self;
 
-	public
-	fn slice(this, start: int, end: int): Self;
+    /// Return the portion from `start` up to, but excluding, `end`.
+    public fn slice(this, start: int, end: int): Self;
 
-
-	public
-	fn window(this, size: fn(int, int)): Self;
+    /// Apply the implementation's windowing rule with a callback taking two integer bounds.
+    public fn window(this, size: fn(int, int)): Self;
 }
 
+/// A value that can contribute to an accumulator of a caller-selected type.
 base Reducible {
-	public
-	fn reduce[type T](this, initialValue: T, reducer: fn(T, Self) => T): T;
+    /// Combine `initialValue` with the receiver using `reducer` and return the accumulator.
+    public fn reduce[type T](this, initialValue: T, reducer: fn(T, Self) => T): T;
 }

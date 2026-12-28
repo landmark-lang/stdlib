@@ -2,77 +2,97 @@ import "std:lmk/context";
 import "std:async/task";
 import "std:lmk/array";
 
-// One source can stop many tasks. Pass its token to observers that should
-// be able to check for cancellation without being able to request it.
+/// One source can stop many tasks. Pass its token to observers that should
+/// be able to check for cancellation without being able to request it.
 final class CancellationSource {
+    /// Create a source in `ctx` with no cancellation request pending.
     #native("lm_cancel_source")
-    public fn new(ctx: Context):CancellationSource;
+    public fn new(ctx: Context): CancellationSource;
 
+    /// Return an observer that shares this source's current and future cancellation state.
     #native("lm_cancel_token")
-    public fn token(this):CancellationToken;
+    public fn token(this): CancellationToken;
 
+    /// Request cancellation of every bound task. Only the first request returns `true`.
     #native("lm_cancel_request")
-    public fn cancel(this):boolean;
+    public fn cancel(this): boolean;
 }
 
+/// Read-only view of a cancellation source. Copies observe the same request.
 final class CancellationToken {
+    /// Check for a request without suspending or cancelling the caller.
     #native("lm_cancel_requested")
     public fn isCancellationRequested(this): boolean;
 
-    // Cancel the caller at this point if the source was requested.
+    /// Cancel the calling task here if its source has requested cancellation.
     #native("lm_cancel_checkpoint")
     public fn checkpoint(this);
 }
 
-// Jobs start in submission order. Only running jobs need coroutine stacks.
-// Calling all, race or close ends admission to the group.
+/// Jobs start in submission order. Only running jobs need coroutine stacks.
+/// Calling all, race or close ends admission to the group.
 final class TaskGroup[type T] {
+    /// Create an empty group in `ctx`.
+    /// @param ctx Lifetime for the group and its queue.
+    /// @param limit Maximum number of jobs running at once. Must be positive.
     #native("lm_group_new")
-    public fn new(ctx: Context, limit:int):TaskGroup[T];
+    public fn new(ctx: Context, limit: int): TaskGroup[T];
 
+    /// Queue `work` and return a handle to its result. The job starts when a slot becomes
+    /// available.
     #intrinsic("group_spawn")
-    public fn spawn(this, ctx: Context, work:fn() => T):Task[T];
+    public fn spawn(this, ctx: Context, work: fn() => T): Task[T];
 
+    /// Request cancellation of queued and running children. Use `close()` to wait for cleanup.
     #native("lm_group_cancel")
     public fn cancel(this);
 
-    // A scope guard may call close repeatedly, including after all/race.
-    // Drain owned work and preserve the caller's original outcome.
+    /// A scope guard may call close repeatedly, including after all/race.
+    /// Drain owned work and preserve the caller's original outcome.
     #native("lm_group_close")
     public fn close(this);
 
-    // Return results in submission order after every child has finished.
+    /// Return results in submission order after every child has finished.
     #intrinsic("group_all")
-    public fn all(this, ctx: Context):Task[Array[T]];
+    public fn all(this, ctx: Context): Task[Array[T]];
 
-    // The first completion wins, including failure or cancellation.
-    // Cancels and drains all remaining children before publishing.
+    /// The first completion wins, including failure or cancellation.
+    /// Cancels and drains all remaining children before publishing.
     #native("lm_group_race")
-    public fn race(this, ctx: Context):Task[T];
+    public fn race(this, ctx: Context): Task[T];
 }
 
+/// Read the monotonic clock in milliseconds. Use differences for elapsed time and absolute values
+/// for task deadlines.
 #native("lm_monotonic_ms")
-fn monotonicMilliseconds():int;
+fn monotonicMilliseconds(): int;
 
-// A FIFO mutex for tasks on the current event loop. withLock keeps
-// ownership across awaits and releases on return, failure or cancellation.
+/// A FIFO mutex for tasks on the current event loop. withLock keeps
+/// ownership across awaits and releases on return, failure or cancellation.
 final class Mutex {
+    /// Create an unlocked mutex owned by the current event loop.
     #native("lm_mutex_new")
-    public fn new(ctx: Context):Mutex;
+    public fn new(ctx: Context): Mutex;
 
+    /// Wait in arrival order until the caller owns the mutex.
     #native("lm_mutex_acquire")
     exclusive fn acquire(this);
 
+    /// Relinquish ownership and allow the next waiting task to proceed.
     #native("lm_mutex_release")
     exclusive fn release(this);
 
-    public fn withLock[type T](this, work:fn() => T):T {
+    /// Run `work` while holding the mutex and return its result. The lock survives suspension and
+    /// is released on every exit.
+    public fn withLock[type T](this, work: fn() => T): T {
         this.acquire();
         defer this.release();
         return work();
     }
 
-    public fn withLock(this, work:fn()) {
+    /// Run a callback with no result while holding the mutex. Release the lock even on error or
+    /// cancellation.
+    public fn withLock(this, work: fn()) {
         this.acquire();
         defer this.release();
         work();
@@ -81,6 +101,7 @@ final class Mutex {
 
 // Match the ordinary spawn overload for functions without a return value.
 impl TaskGroup[Unit] {
+    /// Queue a job with no result. Await the returned handle to observe completion.
     #intrinsic("group_spawn")
-    public fn spawn(this, ctx: Context, work:fn()):Task[Unit];
+    public fn spawn(this, ctx: Context, work: fn()): Task[Unit];
 }

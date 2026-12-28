@@ -1,0 +1,501 @@
+import "std:lmk/base";
+import "std:lmk/core";
+import "std:lmk/integer";
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/memory";
+import "std:lmk/result";
+import "std:lmk/string";
+import "std:collection/stream";
+
+import "std:lmk/compare";
+
+// The first child precedes every key. Each slot holds the branch on the
+// right of its key, so a shift always moves the corresponding child too.
+/// A key-value pair with the branch immediately to its right.
+internal class TreeSlot[type K, type V] {
+    /// Separator key in sorted node order.
+    public key: K;
+    /// Value stored for this key.
+    public value: V;
+    /// Child covering keys immediately after this separator, or an empty reference at a leaf.
+    public right: Ref[TreeNode[K, V]];
+}
+
+/// One B-tree node with space for a temporary eighth key during insertion.
+internal class TreeNode[type K, type V] {
+    /// Leftmost branch, also used as the next link while a node is recycled.
+    public first: Ref[TreeNode[K, V]];
+    /// Ordered entries, with spare storage for a split.
+    public slots: Array[TreeSlot[K, V]];
+    /// Number of live entries in `slots`.
+    public count: int;
+
+    /// Return the branch at index `i`, with zero denoting the leftmost branch.
+    public fn child(this, i: int): Ref[TreeNode[K, V]] {
+        if i == 0 {
+            return this.first;
+        }
+        return this.slots[i - 1].right;
+    }
+
+    /// Shift entries right to place a key and its right branch at `at`.
+    public fn insertAt(mut this, at: int, slot: TreeSlot[K, V]) {
+        let mut i = this.count;
+        while i > at {
+            this.slots[i] = this.slots[i - 1];
+            i -= 1;
+        }
+        this.slots[at] = slot;
+        this.count += 1;
+    }
+
+    /// Remove one entry, compact the remaining slots and clear the vacated tail.
+    public fn removeAt(mut this, at: int): TreeSlot[K, V] {
+        let slot = this.slots[at];
+        this.count -= 1;
+        let mut i = at;
+        while i < this.count {
+            this.slots[i] = this.slots[i + 1];
+            i += 1;
+        }
+        let empty: TreeSlot[K, V];
+        this.slots[this.count] = empty;
+        return slot;
+    }
+
+    /// Write this subtree's keys in order beginning at `start` and return the next output index.
+    public fn collect(this, output: Array[K], start: int): int {
+        let mut keys = output;
+        let mut pos = start;
+        let mut i = 0;
+        while i <= this.count {
+            let child = this.child(i);
+            if !child.isNull() {
+                pos = child.deref().unwrap().collect(keys, pos);
+            }
+            if i < this.count {
+                keys[pos] = this.slots[i].key;
+                pos += 1;
+            }
+            i += 1;
+        }
+        return pos;
+    }
+}
+
+// Degree four. Non-root nodes hold three to seven keys. The eighth
+// slot is scratch for an insertion that will split on the way back up.
+// No ordering callback runs while a node is overfull or underfull.
+/// Shared root, entry count and reusable node storage for a degree-four B-tree.
+internal class TreeState[type K == Ord, type V] {
+    /// Arena used when a new node is required.
+    public ctx: Context;
+    /// Total entries across all live nodes.
+    public count: int;
+    /// Topmost node, or an empty reference before the first insertion.
+    public root: Ref[TreeNode[K, V]];
+    /// Head of the list of nodes available for reuse.
+    public spare: Ref[TreeNode[K, V]];
+
+    // Use the tree's context for traversal. Every child belongs to that
+    // same context, so moving the cursor never needs a scratch arena.
+    /// Look up a key without changing the tree.
+    internal fn get(this, ctx: Context, key: K): Option[V] {
+        let mut ptr = this.root;
+        while !ptr.isNull() {
+            let node = ptr.deref().unwrap();
+            let i = TreeState[K, V]::locate(node, key);
+            if i < node.count && node.slots[i].key.compare(key) == 0 {
+                return Some(node.slots[i].value);
+            }
+            ptr = node.child(i);
+        }
+        return None;
+    }
+
+    /// Find the smallest stored key greater than or equal to `key`.
+    /// Visit only one path, keeping the best ancestor as a fallback.
+    internal fn lowerBound(this, ctx: Context, key: K): Option[K] {
+        let mut ptr = this.root;
+        let mut candidate: Option[K] = None;
+        while !ptr.isNull() {
+            let node = ptr.deref().unwrap();
+            let i = TreeState[K, V]::locate(node, key);
+            if i < node.count {
+                candidate = Some(node.slots[i].key);
+            }
+            ptr = node.child(i);
+        }
+        return candidate;
+    }
+
+    /// Reuse a spare node when possible, otherwise allocate an empty node.
+    public fn allocate(mut this): Ref[TreeNode[K, V]] {
+        if !this.spare.isNull() {
+            let ptr = this.spare;
+            let node = ptr.deref().unwrap();
+            this.spare = node.first;
+            ptr.set(TreeNode[K, V] { slots: node.slots });
+            return ptr;
+        }
+        let slots = Array[TreeSlot[K, V]]::ofSize(this.ctx, 8);
+        return copy(this.ctx, TreeNode[K, V] { slots: slots });
+    }
+
+    /// Clear a detached node and link it into the spare list.
+    public fn recycle(mut this, ptr: Ref[TreeNode[K, V]]) {
+        let mut node = ptr.deref().unwrap();
+        let empty: TreeSlot[K, V];
+        let mut slots = node.slots.slice(0, 8);
+        slots.fill(empty);
+        ptr.set(TreeNode[K, V] { first: this.spare, slots: node.slots });
+        this.spare = ptr;
+    }
+
+    /// Find the first slot whose key is at least `key`, or the branch after the last slot.
+    public fn locate(node: TreeNode[K, V], key: K): int {
+        let mut i = 0;
+        while i < node.count && node.slots[i].key.compare(key) < 0 {
+            i += 1;
+        }
+        return i;
+    }
+
+    // Promote the median into the parent and pass the median's original
+    // right branch to the new node as its leftmost branch.
+    /// Split an overfull node and return the median with its new right sibling.
+    public fn split(mut this, ptr: Ref[TreeNode[K, V]]): TreeSlot[K, V] {
+        let mut left = ptr.deref().unwrap();
+        let rightPtr = this.allocate();
+        let mut right = rightPtr.deref().unwrap();
+        let mut median = left.removeAt(4);
+        right.first = median.right;
+        while left.count > 4 {
+            right.insertAt(right.count, left.removeAt(4));
+        }
+        ptr.set(left);
+        rightPtr.set(right);
+        median.right = rightPtr;
+        return median;
+    }
+
+    /// Insert or update a key below `ptr`, splitting full children on the return path.
+    public fn put(mut this, ptr: Ref[TreeNode[K, V]], key: K, value: V): Option[V] {
+        let mut node = ptr.deref().unwrap();
+        let i = TreeState[K, V]::locate(node, key);
+        if i < node.count && node.slots[i].key.compare(key) == 0 {
+            let mut slot = node.slots[i];
+            let previous = slot.value;
+            slot.value = value;
+            node.slots[i] = slot;
+            return Some(previous);
+        }
+        if node.first.isNull() {
+            node.insertAt(i, TreeSlot[K, V] { key: key, value: value });
+            this.count += 1;
+        } else {
+            let child = node.child(i);
+            let prior = this.put(child, key, value);
+            if child.deref().unwrap().count < 8 {
+                return prior;
+            }
+            node.insertAt(i, this.split(child));
+        }
+        ptr.set(node);
+        return None;
+    }
+
+    // Repair a child that lost its third key. Combining two siblings
+    // absorbs one separator. If they do not fit, rotate a key from the
+    // larger sibling through that separator instead.
+    /// Restore a child's minimum occupancy by borrowing from a sibling or merging nodes.
+    public fn repair(mut this, ptr: Ref[TreeNode[K, V]], index: int) {
+        let mut parent = ptr.deref().unwrap();
+        if parent.child(index).deref().unwrap().count >= 3 {
+            return;
+        }
+        let mut i = index;
+        if i > 0 {
+            i -= 1;
+        }
+        let leftPtr = parent.child(i);
+        let rightPtr = parent.child(i + 1);
+        let mut left = leftPtr.deref().unwrap();
+        let mut right = rightPtr.deref().unwrap();
+        let mut separator = parent.slots[i];
+        separator.right = right.first;
+        if left.count + right.count < 7 {
+            left.insertAt(left.count, separator);
+            let mut j = 0;
+            while j < right.count {
+                left.insertAt(left.count, right.slots[j]);
+                j += 1;
+            }
+            parent.removeAt(i);
+            this.recycle(rightPtr);
+        } else {
+            let mut donor: TreeSlot[K, V];
+            if left.count < 3 {
+                left.insertAt(left.count, separator);
+                donor = right.removeAt(0);
+            } else {
+                right.insertAt(0, separator);
+                donor = left.removeAt(left.count - 1);
+            }
+            right.first = donor.right;
+            donor.right = rightPtr;
+            parent.slots[i] = donor;
+            rightPtr.set(right);
+        }
+        leftPtr.set(left);
+        ptr.set(parent);
+    }
+
+    /// Account for an erased entry and collapse a root that lost its last key.
+    public fn removed(mut this) {
+        this.count -= 1;
+        let root = this.root.deref().unwrap();
+        if root.count == 0 && !root.first.isNull() {
+            this.recycle(this.root);
+            this.root = root.first;
+        }
+    }
+
+    /// Remove the largest entry of a subtree for use as a predecessor.
+    public fn takeLast(mut this, ptr: Ref[TreeNode[K, V]]): TreeSlot[K, V] {
+        let mut node = ptr.deref().unwrap();
+        if node.first.isNull() {
+            let slot = node.removeAt(node.count - 1);
+            ptr.set(node);
+            return slot;
+        }
+        let last = this.takeLast(node.child(node.count));
+        this.repair(ptr, node.count);
+        return last;
+    }
+
+    /// Delete a matching entry and repair underfull descendants on the return path.
+    public fn erase(mut this, ptr: Ref[TreeNode[K, V]], key: K): Option[V] {
+        let mut node = ptr.deref().unwrap();
+        let i = TreeState[K, V]::locate(node, key);
+        if i < node.count && node.slots[i].key.compare(key) == 0 {
+            let slot = node.slots[i];
+            if node.first.isNull() {
+                node.removeAt(i);
+                ptr.set(node);
+            } else {
+                let mut predecessor = this.takeLast(node.child(i));
+                predecessor.right = slot.right;
+                node.slots[i] = predecessor;
+                this.repair(ptr, i);
+            }
+            return Some(slot.value);
+        }
+        if node.first.isNull() {
+            return None;
+        }
+        let prior = this.erase(node.child(i), key);
+        if prior.isSome() {
+            this.repair(ptr, i);
+        }
+        return prior;
+    }
+}
+
+/// An ordered map with logarithmic lookup, insertion and removal.
+/// Copies share one tree in the lifetime supplied to `new`.
+class BTreeMap[type K == Ord, type V] {
+    exclusive state: Ref[TreeState[K, V]];
+
+    /// Create an empty tree with storage owned by `ctx`.
+    public fn new(ctx: Context): Self {
+        let mut state = TreeState[K, V] { ctx: ctx };
+        let root = state.allocate();
+        state.root = root;
+        return Self { state: copy(ctx, state) };
+    }
+
+    /// Return the number of distinct keys.
+    public fn size(this): int {
+        // A zero-initialized owning wrapper has nothing to drain.
+        if this.state.isNull() {
+            return 0;
+        }
+        return this.state.deref().unwrap().count;
+    }
+
+    /// Look up a key without changing the tree.
+    public fn get(this, key: K): Option[V] {
+        let tree = this.state.deref().unwrap();
+        return tree.get(tree.ctx, key);
+    }
+
+    /// Find the smallest stored key greater than or equal to `key`.
+    /// Visit only one path, keeping the best ancestor as a fallback.
+    public fn lowerBound(this, key: K): Option[K] {
+        let tree = this.state.deref().unwrap();
+        return tree.lowerBound(tree.ctx, key);
+    }
+
+    /// Insert or replace a value and return its previous value, if any.
+    public fn insert(mut this, key: K, value: V): Option[V] {
+        let mut tree = this.state.deref().unwrap();
+        let old = tree.put(tree.root, key, value);
+        if tree.root.deref().unwrap().count == 8 {
+            let middle = tree.split(tree.root);
+            let ptr = tree.allocate();
+            let mut root = ptr.deref().unwrap();
+            root.first = tree.root;
+            root.insertAt(0, middle);
+            ptr.set(root);
+            tree.root = ptr;
+        }
+        this.state.set(tree);
+        return old;
+    }
+
+    /// Remove a key and return its previous value, if present.
+    public fn remove(mut this, key: K): Option[V] {
+        let mut tree = this.state.deref().unwrap();
+        let old = tree.erase(tree.root, key);
+        if old.isSome() {
+            tree.removed();
+            this.state.set(tree);
+        }
+        return old;
+    }
+
+    /// Detach the greatest value without comparing keys. The owning
+    /// wrapper uses this for cleanup even when a key method can raise.
+    internal fn takeLast(mut this): Option[V] {
+        let mut tree = this.state.deref().unwrap();
+        if tree.count == 0 {
+            return None;
+        }
+        let root = tree.root;
+        let item = tree.takeLast(root);
+        tree.removed();
+        this.state.set(tree);
+        return Some(item.value);
+    }
+
+    /// Snapshot the keys in ascending order. Later mutations leave this iterator unchanged.
+    public fn keys(this, ctx: Context): LazyIterator[K] {
+        let tree = this.state.deref().unwrap();
+        let keys = Array[K]::ofSize(ctx, tree.count);
+        tree.root.deref().unwrap().collect(keys, 0);
+        return keys.stream(ctx);
+    }
+}
+
+/// A set that iterates in ascending key order.
+class BTreeSet[type K == Ord] {
+    exclusive items: BTreeMap[K, boolean];
+
+    /// Create an empty set in the supplied lifetime.
+    public fn new(ctx: Context): Self {
+        return Self { items: BTreeMap[K, boolean]::new(ctx) };
+    }
+
+    /// Return the number of distinct keys.
+    public fn size(this): int {
+        return this.items.size();
+    }
+
+    /// Test membership using the key's total order.
+    public fn contains(this, key: K): boolean {
+        return this.items.get(key).isSome();
+    }
+
+    /// Find the first element greater than or equal to `key`.
+    public fn lowerBound(this, key: K): Option[K] {
+        return this.items.lowerBound(key);
+    }
+
+    /// Return true only when this call adds a new key.
+    public fn insert(mut this, key: K): boolean {
+        return this.items.insert(key, true).isNone();
+    }
+
+    /// Return true only when this call removes an existing key.
+    public fn remove(mut this, key: K): boolean {
+        return this.items.remove(key).isSome();
+    }
+
+    /// Snapshot the keys in ascending order.
+    public fn stream(this, ctx: Context): LazyIterator[K] {
+        return this.items.keys(ctx);
+    }
+}
+
+/// A BTreeMap with copyable keys and sole ownership of the stored boxes.
+/// Access to a live box requires removing it. Moving this collection
+/// transfers responsibility for destroying all remaining values.
+class OwnedBTreeMap[type K == Ord, type V != ReferenceType] {
+    exclusive items: BTreeMap[K, Ref[V]];
+    exclusive ctx: Context;
+
+    /// Allocate the map and place incoming boxes in ctx.
+    public fn new(ctx: Context): Self {
+        return Self { items: BTreeMap[K, Ref[V]]::new(ctx), ctx: ctx };
+    }
+
+    /// Count the boxes still owned by the map.
+    public fn size(this): int {
+        return this.items.size();
+    }
+
+    /// Check membership without exposing an alias to the stored resource.
+    public fn contains(this, key: K): boolean {
+        return this.items.get(key).isSome();
+    }
+
+    /// Consume a live, unlocked box and invalidate all previous aliases.
+    /// A replacement transfers the previous box to the caller. If a key
+    /// operation raises before insertion, release the incoming box.
+    public fn insert(mut this, key: K, value: Ref[V]): Option[Ref[V]] {
+        let mut pending = move(this.ctx, value);
+        defer delete(pending);
+        let old = this.items.insert(key, pending);
+        let empty: Ref[V];
+        pending = empty;
+        return old;
+    }
+
+    /// Transfer a matching box to the caller. A missing key yields None.
+    public fn remove(mut this, key: K): Option[Ref[V]] {
+        return this.items.remove(key);
+    }
+
+    /// Snapshot the keys in ctx without duplicating any owned value.
+    public fn keys(this, ctx: Context): LazyIterator[K] {
+        return this.items.keys(ctx);
+    }
+
+    /// Return the first key at or above the requested lower bound.
+    public fn lowerBound(this, key: K): Option[K] {
+        return this.items.lowerBound(key);
+    }
+
+    /// Destroy all remaining boxes, keeping storage available for reuse.
+    public fn clear(mut this) {
+        this.drain();
+    }
+
+    /// Detach each entry before invoking its destructor. The local handle
+    /// shares the underlying table and the owning wrapper never escapes.
+    exclusive fn drain(this) {
+        let mut entries = this.items;
+        while entries.size() > 0 {
+            delete(entries.takeLast().unwrap());
+        }
+    }
+}
+
+impl Droppable for OwnedBTreeMap {
+    /// Release all entries that were neither removed nor replaced.
+    internal fn drop(this) {
+        this.drain();
+    }
+}

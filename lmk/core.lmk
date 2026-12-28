@@ -1,15 +1,111 @@
+/// Result type for operations that cannot return to their caller.
 final class Never;
 
+/// An ordered group of values whose types are fixed by position.
 final class tuple;
 
+/// A callable value with a parameter list and result type.
 final class fn;
 
+/// An unsigned 8-bit value in the range 0 through 255.
 final class byte;
 
+/// The default signed 64-bit integer.
 final class int;
 
+/// The default unsigned 64-bit integer.
 final class uint;
 
+/// A truth value, either `true` or `false`.
 final class boolean;
 
+/// A type-erased address. Use `Ref[T]::from` to recover a checked managed reference.
 final class any;
+
+// Numeric primitives satisfy NumberType directly. These methods supply
+// the concrete bounds and identities to specialized generic code.
+// Signed abs traps on the minimum value, whose magnitude cannot fit.
+impl int {
+    /// Return the largest representable `int`, `9223372036854775807`.
+    public fn max(): Self {
+        return 9223372036854775807 as int;
+    }
+
+    /// Return the smallest representable `int`, `-9223372036854775808`.
+    public fn min(): Self {
+        return -int::max() - (1 as int);
+    }
+
+    /// Return zero as `int`.
+    public fn zero(): Self {
+        return 0 as int;
+    }
+
+    /// Return one as `int`.
+    public fn one(): Self {
+        return 1 as int;
+    }
+
+    /// Return the magnitude. Calling this on `int::min()` traps because the result would
+    /// overflow.
+    public fn abs(this): Self {
+        if this < int::zero() {
+            return -this;
+        }
+        return this;
+    }
+}
+
+impl uint {
+    /// Return the largest representable `uint`, `18446744073709551615`.
+    public fn max(): Self {
+        return 18446744073709551615 as uint;
+    }
+
+    /// Return zero, the lower bound of `uint`.
+    public fn min(): Self {
+        return 0 as uint;
+    }
+
+    /// Return zero as `uint`.
+    public fn zero(): Self {
+        return 0 as uint;
+    }
+
+    /// Return one as `uint`.
+    public fn one(): Self {
+        return 1 as uint;
+    }
+
+    /// Return the receiver unchanged. Unsigned values are already nonnegative.
+    public fn abs(this): Self {
+        return this;
+    }
+}
+
+impl byte {
+    /// Return the largest representable `byte`, `255`.
+    public fn max(): Self {
+        return 255 as byte;
+    }
+
+    /// Return zero, the lower bound of `byte`.
+    public fn min(): Self {
+        return 0 as byte;
+    }
+
+    /// Return zero as `byte`.
+    public fn zero(): Self {
+        return 0 as byte;
+    }
+
+    /// Return one as `byte`.
+    public fn one(): Self {
+        return 1 as byte;
+    }
+
+    /// Return the receiver unchanged. Unsigned values are already nonnegative.
+    public fn abs(this): Self {
+        return this;
+    }
+}

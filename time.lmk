@@ -1,0 +1,16 @@
+import "std:lmk/core";
+import "std:async/timer";
+
+/// Unix epoch milliseconds for timestamps. Use monotonicMilliseconds()
+/// from the prelude for elapsed time, deadlines and benchmarks.
+#native("lm_unix_ms")
+fn unixMilliseconds(): int;
+
+/// Read the high-resolution monotonic clock for elapsed time measurements.
+#native("uv_hrtime")
+fn monotonicNanoseconds(): uint;
+
+/// Return Unix epoch nanoseconds. The clock can move backwards when the OS
+/// adjusts wall time. Older providers supply microsecond precision.
+#native("lm_unix_ns")
+fn unixNanoseconds(): int;

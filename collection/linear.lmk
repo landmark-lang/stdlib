@@ -1,14 +1,21 @@
+import "std:lmk/context";
 import "std:lmk/core";
 import "std:lmk/array";
 import "std:lmk/collection";
 import "std:lmk/result";
 
+/// A growable, zero-based sequence. The default list starts empty and allocates in its object's
+/// lifetime on the first insertion.
 class List[type T] {
     exclusive rawElements: Array[T];
     exclusive count: int;
 
-    public fn size(this): int { return this.count; }
+    /// Return the number of items in the list, excluding spare capacity.
+    public fn size(this): int {
+        return this.count;
+    }
 
+    /// Append an item, growing and copying the backing array when full.
     public fn add(mut this, value: T) {
         if this.count == this.rawElements.size() {
             let mut next = Array[T]::ofSize(__object, this.count * 2 + 4);
@@ -23,21 +30,53 @@ class List[type T] {
         this.count += 1;
     }
 
+    /// Remove and return the last item, or `None` when empty.
     public fn pop(mut this): Option[T] {
-        if this.count == 0 { return None; }
+        if this.count == 0 {
+            return None;
+        }
         this.count -= 1;
         return Some(this.rawElements[this.count]);
     }
 }
 
 impl IndexedCollection[int, T] for List {
+    /// Read the item at a zero-based index. An index outside the current list panics.
     public fn get(this, key: int): T {
-        if key < 0 || key >= this.count { panic("List index out of bounds"); }
+        if key < 0 || key >= this.count {
+            panic("List index out of bounds");
+        }
         return this.rawElements[key];
     }
 
+    /// Replace an existing item without growing the list. An invalid index panics.
     public fn set(mut this, key: int, value: T) {
-        if key < 0 || key >= this.count { panic("List index out of bounds"); }
+        if key < 0 || key >= this.count {
+            panic("List index out of bounds");
+        }
         this.rawElements[key] = value;
+    }
+}
+
+impl List {
+    /// Return whether the list holds no items.
+    public fn isEmpty(this): boolean {
+        return this.count == 0;
+    }
+
+    /// Existing slices refer to the original allocation after a resize.
+    public fn view(this): Slice[T] {
+        return this.rawElements.slice(0, this.count);
+    }
+
+    /// Copy the current items into a fixed-length array in `ctx`, in list order.
+    public fn toArray(this, ctx: Context): Array[T] {
+        let mut items = Array[T]::ofSize(ctx, this.count);
+        let mut i = 0;
+        while i < this.count {
+            items[i] = this.rawElements[i];
+            i += 1;
+        }
+        return items;
     }
 }

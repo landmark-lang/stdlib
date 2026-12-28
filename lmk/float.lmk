@@ -1,2 +1,74 @@
+/// A 32-bit binary floating-point number.
 final class float32;
+
+/// A 64-bit binary floating-point number.
 final class float64;
+
+// Numeric primitives satisfy NumberType directly. These methods supply
+// the concrete bounds and identities to specialized generic code.
+// min is the most negative finite value. abs normalizes negative zero.
+impl float32 {
+    /// Return the largest finite `float32`.
+    public fn max(): Self {
+        return 3.4028234663852886e38 as float32;
+    }
+
+    /// Return the most negative finite `float32`.
+    public fn min(): Self {
+        return -float32::max();
+    }
+
+    /// Return zero as `float32`.
+    public fn zero(): Self {
+        return 0 as float32;
+    }
+
+    /// Return one as `float32`.
+    public fn one(): Self {
+        return 1 as float32;
+    }
+
+    /// Return the magnitude, mapping negative zero to positive zero and preserving NaN.
+    public fn abs(this): Self {
+        if this == float32::zero() {
+            return float32::zero();
+        }
+        if this < float32::zero() {
+            return -this;
+        }
+        return this;
+    }
+}
+
+impl float64 {
+    /// Return the largest finite `float64`.
+    public fn max(): Self {
+        return 1.7976931348623157e308 as float64;
+    }
+
+    /// Return the most negative finite `float64`.
+    public fn min(): Self {
+        return -float64::max();
+    }
+
+    /// Return zero as `float64`.
+    public fn zero(): Self {
+        return 0 as float64;
+    }
+
+    /// Return one as `float64`.
+    public fn one(): Self {
+        return 1 as float64;
+    }
+
+    /// Return the magnitude, mapping negative zero to positive zero and preserving NaN.
+    public fn abs(this): Self {
+        if this == float64::zero() {
+            return float64::zero();
+        }
+        if this < float64::zero() {
+            return -this;
+        }
+        return this;
+    }
+}

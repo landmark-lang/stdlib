@@ -1,0 +1,544 @@
+import "std:lmk/core";
+import "std:lmk/integer";
+import "std:lmk/float";
+import "std:lmk/array";
+
+/// Report whether the runtime selected the packed implementation at build time.
+/// All vector operations are also available when this returns false.
+#native("lm_simd_enabled")
+fn simdEnabled(): boolean;
+
+/// Arithmetic is independent in each lane. Integer operations wrap at the
+/// lane width. Floating-point lanes use their own precision throughout.
+base SimdVector {
+    /// Number of scalar values in one block.
+    public fn lanes(): int;
+
+    /// Add corresponding lanes.
+    #operator("+")
+    public fn add(this, other: Self): Self;
+
+    /// Subtract the right lanes from the left lanes.
+    #operator("-")
+    public fn subtract(this, other: Self): Self;
+
+    /// Multiply corresponding lanes.
+    #operator("*")
+    public fn multiply(this, other: Self): Self;
+}
+
+/// Combine integer lanes or comparison masks with bitwise operators.
+base SimdBits {
+    /// Keep bits set in both operands.
+    #operator("&")
+    public fn bitAnd(this, other: Self): Self;
+
+    /// Keep bits set in either operand.
+    #operator("|")
+    public fn bitOr(this, other: Self): Self;
+
+    /// Keep bits set in exactly one operand.
+    #operator("^")
+    public fn bitXor(this, other: Self): Self;
+}
+
+/// Each comparison produces one decision per lane of the source vector.
+/// The default mask selects the false alternative everywhere.
+final class SimdMask[type T == SimdVector] {
+    internal bits: uint128;
+
+    /// Return true if at least one lane matched.
+    public fn any(this): boolean {
+        return this.bits != uint128::zero();
+    }
+
+    /// Return true if every lane matched.
+    public fn all(this): boolean {
+        return this.bits == uint128::max();
+    }
+
+    /// Return a packed integer with lane zero in the least significant bit.
+    public fn toBitmask(this): int {
+        return SimdMask[T]::pack(this.bits, T::lanes());
+    }
+
+    /// Select lanes from yes where the mask is true and from no elsewhere.
+    /// Selection preserves the exact bits, including signed zeros and NaNs.
+    public fn select(this, yes: T, no: T): T {
+        let mut result = yes;
+        result.bits = no.bits ^ ((yes.bits ^ no.bits) & this.bits);
+        return result;
+    }
+
+    /// Compress the canonical all-zero and all-one lanes into individual bits.
+    #native("lm_simd_bitmask")
+    exclusive fn pack(bits: uint128, count: int): int;
+}
+
+impl SimdBits for SimdMask[T] {
+    /// Intersect the set bits in corresponding lanes.
+    fn bitAnd(this, other: Self): Self {
+        return Self { bits: this.bits & other.bits };
+    }
+
+    /// Combine the set bits in corresponding lanes.
+    fn bitOr(this, other: Self): Self {
+        return Self { bits: this.bits | other.bits };
+    }
+
+    /// Mark bits that differ between corresponding lanes.
+    fn bitXor(this, other: Self): Self {
+        return Self { bits: this.bits ^ other.bits };
+    }
+}
+
+/// 16 lanes of `byte` in a single value. Unsigned byte arithmetic wraps modulo 256.
+final class U8x16 {
+    internal bits: uint128;
+
+    /// Return the number of consecutive ASCII bytes at the beginning of
+    /// [start, end). An invalid range traps. Embedded zeroes count as ASCII.
+    #native("lm_ascii_bytes")
+    public fn asciiPrefix(data: Array[byte], start: int, end: int): int;
+
+    /// Broadcast one value to all 16 lanes.
+    public fn splat(value: byte): Self {
+        return Self { bits: U8x16::broadcast(value) };
+    }
+
+    /// Copy 16 elements starting at offset. A partial or negative range traps.
+    public fn load(data: Array[byte], offset: int): Self {
+        return Self { bits: U8x16::readBlock(data, offset) };
+    }
+
+    /// Overwrite 16 elements of the shared array. Check the whole range first.
+    public fn store(this, data: mut Array[byte], offset: int) {
+        U8x16::writeBlock(this.bits, data, offset);
+    }
+
+    /// Extract one lane. Indices outside [0, 16) trap.
+    #operator("[]")
+    public fn get(this, index: int): byte {
+        return U8x16::extract(this.bits, index);
+    }
+
+    /// Widen to int before adding all lanes.
+    public fn reduceAdd(this): int {
+        return U8x16::sum(this.bits);
+    }
+
+    /// Mark equal lanes.
+    public fn cmpEq(this, other: Self): SimdMask[Self] {
+        return SimdMask[Self] { bits: U8x16::equalBits(this.bits, other.bits) };
+    }
+
+    /// Mark lanes where the receiver is strictly less than the other value.
+    public fn cmpLt(this, other: Self): SimdMask[Self] {
+        return SimdMask[Self] { bits: U8x16::lessBits(this.bits, other.bits) };
+    }
+
+    /// Repeat one scalar across the packed representation.
+    #native("lm_u8x16_splat")
+    exclusive fn broadcast(value: byte): uint128;
+
+    /// Read a checked, potentially unaligned block.
+    #native("lm_u8x16_load")
+    exclusive fn readBlock(data: Array[byte], offset: int): uint128;
+
+    /// Write a checked block in array order.
+    #native("lm_u8x16_store")
+    exclusive fn writeBlock(bits: uint128, data: Array[byte], offset: int);
+
+    /// Read one checked lane from the packed representation.
+    #native("lm_u8x16_lane")
+    exclusive fn extract(bits: uint128, index: int): byte;
+
+    /// Reduce the packed lanes to a scalar.
+    #native("lm_u8x16_sum")
+    exclusive fn sum(bits: uint128): int;
+
+    /// Build an equality mask.
+    #native("lm_u8x16_eq")
+    exclusive fn equalBits(a: uint128, b: uint128): uint128;
+
+    /// Build a less-than mask.
+    #native("lm_u8x16_lt")
+    exclusive fn lessBits(a: uint128, b: uint128): uint128;
+
+    /// Add the packed lanes.
+    #native("lm_u8x16_add")
+    exclusive fn addBits(a: uint128, b: uint128): uint128;
+
+    /// Subtract the packed lanes.
+    #native("lm_u8x16_sub")
+    exclusive fn subBits(a: uint128, b: uint128): uint128;
+
+    /// Multiply the packed lanes.
+    #native("lm_u8x16_mul")
+    exclusive fn mulBits(a: uint128, b: uint128): uint128;
+}
+
+impl SimdVector for U8x16 {
+    /// Return the number of byte lanes.
+    fn lanes(): int {
+        return 16;
+    }
+
+    /// Add corresponding lanes.
+    fn add(this, other: Self): Self {
+        return Self { bits: U8x16::addBits(this.bits, other.bits) };
+    }
+
+    /// Subtract corresponding lanes.
+    fn subtract(this, other: Self): Self {
+        return Self { bits: U8x16::subBits(this.bits, other.bits) };
+    }
+
+    /// Multiply corresponding lanes.
+    fn multiply(this, other: Self): Self {
+        return Self { bits: U8x16::mulBits(this.bits, other.bits) };
+    }
+}
+
+impl SimdBits for U8x16 {
+    /// Intersect the set bits in corresponding lanes.
+    fn bitAnd(this, other: Self): Self {
+        return Self { bits: this.bits & other.bits };
+    }
+
+    /// Combine the set bits in corresponding lanes.
+    fn bitOr(this, other: Self): Self {
+        return Self { bits: this.bits | other.bits };
+    }
+
+    /// Mark bits that differ between corresponding lanes.
+    fn bitXor(this, other: Self): Self {
+        return Self { bits: this.bits ^ other.bits };
+    }
+}
+
+/// 4 lanes of `int32` in a single value. Signed arithmetic wraps in two’s complement. Comparisons use signed order.
+final class I32x4 {
+    internal bits: uint128;
+
+    /// Broadcast one value to all 4 lanes.
+    public fn splat(value: int32): Self {
+        return Self { bits: I32x4::broadcast(value) };
+    }
+
+    /// Copy 4 elements starting at offset. A partial or negative range traps.
+    public fn load(data: Array[int32], offset: int): Self {
+        return Self { bits: I32x4::readBlock(data, offset) };
+    }
+
+    /// Overwrite 4 elements of the shared array. Check the whole range first.
+    public fn store(this, data: mut Array[int32], offset: int) {
+        I32x4::writeBlock(this.bits, data, offset);
+    }
+
+    /// Extract one lane. Indices outside [0, 4) trap.
+    #operator("[]")
+    public fn get(this, index: int): int32 {
+        return I32x4::extract(this.bits, index);
+    }
+
+    /// Widen to int before adding all lanes.
+    public fn reduceAdd(this): int {
+        return I32x4::sum(this.bits);
+    }
+
+    /// Mark equal lanes.
+    public fn cmpEq(this, other: Self): SimdMask[Self] {
+        return SimdMask[Self] { bits: I32x4::equalBits(this.bits, other.bits) };
+    }
+
+    /// Mark lanes where the receiver is strictly less than the other value.
+    public fn cmpLt(this, other: Self): SimdMask[Self] {
+        return SimdMask[Self] { bits: I32x4::lessBits(this.bits, other.bits) };
+    }
+
+    /// Repeat one scalar across the packed representation.
+    #native("lm_i32x4_splat")
+    exclusive fn broadcast(value: int32): uint128;
+
+    /// Read a checked, potentially unaligned block.
+    #native("lm_i32x4_load")
+    exclusive fn readBlock(data: Array[int32], offset: int): uint128;
+
+    /// Write a checked block in array order.
+    #native("lm_i32x4_store")
+    exclusive fn writeBlock(bits: uint128, data: Array[int32], offset: int);
+
+    /// Read one checked lane from the packed representation.
+    #native("lm_i32x4_lane")
+    exclusive fn extract(bits: uint128, index: int): int32;
+
+    /// Reduce the packed lanes to a scalar.
+    #native("lm_i32x4_sum")
+    exclusive fn sum(bits: uint128): int;
+
+    /// Build an equality mask.
+    #native("lm_i32x4_eq")
+    exclusive fn equalBits(a: uint128, b: uint128): uint128;
+
+    /// Build a less-than mask.
+    #native("lm_i32x4_lt")
+    exclusive fn lessBits(a: uint128, b: uint128): uint128;
+
+    /// Add the packed lanes.
+    #native("lm_i32x4_add")
+    exclusive fn addBits(a: uint128, b: uint128): uint128;
+
+    /// Subtract the packed lanes.
+    #native("lm_i32x4_sub")
+    exclusive fn subBits(a: uint128, b: uint128): uint128;
+
+    /// Multiply the packed lanes.
+    #native("lm_i32x4_mul")
+    exclusive fn mulBits(a: uint128, b: uint128): uint128;
+}
+
+impl SimdVector for I32x4 {
+    /// Return the number of int32 lanes.
+    fn lanes(): int {
+        return 4;
+    }
+
+    /// Add corresponding lanes.
+    fn add(this, other: Self): Self {
+        return Self { bits: I32x4::addBits(this.bits, other.bits) };
+    }
+
+    /// Subtract corresponding lanes.
+    fn subtract(this, other: Self): Self {
+        return Self { bits: I32x4::subBits(this.bits, other.bits) };
+    }
+
+    /// Multiply corresponding lanes.
+    fn multiply(this, other: Self): Self {
+        return Self { bits: I32x4::mulBits(this.bits, other.bits) };
+    }
+}
+
+impl SimdBits for I32x4 {
+    /// Intersect the set bits in corresponding lanes.
+    fn bitAnd(this, other: Self): Self {
+        return Self { bits: this.bits & other.bits };
+    }
+
+    /// Combine the set bits in corresponding lanes.
+    fn bitOr(this, other: Self): Self {
+        return Self { bits: this.bits | other.bits };
+    }
+
+    /// Mark bits that differ between corresponding lanes.
+    fn bitXor(this, other: Self): Self {
+        return Self { bits: this.bits ^ other.bits };
+    }
+}
+
+/// 4 lanes of `float32` in a single value. Comparisons with a NaN lane are false.
+final class F32x4 {
+    internal bits: uint128;
+
+    /// Broadcast one value to all 4 lanes.
+    public fn splat(value: float32): Self {
+        return Self { bits: F32x4::broadcast(value) };
+    }
+
+    /// Copy 4 elements starting at offset. A partial or negative range traps.
+    public fn load(data: Array[float32], offset: int): Self {
+        return Self { bits: F32x4::readBlock(data, offset) };
+    }
+
+    /// Overwrite 4 elements of the shared array. Check the whole range first.
+    public fn store(this, data: mut Array[float32], offset: int) {
+        F32x4::writeBlock(this.bits, data, offset);
+    }
+
+    /// Extract one lane. Indices outside [0, 4) trap.
+    #operator("[]")
+    public fn get(this, index: int): float32 {
+        return F32x4::extract(this.bits, index);
+    }
+
+    /// Add adjacent pairs and then the two partial sums.
+    public fn reduceAdd(this): float32 {
+        return F32x4::sum(this.bits);
+    }
+
+    /// Mark equal lanes.
+    public fn cmpEq(this, other: Self): SimdMask[Self] {
+        return SimdMask[Self] { bits: F32x4::equalBits(this.bits, other.bits) };
+    }
+
+    /// Mark lanes where the receiver is strictly less than the other value.
+    public fn cmpLt(this, other: Self): SimdMask[Self] {
+        return SimdMask[Self] { bits: F32x4::lessBits(this.bits, other.bits) };
+    }
+
+    /// Repeat one scalar across the packed representation.
+    #native("lm_f32x4_splat")
+    exclusive fn broadcast(value: float32): uint128;
+
+    /// Read a checked, potentially unaligned block.
+    #native("lm_f32x4_load")
+    exclusive fn readBlock(data: Array[float32], offset: int): uint128;
+
+    /// Write a checked block in array order.
+    #native("lm_f32x4_store")
+    exclusive fn writeBlock(bits: uint128, data: Array[float32], offset: int);
+
+    /// Read one checked lane from the packed representation.
+    #native("lm_f32x4_lane")
+    exclusive fn extract(bits: uint128, index: int): float32;
+
+    /// Reduce the packed lanes to a scalar.
+    #native("lm_f32x4_sum")
+    exclusive fn sum(bits: uint128): float32;
+
+    /// Build an equality mask.
+    #native("lm_f32x4_eq")
+    exclusive fn equalBits(a: uint128, b: uint128): uint128;
+
+    /// Build a less-than mask.
+    #native("lm_f32x4_lt")
+    exclusive fn lessBits(a: uint128, b: uint128): uint128;
+
+    /// Add the packed lanes.
+    #native("lm_f32x4_add")
+    exclusive fn addBits(a: uint128, b: uint128): uint128;
+
+    /// Subtract the packed lanes.
+    #native("lm_f32x4_sub")
+    exclusive fn subBits(a: uint128, b: uint128): uint128;
+
+    /// Multiply the packed lanes.
+    #native("lm_f32x4_mul")
+    exclusive fn mulBits(a: uint128, b: uint128): uint128;
+}
+
+impl SimdVector for F32x4 {
+    /// Return the number of float32 lanes.
+    fn lanes(): int {
+        return 4;
+    }
+
+    /// Add corresponding lanes.
+    fn add(this, other: Self): Self {
+        return Self { bits: F32x4::addBits(this.bits, other.bits) };
+    }
+
+    /// Subtract corresponding lanes.
+    fn subtract(this, other: Self): Self {
+        return Self { bits: F32x4::subBits(this.bits, other.bits) };
+    }
+
+    /// Multiply corresponding lanes.
+    fn multiply(this, other: Self): Self {
+        return Self { bits: F32x4::mulBits(this.bits, other.bits) };
+    }
+}
+
+/// 2 lanes of `float64` in a single value. Comparisons with a NaN lane are false.
+final class F64x2 {
+    internal bits: uint128;
+
+    /// Broadcast one value to all 2 lanes.
+    public fn splat(value: float64): Self {
+        return Self { bits: F64x2::broadcast(value) };
+    }
+
+    /// Copy 2 elements starting at offset. A partial or negative range traps.
+    public fn load(data: Array[float64], offset: int): Self {
+        return Self { bits: F64x2::readBlock(data, offset) };
+    }
+
+    /// Overwrite 2 elements of the shared array. Check the whole range first.
+    public fn store(this, data: mut Array[float64], offset: int) {
+        F64x2::writeBlock(this.bits, data, offset);
+    }
+
+    /// Extract one lane. Indices outside [0, 2) trap.
+    #operator("[]")
+    public fn get(this, index: int): float64 {
+        return F64x2::extract(this.bits, index);
+    }
+
+    /// Add both lanes at double precision.
+    public fn reduceAdd(this): float64 {
+        return F64x2::sum(this.bits);
+    }
+
+    /// Mark equal lanes.
+    public fn cmpEq(this, other: Self): SimdMask[Self] {
+        return SimdMask[Self] { bits: F64x2::equalBits(this.bits, other.bits) };
+    }
+
+    /// Mark lanes where the receiver is strictly less than the other value.
+    public fn cmpLt(this, other: Self): SimdMask[Self] {
+        return SimdMask[Self] { bits: F64x2::lessBits(this.bits, other.bits) };
+    }
+
+    /// Repeat one scalar across the packed representation.
+    #native("lm_f64x2_splat")
+    exclusive fn broadcast(value: float64): uint128;
+
+    /// Read a checked, potentially unaligned block.
+    #native("lm_f64x2_load")
+    exclusive fn readBlock(data: Array[float64], offset: int): uint128;
+
+    /// Write a checked block in array order.
+    #native("lm_f64x2_store")
+    exclusive fn writeBlock(bits: uint128, data: Array[float64], offset: int);
+
+    /// Read one checked lane from the packed representation.
+    #native("lm_f64x2_lane")
+    exclusive fn extract(bits: uint128, index: int): float64;
+
+    /// Reduce the packed lanes to a scalar.
+    #native("lm_f64x2_sum")
+    exclusive fn sum(bits: uint128): float64;
+
+    /// Build an equality mask.
+    #native("lm_f64x2_eq")
+    exclusive fn equalBits(a: uint128, b: uint128): uint128;
+
+    /// Build a less-than mask.
+    #native("lm_f64x2_lt")
+    exclusive fn lessBits(a: uint128, b: uint128): uint128;
+
+    /// Add the packed lanes.
+    #native("lm_f64x2_add")
+    exclusive fn addBits(a: uint128, b: uint128): uint128;
+
+    /// Subtract the packed lanes.
+    #native("lm_f64x2_sub")
+    exclusive fn subBits(a: uint128, b: uint128): uint128;
+
+    /// Multiply the packed lanes.
+    #native("lm_f64x2_mul")
+    exclusive fn mulBits(a: uint128, b: uint128): uint128;
+}
+
+impl SimdVector for F64x2 {
+    /// Return the number of float64 lanes.
+    fn lanes(): int {
+        return 2;
+    }
+
+    /// Add corresponding lanes.
+    fn add(this, other: Self): Self {
+        return Self { bits: F64x2::addBits(this.bits, other.bits) };
+    }
+
+    /// Subtract corresponding lanes.
+    fn subtract(this, other: Self): Self {
+        return Self { bits: F64x2::subBits(this.bits, other.bits) };
+    }
+
+    /// Multiply corresponding lanes.
+    fn multiply(this, other: Self): Self {
+        return Self { bits: F64x2::mulBits(this.bits, other.bits) };
+    }
+}

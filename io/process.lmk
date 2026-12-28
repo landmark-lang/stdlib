@@ -1,0 +1,243 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/string";
+import "std:lmk/array";
+import "std:async/task";
+import "std:io/io";
+import "std:lmk/base";
+
+/// Start a child process on the owner event loop. Arguments are passed
+/// separately. The child inherits the current directory and environment.
+final class Process {
+    /// Ask the OS to prevent future children from inheriting open descriptors.
+    /// This best-effort operation affects the entire process. Coordinate with
+    /// native libraries and perform it before concurrent descriptor changes.
+    #native("uv_disable_stdio_inheritance")
+    public unsafe fn disableStdioInheritance();
+
+    /// Read this process identifier.
+    #native("lm_process_id")
+    public fn id(): int;
+
+    /// Read the parent process identifier.
+    #native("lm_process_parent")
+    public fn parentId(): int;
+
+    /// Read the current process title where supported.
+    #native("lm_process_title")
+    public fn title(ctx: Context): string;
+
+    /// Set the nonempty process title where supported.
+    #native("lm_set_title")
+    public fn setTitle(title: string);
+
+    /// Return current resident memory in bytes.
+    #native("lm_resident_memory")
+    public fn residentBytes(): uint;
+
+    /// Snapshot process CPU usage and resource counters.
+    #native("lm_resource_usage")
+    public fn usage(ctx: Context): ResourceUsage;
+
+    /// Read a process priority. PID zero selects this process.
+    #native("lm_priority")
+    public fn priority(pid: int): int;
+
+    /// Set process priority subject to OS permissions. PID zero selects this process.
+    #native("lm_set_priority")
+    public fn setPriority(pid: int, priority: int);
+
+    /// Start immediately and return an owner of three independent pipes.
+    /// Spawn failures raise here. Drain both readers concurrently with any
+    /// large writes. Close stdin when finished so the child can observe EOF.
+    #native("lm_process_start")
+    public fn start(ctx: Context, program: string, args: Array[string]): ChildProcess;
+
+    /// Run a program with stdin closed. The argument array excludes argv[0].
+    public fn run(ctx: Context, program: string, args: Array[string]): Task[ProcessOutput] {
+        return Process::run(ctx, program, args, "");
+    }
+
+    /// Write input to stdin while draining stdout and stderr concurrently.
+    /// Each output stream is limited to 8 MiB. Exceeding this fails with
+    /// ENOBUFS. Cancelling the returned task terminates the direct child
+    /// and waits for its exit and pipe cleanup. Descendants are independent.
+    #native("lm_process_run")
+    public fn run(ctx: Context, program: string, args: Array[string], input: string): Task[ProcessOutput];
+}
+
+/// Immutable output captured after exit. A nonzero exit is a normal result.
+/// Spawn and transport errors fail the task instead.
+final class ProcessOutput {
+    /// Return the exit status. Check signal() for abnormal termination.
+    #native("lm_process_code")
+    public fn exitCode(this): int;
+
+    /// Return the terminating signal number or zero on ordinary exit.
+    #native("lm_process_signal")
+    public fn signal(this): int;
+
+    /// Return true only on ordinary exit with status zero.
+    public fn success(this): boolean {
+        return this.signal() == 0 && this.exitCode() == 0;
+    }
+
+    /// Return the captured standard output bytes including embedded NULs.
+    #native("lm_process_stdout")
+    public fn stdout(this): string;
+
+    /// Return the captured standard error bytes including embedded NULs.
+    #native("lm_process_stderr")
+    public fn stderr(this): string;
+}
+
+/// Own a running child and its three pipes. Moving this value transfers
+/// cleanup responsibility. Keep the owner alive while using the streams.
+final class ChildProcess {
+    /// Read the identifier assigned at launch.
+    #native("lm_child_pid")
+    public fn id(this): int;
+
+    /// Signal this running child. A child already reaped reports ESRCH.
+    #native("lm_child_signal")
+    public fn sendSignal(this, number: int);
+
+    /// Return the writable end of the child's standard input.
+    #native("lm_child_input")
+    public fn stdin(this): ProcessInput;
+
+    /// Return a shared reader for standard output, with no total byte cap.
+    #native("lm_child_output")
+    public fn stdout(this): ProcessReader;
+
+    /// Return a shared reader for standard error, with no total byte cap.
+    #native("lm_child_error")
+    public fn stderr(this): ProcessReader;
+
+    /// Observe the same exit task on every call. Cancelling this task
+    /// stops the direct child. Waiting alone never drains either reader.
+    #native("lm_child_wait")
+    public fn wait(this): Task[ProcessStatus];
+
+    /// Close all local pipes and cancel unfinished work. This is idempotent.
+    /// Await the wait task's outcome to observe reaping after cancellation.
+    #native("lm_child_close")
+    public fn close(this);
+}
+
+impl Droppable for ChildProcess {
+    /// Cancel a still-running process when the owner leaves its scope.
+    internal fn drop(this) {
+        this.close();
+    }
+}
+
+/// A shared writable pipe. Other aliases observe closure immediately.
+final class ProcessInput {
+    /// Deliver EOF to the child. Await all writes before closing.
+    #native("lm_io_close")
+    public fn close(this);
+}
+
+impl Writer for ProcessInput {
+    /// Submit binary input and report the accepted byte count.
+    #native("lm_stream_write")
+    public fn write(this, ctx: Context, data: string): Task[int];
+}
+
+/// One child output stream. Copies share the cursor and pending read.
+final class ProcessReader {
+    /// Stop reading and release the local pipe. Pending reads are cancelled.
+    #native("lm_io_close")
+    public fn close(this);
+}
+
+impl Reader for ProcessReader {
+    /// Read up to capacity bytes into ctx. Empty indicates EOF. Each
+    /// chunk may contain partial UTF-8. Only one read may be pending.
+    #native("lm_stream_read")
+    public fn read(this, ctx: Context, capacity: int): Task[string];
+}
+
+/// Exit details available independently of the streamed output.
+final class ProcessStatus {
+    /// Return the exit status. Check signal() for abnormal termination.
+    #native("lm_process_code")
+    public fn exitCode(this): int;
+
+    /// Return the terminating signal number or zero after normal exit.
+    #native("lm_process_signal")
+    public fn signal(this): int;
+
+    /// Test for ordinary termination with exit status zero.
+    public fn success(this): boolean {
+        return this.signal() == 0 && this.exitCode() == 0;
+    }
+}
+
+/// Cumulative process resource counters. Unavailable OS counters can be zero.
+final class ResourceUsage {
+    /// CPU time spent executing user code.
+    #native("lm_usage_ru_utime")
+    public fn userMicroseconds(this): uint;
+
+    /// CPU time spent in the kernel.
+    #native("lm_usage_ru_stime")
+    public fn systemMicroseconds(this): uint;
+
+    /// Peak resident set size in KiB.
+    #native("lm_usage_ru_maxrss")
+    public fn maxResidentKilobytes(this): uint;
+
+    /// Page reclaims.
+    #native("lm_usage_ru_minflt")
+    public fn minorFaults(this): uint;
+
+    /// Hard page faults.
+    #native("lm_usage_ru_majflt")
+    public fn majorFaults(this): uint;
+
+    /// Block input operations.
+    #native("lm_usage_ru_inblock")
+    public fn blockReads(this): uint;
+
+    /// Block output operations.
+    #native("lm_usage_ru_oublock")
+    public fn blockWrites(this): uint;
+
+    /// Voluntary context switches.
+    #native("lm_usage_ru_nvcsw")
+    public fn voluntarySwitches(this): uint;
+
+    /// Involuntary context switches.
+    #native("lm_usage_ru_nivcsw")
+    public fn involuntarySwitches(this): uint;
+
+    /// Delivered signals.
+    #native("lm_usage_ru_nsignals")
+    public fn signals(this): uint;
+
+    /// Swap operations.
+    #native("lm_usage_ru_nswap")
+    public fn swaps(this): uint;
+
+    /// IPC messages sent.
+    #native("lm_usage_ru_msgsnd")
+    public fn messagesSent(this): uint;
+
+    /// IPC messages received.
+    #native("lm_usage_ru_msgrcv")
+    public fn messagesReceived(this): uint;
+
+    /// Integral shared memory usage.
+    #native("lm_usage_ru_ixrss")
+    public fn sharedMemory(this): uint;
+
+    /// Integral unshared data usage.
+    #native("lm_usage_ru_idrss")
+    public fn dataMemory(this): uint;
+
+    /// Integral unshared stack usage.
+    #native("lm_usage_ru_isrss")
+    public fn stackMemory(this): uint;
+}

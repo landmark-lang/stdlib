@@ -1,0 +1,66 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/string";
+import "std:lmk/array";
+import "std:lmk/result";
+
+/// Events appear in document order. Attributes immediately follow their
+/// opening element. Names are local names, independent of XML prefixes.
+class MarkupEvent {
+    /// Event category, one of `start`, `attribute`, `text` or `end`.
+    public kind: string;
+    /// Local element or attribute name, empty for a text event.
+    public name: string;
+    /// Resolved namespace URI, empty when no namespace applies.
+    public namespaceUri: string;
+    /// Attribute value or text content, empty for element boundaries.
+    public text: string;
+}
+
+/// Ordered snapshot of XML or HTML events. Input must be UTF-8 without embedded zeroes and at
+/// most 1 MiB.
+class Markup {
+    exclusive fields: Array[string];
+
+    /// Parse XML into events in `ctx`. Malformed documents and disallowed declarations return an
+    /// error.
+    public fn parseXml(ctx: Context, source: string): Result[Markup, Error] {
+        return try(Markup::parse(ctx, source, false));
+    }
+
+    /// libxml2 recovers from malformed HTML and may insert implied nodes.
+    public fn parseHtml(ctx: Context, source: string): Result[Markup, Error] {
+        return try(Markup::parse(ctx, source, true));
+    }
+
+    /// Check the input size and encoding before invoking the native document reader.
+    exclusive fn parse(ctx: Context, source: string, html: boolean): Self {
+        if source.byteLength() > 1048576 || !source.isValidUtf8() {
+            raise(Error::new("Expected UTF-8 markup of at most 1 MiB", "EMARKUP"));
+        }
+        return Self { fields: Markup::events(ctx, source, html) };
+    }
+
+    /// Return four consecutive strings per event in kind, name, namespace and text order.
+    #native("lm_parse_markup")
+    exclusive fn events(ctx: Context, source: string, html: boolean): Array[string];
+
+    /// Return the event count, including attributes and closing elements.
+    public fn size(this): int {
+        return this.fields.size() / 4;
+    }
+
+    /// Return the event at a zero-based position, or `None` outside the document.
+    public fn at(this, index: int): Option[MarkupEvent] {
+        if index < 0 || index >= this.size() {
+            return None;
+        }
+        let i = index * 4;
+        return Some(MarkupEvent {
+            kind: this.fields[i],
+            name: this.fields[i + 1],
+            namespaceUri: this.fields[i + 2],
+            text: this.fields[i + 3],
+        });
+    }
+}

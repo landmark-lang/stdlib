@@ -1,0 +1,95 @@
+import "std:lmk/core";
+import "std:lmk/compare";
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:lmk/result";
+import "std:lmk/string";
+
+/// An immutable IPv4 or IPv6 address in network byte order. The default
+/// value denotes 0.0.0.0. No port, zone or DNS lookup is implied.
+class IpAddress {
+    exclusive data: Array[byte];
+
+    /// Convert a complete numeric literal into four or sixteen bytes.
+    #native("lm_ip_parse")
+    exclusive fn decode(ctx: Context, text: string): Array[byte];
+
+    /// Format bytes using the same provider as the socket APIs.
+    #native("lm_ip_format")
+    exclusive fn encode(ctx: Context, bytes: Array[byte]): string;
+
+    /// Parse a numeric IPv4 or IPv6 literal without bracket, port or scope suffixes.
+    public fn parse(ctx: Context, text: string): Option[Self] {
+        let bytes = IpAddress::decode(ctx, text);
+        if bytes.size() == 0 {
+            return None;
+        }
+        return Some(Self { data: bytes });
+    }
+
+    /// Take a private snapshot of four or sixteen bytes, most significant first.
+    public fn fromBytes(ctx: Context, bytes: Array[byte]): Option[Self] {
+        let size = bytes.size();
+        if size != 4 && size != 16 {
+            return None;
+        }
+        let out = Array[byte]::ofSize(ctx, size);
+        let mut view = out.slice(0, size);
+        view.copyFrom(bytes.slice(0, size));
+        return Some(Self { data: out });
+    }
+
+    /// Test the address family. IPv4-mapped IPv6 addresses remain IPv6.
+    public fn isV6(this): boolean {
+        return this.data.size() == 16;
+    }
+
+    /// Return a single network-order octet. An invalid index traps.
+    public fn octet(this, index: int): byte {
+        if this.data.size() == 0 && index >= 0 && index < 4 {
+            return 0 as byte;
+        }
+        return this.data[index];
+    }
+
+    /// Recognize the IPv4 loopback block and the single IPv6 loopback address.
+    public fn isLoopback(this): boolean {
+        if !this.isV6() {
+            return this.octet(0) == 127 as byte;
+        }
+        let mut i = 0;
+        while i < 15 {
+            if this.octet(i) != 0 as byte {
+                return false;
+            }
+            i += 1;
+        }
+        return this.octet(15) == 1 as byte;
+    }
+
+    /// Compare family and octets independently of spelling.
+    #operator("==")
+    public fn equals(this, other: Self): boolean {
+        if this.isV6() != other.isV6() {
+            return false;
+        }
+        let mut i = 0;
+        while i < 4 || i < this.data.size() {
+            if this.octet(i) != other.octet(i) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Produce a numeric address for TcpConnection, UdpSocket or Dns.
+    public fn toString(this, ctx: Context): string {
+        if this.data.size() == 0 {
+            return "0.0.0.0";
+        }
+        return IpAddress::encode(ctx, this.data);
+    }
+}
+
+impl Eq for IpAddress {}

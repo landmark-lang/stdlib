@@ -1,0 +1,119 @@
+import "std:lmk/core";
+import "std:lmk/float";
+import "std:lmk/result";
+import "std:lmk/string";
+
+/// Parse a signed integer without trimming spaces or accepting radix prefixes.
+/// @param text ASCII digits with an optional leading sign. Letters are case-insensitive.
+/// @param radix Base from 2 through 36, inclusive.
+/// @returns `None` for invalid digits, a bad radix or overflow.
+fn parseInt(text: string, radix: int): Option[int] {
+    let length = text.byteLength();
+    if radix < 2 || radix > 36 || length == 0 {
+        return None;
+    }
+    let first = text.byteAt(0) as int;
+    let negative = first == 45;
+    let mut i = 0;
+    if negative || first == 43 {
+        i = 1;
+    }
+    if i == length {
+        return None;
+    }
+
+    // Accumulate a negative result to represent the minimum signed value.
+    let mut limit = -int::max();
+    if negative {
+        limit = int::min();
+    }
+    let threshold = limit / radix;
+    let mut value = 0;
+    while i < length {
+        let digit = numberDigit(text.byteAt(i) as int);
+        if digit < 0 || digit >= radix || value < threshold {
+            return None;
+        }
+        value *= radix;
+        if value < limit + digit {
+            return None;
+        }
+        value -= digit;
+        i += 1;
+    }
+    if negative {
+        return Some(value);
+    }
+    return Some(-value);
+}
+
+/// Parse a signed decimal integer. Return `None` on invalid input or overflow.
+fn parseInt(text: string): Option[int] {
+    return parseInt(text, 10);
+}
+
+/// Convert a complete decimal token to a finite binary64 value. The native parser signals failure
+/// with NaN.
+#native("lm_parse_decimal")
+internal fn decimalValue(text: string): float64;
+
+/// Parse a finite decimal number with an optional sign and exponent.
+fn parseFloat(text: string): Option[float64] {
+    let number = decimalValue(text);
+    if number != number {
+        return None;
+    }
+    return Some(number);
+}
+
+/// Parse an unsigned value in base 2 through 36 with an optional leading
+/// plus. Reject whitespace, a minus sign, prefixes and any overflow.
+fn parseUint(text: string, radix: int): Option[uint] {
+    let length = text.byteLength();
+    if radix < 2 || radix > 36 || length == 0 {
+        return None;
+    }
+    let mut i = 0;
+    if text.byteAt(0) == 43 as byte {
+        i = 1;
+    }
+    if i == length {
+        return None;
+    }
+    let baseValue = radix as uint;
+    let threshold = uint::max() / baseValue;
+    let last = uint::max() % baseValue;
+    let mut value = 0 as uint;
+    while i < length {
+        let digit = numberDigit(text.byteAt(i) as int);
+        if digit < 0 || digit >= radix || value > threshold {
+            return None;
+        }
+        let next = digit as uint;
+        if value == threshold && next > last {
+            return None;
+        }
+        value = value * baseValue + next;
+        i += 1;
+    }
+    return Some(value);
+}
+
+/// Parse a complete unsigned decimal token without trimming.
+fn parseUint(text: string): Option[uint] {
+    return parseUint(text, 10);
+}
+
+/// Read an ASCII digit for bases up to 36, or -1 for any other byte.
+internal fn numberDigit(code: int): int {
+    if code >= 65 && code <= 90 {
+        return code - 55;
+    }
+    if code >= 97 && code <= 122 {
+        return code - 87;
+    }
+    if code >= 48 && code <= 57 {
+        return code - 48;
+    }
+    return -1;
+}

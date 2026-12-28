@@ -1,0 +1,247 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/memory";
+import "std:lmk/result";
+import "std:async/group";
+
+/// Broadcast changes between cooperating tasks on the same event loop.
+/// Take a generation before checking shared state, wait on that generation
+/// if necessary, and recheck the state after every wakeup.
+final class Condition {
+    /// Create an event with no waiters. Copies refer to the same event.
+    #native("lm_condition_new")
+    public fn new(ctx: Context): Condition;
+
+    /// Return the current ticket. Compare tickets for equality only.
+    #native("lm_condition_generation")
+    public fn generation(this): int;
+
+    /// Park the current task until notified or cancelled. Return immediately
+    /// if a notification has already changed the ticket. No lock is released.
+    #native("lm_condition_wait")
+    public fn wait(this, observed: int);
+
+    /// Change the ticket and wake every parked task on this condition.
+    #native("lm_condition_notify_all")
+    public fn notifyAll(this);
+}
+
+/// Shared counters for the event-loop read-write lock. Updates never suspend.
+internal class RwLockState {
+    /// Number of active shared callbacks.
+    public readers: int;
+    /// True during an exclusive callback.
+    public writing: boolean;
+}
+
+/// A non-recursive lock for one event loop. Several readers may suspend
+/// concurrently. Requests enter in FIFO order across readers and writers. Do not
+/// acquire this lock again from a callback, including for an upgrade.
+class RwLock {
+    exclusive state: Ref[RwLockState];
+    exclusive changed: Condition;
+    exclusive admission: Mutex;
+
+    /// Reserve the next turn in FIFO order. A cancelled waiter detaches.
+    #native("lm_admit")
+    exclusive fn enter(gate: Mutex);
+
+    /// Hand the turn directly to the oldest remaining waiter.
+    #native("lm_depart")
+    exclusive fn leave(gate: Mutex);
+
+    /// Allocate an unlocked state. Copies share the lock and its wait queue.
+    public fn new(ctx: Context): Self {
+        return Self {
+            state: copy(ctx, RwLockState {}),
+            changed: Condition::new(ctx),
+            admission: Mutex::new(ctx)
+        };
+    }
+
+    /// Reserve a reader slot if no writer has priority.
+    exclusive fn tryRead(this): boolean {
+        let mut state = this.state.deref().unwrap();
+        if state.writing {
+            return false;
+        }
+        state.readers += 1;
+        this.state.set(state);
+        return true;
+    }
+
+    /// Observe the ticket before the predicate, including across loop yields.
+    exclusive fn acquireRead(this) {
+        RwLock::enter(this.admission);
+        defer RwLock::leave(this.admission);
+        let mut ticket = this.changed.generation();
+        while !this.tryRead() {
+            this.changed.wait(ticket);
+            ticket = this.changed.generation();
+        }
+    }
+
+    /// Wake writers when the last shared callback finishes.
+    exclusive fn releaseRead(this) {
+        let mut state = this.state.deref().unwrap();
+        state.readers -= 1;
+        this.state.set(state);
+        if state.readers == 0 {
+            this.changed.notifyAll();
+        }
+    }
+
+    /// Reserve an exclusive slot if every previous callback has finished.
+    exclusive fn tryWrite(this): boolean {
+        let mut state = this.state.deref().unwrap();
+        if state.writing || state.readers != 0 {
+            return false;
+        }
+        state.writing = true;
+        this.state.set(state);
+        return true;
+    }
+
+    /// Wait at the head of the queue until all active readers leave.
+    exclusive fn acquireWrite(this) {
+        RwLock::enter(this.admission);
+        defer RwLock::leave(this.admission);
+        let mut ticket = this.changed.generation();
+        while !this.tryWrite() {
+            this.changed.wait(ticket);
+            ticket = this.changed.generation();
+        }
+    }
+
+    /// Release the exclusive slot and wake all contenders.
+    exclusive fn releaseWrite(this) {
+        let mut state = this.state.deref().unwrap();
+        state.writing = false;
+        this.state.set(state);
+        this.changed.notifyAll();
+    }
+
+    /// Run work with shared access. Release on return, error or cancellation.
+    public fn withRead[type T](this, work: fn() => T): T {
+        this.acquireRead();
+        defer this.releaseRead();
+        return work();
+    }
+
+    /// Run a shared callback with no result, retaining access across awaits.
+    public fn withRead(this, work: fn()) {
+        this.acquireRead();
+        defer this.releaseRead();
+        work();
+    }
+
+    /// Run work exclusively. Release on return, error or cancellation.
+    public fn withWrite[type T](this, work: fn() => T): T {
+        this.acquireWrite();
+        defer this.releaseWrite();
+        return work();
+    }
+
+    /// Run an exclusive callback with no result, retaining access across awaits.
+    public fn withWrite(this, work: fn()) {
+        this.acquireWrite();
+        defer this.releaseWrite();
+        work();
+    }
+}
+
+/// A counting semaphore for tasks on the current loop. Waiting suspends the
+/// current task. Copies share the available permits and notification queue.
+final class Semaphore {
+    exclusive permits: Ref[int];
+    exclusive changed: Condition;
+
+    /// Start with a nonnegative number of available permits.
+    public fn new(ctx: Context, permits: int): Self {
+        if permits < 0 {
+            raise(Error::new("Negative semaphore count", "EINVAL"));
+        }
+        return Self { permits: copy(ctx, permits), changed: Condition::new(ctx) };
+    }
+
+    /// Reserve one permit immediately, returning false if none is available.
+    public fn tryAcquire(this): boolean {
+        let count = this.permits.deref().unwrap();
+        if count == 0 {
+            return false;
+        }
+        this.permits.set(count - 1);
+        return true;
+    }
+
+    /// Wait until a permit can be reserved. A cancelled waiter consumes none.
+    public fn acquire(this) {
+        let mut ticket = this.changed.generation();
+        while !this.tryAcquire() {
+            this.changed.wait(ticket);
+            ticket = this.changed.generation();
+        }
+    }
+
+    /// Add a permit and wake waiting tasks.
+    public fn release(this) {
+        this.permits.set(this.permits.deref().unwrap() + 1);
+        this.changed.notifyAll();
+    }
+
+    /// Reserve a permit across a callback and return it after cleanup.
+    public fn withPermit(this, work: fn()) {
+        this.acquire();
+        defer this.release();
+        work();
+    }
+
+    /// Return a callback's result and release the permit on every exit.
+    public fn withPermit[type T](this, work: fn() => T): T {
+        this.acquire();
+        defer this.release();
+        return work();
+    }
+}
+
+/// A cyclic rendezvous for tasks on one event loop. Cancellation before
+/// release withdraws an arrival, so another participant can take its place.
+final class Barrier {
+    exclusive parties: int;
+    exclusive arrivals: Ref[int];
+    exclusive changed: Condition;
+
+    /// Create a barrier for a positive participant count.
+    public fn new(ctx: Context, parties: int): Self {
+        if parties <= 0 {
+            raise(Error::new("Barrier needs participants", "EINVAL"));
+        }
+        return Self {
+            parties: parties,
+            arrivals: copy(ctx, 0),
+            changed: Condition::new(ctx),
+        };
+    }
+
+    /// Undo an interrupted arrival only while its own round is still open.
+    exclusive fn withdraw(this, ticket: int) {
+        if this.changed.generation() == ticket {
+            this.arrivals.set(this.arrivals.deref().unwrap() - 1);
+        }
+    }
+
+    /// Wait for all participants. Exactly the last arrival returns true.
+    public fn wait(this): boolean {
+        let ticket = this.changed.generation();
+        let count = this.arrivals.deref().unwrap() + 1;
+        if count == this.parties {
+            this.arrivals.set(0);
+            this.changed.notifyAll();
+            return true;
+        }
+        this.arrivals.set(count);
+        defer this.withdraw(ticket);
+        this.changed.wait(ticket);
+        return false;
+    }
+}

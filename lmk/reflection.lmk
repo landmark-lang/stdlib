@@ -2,59 +2,106 @@ import "std:lmk/result";
 import "std:lmk/context";
 import "std:lmk/array";
 
-// Metadata describes the concrete specialization. Inspecting private names
-// does not grant the caller permission to read or invoke those members.
-class TypeAttribute { public name:string; public value:string; }
+/// Metadata describes the concrete specialization. Inspecting private names
+/// does not grant the caller permission to read or invoke those members.
+class TypeAttribute {
+    /// Attribute name without the leading `#`.
+    public name: string;
+    /// Text of the attribute's argument.
+    public value: string;
+}
 
+/// Layout and declaration metadata for a field of a concrete type.
 class TypeField {
-    public name:string;
-    public typeName:string;
-    public visibility:string;
-    public writable:boolean;
-    public offset:int;
-    public size:int;
-    public attributes:Array[TypeAttribute];
+    /// Field name as declared.
+    public name: string;
+    /// Name of the field type after generic substitution.
+    public typeName: string;
+    /// Access level declared for the field.
+    public visibility: string;
+    /// Whether the field permits assignment under its declaration.
+    public writable: boolean;
+    /// Byte displacement from the start of the enclosing value.
+    public offset: int;
+    /// Storage occupied by the field in bytes.
+    public size: int;
+    /// Attributes attached to the field.
+    public attributes: Array[TypeAttribute];
 }
 
+/// Method signature and access information for inspection.
 class TypeMethod {
-    public name:string;
-    public visibility:string;
-    public hasReceiver:boolean;
-    public mutates:boolean;
-    public parameters:Array[string];
-    public generics:Array[string];
-    public result:string;
-    public symbol:string;
-    public attributes:Array[TypeAttribute];
+    /// Declared method name. Overloads can share a name.
+    public name: string;
+    /// Access level of the method.
+    public visibility: string;
+    /// Whether the method takes a `this` receiver.
+    public hasReceiver: boolean;
+    /// Whether the receiver is declared `mut this`.
+    public mutates: boolean;
+    /// Parameter types in declaration order, excluding the implicit receiver.
+    public parameters: Array[string];
+    /// Names of the method's generic parameters.
+    public generics: Array[string];
+    /// Declared result type of the method.
+    public result: string;
+    /// Operator token such as `+` or `[]`, including operators inherited from a base.
+    /// Empty for an ordinary method.
+    public symbol: string;
+    /// Attributes attached to the method.
+    public attributes: Array[TypeAttribute];
 }
 
+/// Identity and payload layout of one enumeration variant.
 class TypeVariant {
-    public name:string;
-    public id:int;
-    public tag:int;
-    public visibility:string;
-    public payload:Array[string];
-    public attributes:Array[TypeAttribute];
+    /// Name of the variant within its enumeration.
+    public name: string;
+    /// Program-local type identifier for the variant.
+    public id: int;
+    /// Discriminant used to distinguish variants within the enumeration.
+    public tag: int;
+    /// Access level of the variant.
+    public visibility: string;
+    /// Types of the associated values in payload order. Empty for a variant without data.
+    public payload: Array[string];
+    /// Attributes attached to the variant.
+    public attributes: Array[TypeAttribute];
 }
 
+/// Runtime description of a concrete type, including its layout, members and generic arguments.
+/// Metadata access does not change member visibility.
 class TypeInfo {
-    public name:string;
-    public id:int;
-    public size:int;
-    public alignment:int;
-    public visibility:string;
-    public attributes:Array[TypeAttribute];
-    public generics:Array[string];
-    public arguments:Array[string];
-    public bases:Array[string];
-    public fields:Array[TypeField];
-    public methods:Array[TypeMethod];
-    public variants:Array[TypeVariant];
+    /// Display name of the reflected type.
+    public name: string;
+    /// Program-local type identifier for `TypeInfo::lookup`.
+    public id: int;
+    /// Size of one value in bytes for the compilation target.
+    public size: int;
+    /// Required memory alignment in bytes for this target.
+    public alignment: int;
+    /// Access level of the type.
+    public visibility: string;
+    /// Attributes attached to the type declaration.
+    public attributes: Array[TypeAttribute];
+    /// Generic parameter names in declaration order.
+    public generics: Array[string];
+    /// Concrete arguments corresponding to the generic parameters.
+    public arguments: Array[string];
+    /// Names of bases implemented by the type.
+    public bases: Array[string];
+    /// Field descriptions with offsets for this concrete layout.
+    public fields: Array[TypeField];
+    /// Method descriptions, including overloads.
+    public methods: Array[TypeMethod];
+    /// Enumeration cases and payload types. Empty for non-enumeration types.
+    public variants: Array[TypeVariant];
 
-    // IDs are local to the program. Use the name for display.
+    /// Describe the concrete type `T` in `ctx`. IDs are program-local. Use the name for display.
     #intrinsic("type_info")
-    public fn of[type T](ctx:Context):TypeInfo;
+    public fn of[type T](ctx: Context): TypeInfo;
 
+    /// Look up metadata by program-local type ID and allocate the result in `ctx`. Unknown IDs
+    /// yield `None`.
     #intrinsic("type_lookup")
-    public fn lookup(ctx:Context, id:int):Option[TypeInfo];
+    public fn lookup(ctx: Context, id: int): Option[TypeInfo];
 }

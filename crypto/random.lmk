@@ -1,0 +1,16 @@
+import "std:async/task";
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/array";
+
+/// Synchronous OS entropy for keys, nonces and collection seeds. Use
+/// `try(randomBytes(...))` to handle invalid lengths or provider failure.
+/// @param ctx Lifetime for the returned bytes.
+/// @param count Number of bytes to request, from zero through 1,048,576.
+#native("lm_random_bytes")
+fn randomBytes(ctx: Context, count: int): Array[byte];
+
+/// Request up to 1,048,576 bytes through the libuv worker pool.
+/// A cancellation waits for the outstanding request before releasing storage.
+#native("lm_entropy")
+fn randomBytesAsync(ctx: Context, count: int): Task[Array[byte]];

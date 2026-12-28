@@ -1,0 +1,330 @@
+import "std:lmk/core";
+import "std:lmk/base";
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/memory";
+import "std:lmk/string";
+import "std:lmk/result";
+import "std:collection/stream";
+import "std:crypto/random";
+
+import "std:lmk/compare";
+
+/// Hash the eight little-endian bytes specified by HashKey for int.
+#native("lm_bucket_int")
+internal fn bucketCode(seed: Array[byte], key: int): int;
+
+/// Hash the exact string bytes, including embedded zeroes.
+#native("lm_bucket_string")
+internal fn bucketCode(seed: Array[byte], key: string): int;
+
+/// Use a custom key encoding only until the provider returns.
+internal fn bucketCode[type K == HashKey](seed: Array[byte], key: K): int {
+    return bucketBytes(seed, key.hashBytes(__local));
+}
+
+/// Reduce a custom byte encoding through the same provider as built-in keys.
+#native("lm_bucket_bytes")
+internal fn bucketBytes(seed: Array[byte], data: Array[byte]): int;
+
+/// One key-value pair in a bucket chain, or a reusable empty slot.
+internal class HashSlot[type K, type V] {
+    /// Key used for equality checks after matching the hash.
+    public key: K;
+    /// Value associated with the key.
+    public value: V;
+    /// Cached nonnegative hash used to choose a bucket.
+    public hash: int;
+    /// One-based link to the next slot in the bucket or free list. Zero ends the chain.
+    public link: int;
+}
+
+// Links are one-based so a zero-initialized bucket is empty. Removed
+// slots form a free list. Churn never needs to allocate another table.
+/// Shared state of a seeded hash map and its reusable slots.
+internal class HashTable[type K, type V] {
+    /// Lifetime used for the initial arrays and every resize.
+    public ctx: Context;
+    /// Per-table random key used to compute hashes.
+    public seed: Array[byte];
+    /// One-based head indices for each collision chain.
+    public buckets: Array[int];
+    /// Storage for active entries and reusable slots.
+    public slots: Array[HashSlot[K, V]];
+    /// Number of live entries.
+    public count: int;
+    /// Head of the free list, or zero when no slots have been removed.
+    public free: int;
+
+    /// Double a full table and rebuild its bucket chains from the cached hashes.
+    public fn grow(mut this) {
+        let capacity = this.count * 2;
+        let mut slots = Array[HashSlot[K, V]]::ofSize(this.ctx, capacity);
+        let mut heads = Array[int]::ofSize(this.ctx, capacity);
+        let mut i = 0;
+        while i < this.count {
+            let mut slot = this.slots[i];
+            let bucket = slot.hash % capacity;
+            slot.link = heads[bucket];
+            heads[bucket] = i + 1;
+            slots[i] = slot;
+            i += 1;
+        }
+        this.buckets = heads;
+        this.slots = slots;
+    }
+}
+
+/// Copies alias one table, including its size, after growth. The keyed
+/// digest is computed once per operation and reused on resize.
+class HashMap[type K == HashKey, type V] {
+    exclusive table: Ref[HashTable[K, V]];
+
+    /// Create an empty table in `ctx` with a fresh random seed. Entropy failures propagate to the
+    /// caller.
+    public fn new(ctx: Context): Self {
+        let table = HashTable[K, V] {
+            ctx: ctx,
+            seed: randomBytes(ctx, 32),
+            buckets: Array[int]::ofSize(ctx, 8),
+            slots: Array[HashSlot[K, V]]::ofSize(ctx, 8),
+        };
+        return Self { table: copy(ctx, table) };
+    }
+
+    /// Concrete overloads borrow built-in keys. Custom encodings use
+    /// a short-lived arena and the same seven-byte bucket selection.
+    exclusive fn hash(this, key: K): int {
+        return bucketCode(this.table.deref().unwrap().seed, key);
+    }
+
+    /// Return the number of distinct keys currently stored.
+    public fn size(this): int {
+        // A zero-initialized owning wrapper has nothing to drain.
+        if this.table.isNull() {
+            return 0;
+        }
+        return this.table.deref().unwrap().count;
+    }
+
+    /// Return the value associated with `key`, or `None` if absent.
+    public fn get(this, key: K): Option[V] {
+        let data = this.table.deref().unwrap();
+        let code = this.hash(key);
+        let mut link = data.buckets[code % data.buckets.size()];
+        while link != 0 {
+            let slot = data.slots[link - 1];
+            if slot.hash == code && slot.key.keyEquals(key) {
+                return Some(slot.value);
+            }
+            link = slot.link;
+        }
+        return None;
+    }
+
+    /// Store `value` under `key`. Return the previous value on replacement or `None` for a new
+    /// entry.
+    public fn insert(mut this, key: K, value: V): Option[V] {
+        let code = this.hash(key);
+        let mut data = this.table.deref().unwrap();
+        let mut bucket = code % data.buckets.size();
+        let mut link = data.buckets[bucket];
+        while link != 0 {
+            let mut slot = data.slots[link - 1];
+            if slot.hash == code && slot.key.keyEquals(key) {
+                let previous = slot.value;
+                slot.value = value;
+                data.slots[link - 1] = slot;
+                return Some(previous);
+            }
+            link = slot.link;
+        }
+        if data.count == data.slots.size() {
+            data.grow();
+            bucket = code % data.buckets.size();
+        }
+        let mut index = data.count;
+        if data.free != 0 {
+            index = data.free - 1;
+            data.free = data.slots[index].link;
+        }
+        data.slots[index] = HashSlot[K, V] { key: key, value: value, hash: code, link: data.buckets[bucket] };
+        data.buckets[bucket] = index + 1;
+        data.count += 1;
+        this.table.set(data);
+        return None;
+    }
+
+    /// Remove a matching entry and return its value. An absent key yields `None`.
+    public fn remove(mut this, key: K): Option[V] {
+        let code = this.hash(key);
+        let mut data = this.table.deref().unwrap();
+        let bucket = code % data.buckets.size();
+        let mut link = data.buckets[bucket];
+        let mut previous = 0;
+        while link != 0 {
+            let slot = data.slots[link - 1];
+            if slot.hash == code && slot.key.keyEquals(key) {
+                if previous == 0 {
+                    data.buckets[bucket] = slot.link;
+                } else {
+                    let mut before = data.slots[previous - 1];
+                    before.link = slot.link;
+                    data.slots[previous - 1] = before;
+                }
+                data.slots[link - 1] = HashSlot[K, V] { link: data.free };
+                data.free = link;
+                data.count -= 1;
+                this.table.set(data);
+                return Some(slot.value);
+            }
+            previous = link;
+            link = slot.link;
+        }
+        return None;
+    }
+
+    /// Remove one value without hashing a key. The owning wrapper visits
+    /// each bucket once, even when several keys share a collision chain.
+    internal fn takeBucket(mut this, bucket: int): Option[V] {
+        let mut data = this.table.deref().unwrap();
+        if bucket >= data.buckets.size() || data.buckets[bucket] == 0 {
+            return None;
+        }
+        let link = data.buckets[bucket];
+        let slot = data.slots[link - 1];
+        data.buckets[bucket] = slot.link;
+        data.slots[link - 1] = HashSlot[K, V] { link: data.free };
+        data.free = link;
+        data.count -= 1;
+        this.table.set(data);
+        return Some(slot.value);
+    }
+
+    /// Snapshot the current keys into `ctx` in unspecified order. Later edits leave the snapshot
+    /// unchanged.
+    public fn keys(this, ctx: Context): LazyIterator[K] {
+        let data = this.table.deref().unwrap();
+        let mut keys = Array[K]::ofSize(ctx, data.count);
+        let mut i = 0;
+        let mut count = 0;
+        while i < data.buckets.size() {
+            let mut link = data.buckets[i];
+            while link != 0 {
+                let slot = data.slots[link - 1];
+                keys[count] = slot.key;
+                count += 1;
+                link = slot.link;
+            }
+            i += 1;
+        }
+        return keys.stream(ctx);
+    }
+}
+
+/// A set of distinct keys backed by a seeded hash table. Copies share membership changes.
+class HashSet[type K == HashKey] {
+    exclusive items: HashMap[K, boolean];
+
+    /// Allocate an empty set in `ctx` using a fresh random seed.
+    public fn new(ctx: Context): Self {
+        return Self { items: HashMap[K, boolean]::new(ctx) };
+    }
+
+    /// Return the number of distinct keys.
+    public fn size(this): int {
+        return this.items.size();
+    }
+
+    /// Test whether an equal key is present.
+    public fn contains(this, key: K): boolean {
+        return this.items.get(key).isSome();
+    }
+
+    /// Add `key` and return `true` only if it was absent.
+    public fn insert(mut this, key: K): boolean {
+        return this.items.insert(key, true).isNone();
+    }
+
+    /// Remove `key` and return whether the set contained it.
+    public fn remove(mut this, key: K): boolean {
+        return this.items.remove(key).isSome();
+    }
+
+    /// Snapshot the members into `ctx` in unspecified order.
+    public fn stream(this, ctx: Context): LazyIterator[K] {
+        return this.items.keys(ctx);
+    }
+}
+
+/// A HashMap with copyable keys and sole ownership of the stored boxes.
+/// Access to a live box requires removing it. Moving this collection
+/// transfers responsibility for destroying all remaining values.
+class OwnedHashMap[type K == HashKey, type V != ReferenceType] {
+    exclusive items: HashMap[K, Ref[V]];
+    exclusive ctx: Context;
+
+    /// Allocate the map and place incoming boxes in ctx.
+    public fn new(ctx: Context): Self {
+        return Self { items: HashMap[K, Ref[V]]::new(ctx), ctx: ctx };
+    }
+
+    /// Count the boxes still owned by the map.
+    public fn size(this): int {
+        return this.items.size();
+    }
+
+    /// Check membership without exposing an alias to the stored resource.
+    public fn contains(this, key: K): boolean {
+        return this.items.get(key).isSome();
+    }
+
+    /// Consume a live, unlocked box and invalidate all previous aliases.
+    /// A replacement transfers the previous box to the caller. If a key
+    /// operation raises before insertion, release the incoming box.
+    public fn insert(mut this, key: K, value: Ref[V]): Option[Ref[V]] {
+        let mut pending = move(this.ctx, value);
+        defer delete(pending);
+        let old = this.items.insert(key, pending);
+        let empty: Ref[V];
+        pending = empty;
+        return old;
+    }
+
+    /// Transfer a matching box to the caller. A missing key yields None.
+    public fn remove(mut this, key: K): Option[Ref[V]] {
+        return this.items.remove(key);
+    }
+
+    /// Snapshot the keys in ctx without duplicating any owned value.
+    public fn keys(this, ctx: Context): LazyIterator[K] {
+        return this.items.keys(ctx);
+    }
+
+    /// Destroy all remaining boxes, keeping storage available for reuse.
+    public fn clear(mut this) {
+        this.drain();
+    }
+
+    /// Detach each entry before invoking its destructor. The local handle
+    /// shares the underlying table and the owning wrapper never escapes.
+    exclusive fn drain(this) {
+        let mut entries = this.items;
+        let mut bucket = 0;
+        while entries.size() > 0 {
+            let item = entries.takeBucket(bucket);
+            if item.isSome() {
+                delete(item.unwrap());
+            } else {
+                bucket += 1;
+            }
+        }
+    }
+}
+
+impl Droppable for OwnedHashMap {
+    /// Release all entries that were neither removed nor replaced.
+    internal fn drop(this) {
+        this.drain();
+    }
+}

@@ -1,25 +1,562 @@
 import "std:lmk/context";
 import "std:lmk/base";
 import "std:lmk/core";
-import "std:lmk/collection";
+import "std:lmk/array";
 
+/// Forward-only UTF-8 decoder over borrowed bytes or text. Advancing the cursor leaves the
+/// bytes intact and requires no intermediate array of decoded integers.
+class Utf8Cursor {
+    exclusive data: Array[byte];
+    exclusive text: string;
+    exclusive offset: int;
+    exclusive limit: int;
+    exclusive borrowedText: boolean;
+    exclusive malformed: boolean;
+
+    /// Distinguish a decoding error from a genuine U+FFFD in the input.
+    public fn hasErrors(this): boolean {
+        return this.malformed;
+    }
+
+    /// Start decoding at byte zero of the supplied array. The cursor shares its storage.
+    public fn from(data: Array[byte]): Self {
+        return Self { data: data, limit: data.size() };
+    }
+
+    /// Decode the given byte range without copying. A split sequence is
+    /// malformed and never consumes bytes beyond the supplied range.
+    public fn borrow(text: string, start: int, end: int): Self {
+        if start < 0 || end < start || end > text.byteLength() {
+            panic("Invalid UTF-8 cursor bounds");
+        }
+        return Self { text: text, offset: start, limit: end, borrowedText: true };
+    }
+
+    /// Read the current byte from the selected backing storage.
+    exclusive fn current(this): int {
+        if this.borrowedText {
+            return this.text.byteAt(this.offset) as int;
+        }
+        return this.data[this.offset] as int;
+    }
+
+    /// Count the leading ASCII bytes in a borrowed text range.
+    #native("lm_ascii_text")
+    exclusive fn asciiText(text: string, start: int, end: int): int;
+
+    /// Count the leading ASCII bytes in a borrowed array range.
+    #native("lm_ascii_bytes")
+    exclusive fn asciiBytes(data: Array[byte], start: int, end: int): int;
+
+    /// Scan the remaining scalars. ASCII runs each contribute one scalar per
+    /// byte. Leave every non-ASCII sequence to read(), including malformed
+    /// prefixes. After a non-ASCII scalar, wait for an ASCII byte before
+    /// attempting another block scan on predominantly non-ASCII input.
+    exclusive fn scan(mut this, stopOnError: boolean): int {
+        let mut count = 0;
+        let mut ascii = true;
+        while this.offset < this.limit {
+            if ascii && this.limit - this.offset >= 16 {
+                let mut run = 0;
+                if this.borrowedText {
+                    run = Utf8Cursor::asciiText(this.text, this.offset, this.limit);
+                } else {
+                    run = Utf8Cursor::asciiBytes(this.data, this.offset, this.limit);
+                }
+                this.offset += run;
+                count += run;
+                if this.offset == this.limit {
+                    break;
+                }
+            }
+            ascii = this.read() < 128;
+            if stopOnError && this.malformed {
+                break;
+            }
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Consume the rest of the input and count scalars, including replacement characters.
+    public fn countRemaining(mut this): int {
+        return this.scan(false);
+    }
+
+    /// Validate from the current position until the first error or end of input.
+    /// A previous decoding error leaves the cursor invalid.
+    public fn validateRemaining(mut this): boolean {
+        if !this.malformed {
+            this.scan(true);
+        }
+        return !this.malformed;
+    }
+
+    /// Decode one Unicode scalar or return -1 at EOF. A malformed prefix produces U+FFFD and
+    /// leaves the first unrelated byte for the next call, even at EOF.
+    public fn read(mut this): int {
+        if this.offset >= this.limit {
+            return -1;
+        }
+        let lead = this.current();
+        this.offset += 1;
+        if lead < 128 {
+            return lead;
+        }
+        if lead < 194 || lead > 244 {
+            this.malformed = true;
+            return 65533;
+        }
+
+        let mut remaining = 1;
+        let mut code = lead & 31;
+        let mut low = 128;
+        let mut high = 191;
+        if lead >= 240 {
+            remaining = 3;
+            code = lead & 7;
+            if lead == 240 {
+                low = 144;
+            }
+            if lead == 244 {
+                high = 143;
+            }
+        } else if lead >= 224 {
+            remaining = 2;
+            code = lead & 15;
+            if lead == 224 {
+                low = 160;
+            }
+            if lead == 237 {
+                high = 159;
+            }
+        }
+
+        while remaining > 0 {
+            if this.offset >= this.limit {
+                this.malformed = true;
+                return 65533;
+            }
+            let trail = this.current();
+            if trail < low || trail > high {
+                this.malformed = true;
+                return 65533;
+            }
+            this.offset += 1;
+            code = (code << 6) | (trail & 63);
+            low = 128;
+            high = 191;
+            remaining -= 1;
+        }
+        return code;
+    }
+}
+
+/// Appending to a string copies the previous contents. Merge equally sized
+/// groups of fragments so a long transformation avoids copying every prefix.
+/// Only the final result is allocated in the caller's requested lifetime.
+class StringBuilder {
+    exclusive parts: Array[string];
+    exclusive count: int;
+
+    /// Allocate an empty builder with fragment storage in `ctx`.
+    public fn create(ctx: Context): Self {
+        return Self { parts: Array[string]::ofSize(ctx, 64), count: 0 };
+    }
+
+    /// Add the bytes of `piece` in order, merging completed groups of fragments.
+    public fn add(mut this, piece: string) {
+        let mut value = piece;
+        let mut level = 0;
+        let mut used = this.count;
+        while (used & 1) != 0 {
+            let mut left = this.parts[level];
+            left.append(__object, value);
+            value = left;
+            level += 1;
+            used = used >> 1;
+        }
+        this.parts[level] = value;
+        this.count += 1;
+    }
+
+    /// Encode and append one Unicode scalar. Invalid scalar values trap.
+    public fn addCode(mut this, code: int) {
+        let mut piece = "";
+        piece.append(__object, code);
+        this.add(piece);
+    }
+
+    /// Collect the fragments into a string in `ctx` without consuming the builder.
+    public fn finish(this, ctx: Context): string {
+        let mut value = "";
+        let mut level = 63;
+        while level >= 0 {
+            if ((this.count >> level) & 1) != 0 {
+                value.append(__local, this.parts[level]);
+            }
+            level -= 1;
+        }
+        let mut result = "";
+        result.append(ctx, value);
+        return result;
+    }
+}
+
+/// UTF-8 text. Byte operations preserve raw input. Scalar operations decode malformed sequences
+/// as U+FFFD.
 class string {}
+
 impl string {
+    /// Copy the raw bytes into `ctx` without adding a terminator.
     #intrinsic("bytes")
     public fn bytes(this, ctx: Context): Array[byte];
 
+    /// Append the bytes of `other` and replace the receiver with the result in `ctx`.
     #native("lm_append")
     public fn append(mut this, ctx: Context, other: string);
 
+    /// Append one Unicode scalar encoded as UTF-8. Surrogates and values outside the Unicode
+    /// range trap.
     #native("lm_append_code")
     public fn append(mut this, ctx: Context, code: int);
 
+    /// Copy the text to `ctx` after stripping leading and trailing whitespace recognized by the
+    /// host byte classifier.
     #native("lm_trim")
     public fn trim(this, ctx: Context): string;
 
+    /// Remove non-overlapping byte matches from left to right. An empty pattern leaves the text
+    /// unchanged.
     #native("lm_remove")
     public fn removeAll(this, ctx: Context, pattern: string): string;
 
-    #operator("==") #intrinsic("equal")
+    /// Return the byte count in constant time. Use `length()` to count Unicode scalars.
+    #native("lm_byte_length")
+    public fn byteLength(this): int;
+
+    /// Read the byte at a zero-based offset. An index outside `[0, byteLength())` traps.
+    #native("lm_byte_at")
+    public fn byteAt(this, index: int): byte;
+
+    /// Return `true` if the entire input decodes without malformed UTF-8 sequences.
+    public fn isValidUtf8(this): boolean {
+        let mut input = this.cursor();
+        return input.validateRemaining();
+    }
+
+    /// Return `true` when the byte length is zero.
+    public fn isEmpty(this): boolean {
+        return this == "";
+    }
+
+    /// Borrow the current string bytes for a forward-only scan. Reassigning
+    /// or appending to the source leaves this cursor on its original text.
+    public fn cursor(this): Utf8Cursor {
+        return Utf8Cursor::borrow(this, 0, this.byteLength());
+    }
+
+    /// Copy exactly [start, end) into ctx. This byte operation can split
+    /// UTF-8 sequences. Use view() for checked text boundaries.
+    public fn copyBytes(this, ctx: Context, start: int, end: int): string {
+        return string::rangeBytes(ctx, this, start, end);
+    }
+
+    /// Use the runtime's checked range copy after selecting the destination arena.
+    #native("lm_text_range")
+    exclusive fn rangeBytes(ctx: Context, data: string, start: int, end: int): string;
+
+    /// Copy the bytes into `ctx` and return a forward-only decoder positioned at the start.
+    public fn cursor(this, ctx: Context): Utf8Cursor {
+        return Utf8Cursor::from(this.bytes(ctx));
+    }
+
+    /// Count Unicode scalar values, not UTF-8 bytes or grapheme clusters.
+    public fn length(this): int {
+        let mut input = this.cursor();
+        return input.countRemaining();
+    }
+
+    /// Decode the text into an array of Unicode scalar values in `ctx`.
+    public fn codePoints(this, ctx: Context): Array[int] {
+        let count = this.length();
+        let mut result = Array[int]::ofSize(ctx, count);
+        let mut input = this.cursor();
+        let mut i = 0;
+        while i < count {
+            result[i] = input.read();
+            i += 1;
+        }
+        return result;
+    }
+
+    /// Call `predicate` once per raw byte in storage order, including embedded zeroes.
+    public fn forEachByte(this, predicate: fn(byte)) {
+        let mut i = 0;
+        while i < this.byteLength() {
+            predicate(this.byteAt(i));
+            i += 1;
+        }
+    }
+
+    /// Repair the receiver in place, replacing malformed UTF-8 prefixes with U+FFFD.
+    public fn correct(mut this) {
+        let mut input = this.cursor();
+        let mut output = StringBuilder::create(__local);
+        let mut item = input.read();
+        while item >= 0 {
+            output.addCode(item);
+            item = input.read();
+        }
+        this = output.finish(__object);
+    }
+
+    /// Check a range against the first `length` scalars of `needle`. Invalid ranges never match.
+    exclusive fn matchesAt(items: Array[int], start: int, length: int, needle: Array[int]): boolean {
+        // Subtract first to avoid overflowing start + length.
+        if start < 0 || length < 0 || length > needle.size() || start > items.size() - length {
+            return false;
+        }
+        let mut i = 0;
+        while i < length {
+            if items[start + i] != needle[i] {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Compare the decoded scalar range with the prefix of `other`.
+    exclusive fn equalRange(this, start: int, length: int, other: string): boolean {
+        return string::matchesAt(this.codePoints(__local), start, length, other.codePoints(__local));
+    }
+
+    /// Test for a matching sequence of scalars at the start. An empty prefix always matches.
+    public fn startsWith(this, prefix: string): boolean {
+        return this.equalRange(0, prefix.length(), prefix);
+    }
+
+    /// Test for a matching sequence of scalars at the end. An empty suffix always matches.
+    public fn endsWith(this, suffix: string): boolean {
+        let items = this.codePoints(__local);
+        let needle = suffix.codePoints(__local);
+        return string::matchesAt(items, items.size() - needle.size(), needle.size(), needle);
+    }
+
+    /// Return the first zero-based scalar index, or -1 for a missing match.
+    public fn indexOf(this, pattern: string): int {
+        let items = this.codePoints(__local);
+        let needle = pattern.codePoints(__local);
+        let mut i = 0;
+        while i <= items.size() - needle.size() {
+            if string::matchesAt(items, i, needle.size(), needle) {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    /// Test for a contiguous sequence of scalars. An empty pattern always matches.
+    public fn contains(this, pattern: string): boolean {
+        return this.indexOf(pattern) >= 0;
+    }
+
+    /// Copy the scalar range `[start, end)` into `ctx`, clipping bounds to the string.
+    /// @param start First scalar index to include. Negative values start at zero.
+    /// @param end Exclusive upper bound. An empty or reversed range yields `""`.
+    public fn slice(this, ctx: Context, start: int, end: int): string {
+        let mut input = this.cursor();
+        let mut output = StringBuilder::create(__local);
+        let mut i = 0;
+        while i < end {
+            let item = input.read();
+            if item < 0 {
+                break;
+            }
+            if i >= start {
+                output.addCode(item);
+            }
+            i += 1;
+        }
+        return output.finish(ctx);
+    }
+
+    /// Replace the first match or all non-overlapping matches in a single left-to-right scan.
+    exclusive fn substitute(this, ctx: Context, pattern: string, replacement: string, all: boolean): string {
+        if pattern.isEmpty() {
+            return this;
+        }
+        let items = this.codePoints(__local);
+        let needle = pattern.codePoints(__local);
+        let mut output = StringBuilder::create(__local);
+        let mut i = 0;
+        let mut found = false;
+        while i < items.size() {
+            if (all || !found) && string::matchesAt(items, i, needle.size(), needle) {
+                output.add(replacement);
+                i += needle.size();
+                found = true;
+            } else {
+                output.addCode(items[i]);
+                i += 1;
+            }
+        }
+        return output.finish(ctx);
+    }
+
+    /// Replace the first occurrence of `needle`. An empty needle leaves the text unchanged.
+    public fn replace(this, ctx: Context, needle: string, replacement: string): string {
+        return this.substitute(ctx, needle, replacement, false);
+    }
+
+    /// Replace non-overlapping occurrences from left to right. An empty needle leaves the text
+    /// unchanged.
+    public fn replaceAll(this, ctx: Context, needle: string, replacement: string): string {
+        return this.substitute(ctx, needle, replacement, true);
+    }
+
+    /// Split on non-overlapping separators. Keep leading, trailing and
+    /// adjacent empty fields. An empty separator leaves the input intact.
+    public fn split(this, ctx: Context, separator: string): Array[string] {
+        let items = this.codePoints(__local);
+        let needle = separator.codePoints(__local);
+        let mut count = 1;
+        let mut i = 0;
+        while needle.size() > 0 && i < items.size() {
+            if string::matchesAt(items, i, needle.size(), needle) {
+                count += 1;
+                i += needle.size();
+            } else {
+                i += 1;
+            }
+        }
+
+        let mut fields = Array[string]::ofSize(ctx, count);
+        let mut field = StringBuilder::create(__local);
+        let mut index = 0;
+        i = 0;
+        while i < items.size() {
+            if needle.size() > 0 && string::matchesAt(items, i, needle.size(), needle) {
+                fields[index] = field.finish(ctx);
+                index += 1;
+                field = StringBuilder::create(__local);
+                i += needle.size();
+            } else {
+                field.addCode(items[i]);
+                i += 1;
+            }
+        }
+        fields[index] = field.finish(ctx);
+        return fields;
+    }
+
+    /// Insert this separator between successive fields, preserving empty fields. An empty array
+    /// yields `""`.
+    public fn join(this, ctx: Context, parts: Array[string]): string {
+        let mut output = StringBuilder::create(__local);
+        let mut i = 0;
+        while i < parts.size() {
+            if i > 0 {
+                output.add(this);
+            }
+            output.add(parts[i]);
+            i += 1;
+        }
+        return output.finish(ctx);
+    }
+
+    /// Convert each argument once. Literal arrays opt in to element-wise
+    /// 'as string' before array construction, so their source types may differ.
+    #stringify
+    public fn formatArgs[type T](ctx: Context, args: Array[T]): Array[string] {
+        let mut values = Array[string]::ofSize(ctx, args.size());
+        let mut i = 0;
+        while i < args.size() {
+            values[i] = args[i] as string;
+            i += 1;
+        }
+        return values;
+    }
+
+    /// Substitute zero-based placeholders such as `{0}` in a single pass. Use `{{` and `}}` for
+    /// literal braces. Missing or malformed indices stay visible.
+    /// @param ctx Lifetime of the formatted string.
+    /// @param args Values convertible with `as string`. A literal array can mix types.
+    /// @returns The expanded text. Braces inside argument values remain literal.
+    /// ```landmark
+    /// let score = "{1} scored {0}".format(__local, [42, "Ada"]);
+    /// ```
+    #stringify
+    public fn format[type T](this, ctx: Context, args: Array[T]): string {
+        return this.interpolate(ctx, string::formatArgs(__local, args));
+    }
+
+    /// Expand preconverted values without interpreting their contents as template syntax.
+    exclusive fn interpolate(this, ctx: Context, values: Array[string]): string {
+        let items = this.codePoints(__local);
+        let mut output = StringBuilder::create(__local);
+        let mut i = 0;
+        while i < items.size() {
+            let code = items[i];
+            i += 1;
+            if (code == 123 || code == 125) && i < items.size() && items[i] == code {
+                output.addCode(code);
+                i += 1;
+                continue;
+            }
+            if code == 123 {
+                let mut j = i;
+                let mut index = 0;
+                while j < items.size() && items[j] >= 48 && items[j] <= 57 {
+                    // Stop accumulating once the index cannot be in bounds.
+                    if index <= values.size() {
+                        index = index * 10 + (items[j] - 48);
+                    }
+                    j += 1;
+                }
+                if j > i && j < items.size() && items[j] == 125 && index < values.size() {
+                    output.add(values[index]);
+                    i = j + 1;
+                    continue;
+                }
+            }
+            output.addCode(code);
+        }
+        return output.finish(ctx);
+    }
+}
+
+impl Ord for string {
+    /// Lexicographic UTF-8 byte order, with shorter prefixes first.
+    public fn compare(this, other: Self): int {
+        let a = this.byteLength();
+        let b = other.byteLength();
+        let mut i = 0;
+        while i < a && i < b {
+            let difference = (this.byteAt(i) as int) - (other.byteAt(i) as int);
+            if difference != 0 {
+                return difference;
+            }
+            i += 1;
+        }
+        return a - b;
+    }
+}
+
+impl Comparable for string {
+    /// Compare exact bytes, including embedded zeroes, without Unicode normalization.
+    #intrinsic("equal")
     public fn equals(this, other: string): boolean;
+
+    /// Compare two strings by unsigned UTF-8 bytes, with shorter prefixes first.
+    public fn lesser(this, other: Self): boolean {
+        return this.compare(other) < 0;
+    }
+
+    /// Test whether this string follows another in UTF-8 byte order.
+    public fn greater(this, other: Self): boolean {
+        return this.compare(other) > 0;
+    }
 }

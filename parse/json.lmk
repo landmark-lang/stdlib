@@ -1,0 +1,400 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/string";
+import "std:lmk/array";
+import "std:collection/linear";
+import "std:encoding/hex";
+import "std:parse/number";
+
+/// The six kinds of JSON values. Test the kind before interpreting the text or children.
+enum JsonKind {
+    /// The explicit JSON literal `null`.
+    Null,
+    /// A JSON `true` or `false` literal.
+    Boolean,
+    /// A numeric token preserved in its original spelling.
+    Number,
+    /// A decoded JSON string.
+    Text,
+    /// An ordered sequence of unnamed elements.
+    ArrayValue,
+    /// An ordered sequence of named members that can include duplicate names.
+    Object,
+}
+
+/// Numbers keep their exact source spelling. Object children retain their
+/// names, including duplicates, in source order. Null is a JSON tag only.
+class Json {
+    /// Tag describing the JSON value held by this node.
+    public kind: JsonKind;
+    /// Decoded member name, empty for the root and array elements. Object keys can also be empty.
+    public name: string;
+    /// Decoded string contents or the original number or boolean token. Empty for null and
+    /// containers.
+    public text: string;
+    exclusive children: Array[Json];
+
+    /// Parse one complete UTF-8 JSON value, with at most 24 nested containers.
+    /// @returns The parsed document or an `EJSON` error.
+    public fn parse(ctx: Context, source: string): Result[Json, Error] {
+        return try(JsonReader::document(ctx, source));
+    }
+
+    /// Test for an explicit JSON `null`. Missing members are instead reported by `get` as `None`.
+    public fn isNull(this): boolean {
+        return match this.kind {
+            Null => true,
+            Boolean => false,
+            Number => false,
+            Text => false,
+            ArrayValue => false,
+            Object => false,
+        };
+    }
+
+    /// Parse an integer token in range for `int`. Fractions, exponents and other kinds yield
+    /// `None`.
+    public fn asInt(this): Option[int] {
+        return match this.kind {
+            Null => None,
+            Boolean => None,
+            Number => parseInt(this.text),
+            Text => None,
+            ArrayValue => None,
+            Object => None,
+        };
+    }
+
+    /// Convert a number token to a finite `float64`, or return `None` if conversion fails or the
+    /// kind differs.
+    public fn asFloat(this): Option[float64] {
+        return match this.kind {
+            Null => None,
+            Boolean => None,
+            Number => parseFloat(this.text),
+            Text => None,
+            ArrayValue => None,
+            Object => None,
+        };
+    }
+
+    /// Return the boolean payload of a JSON boolean. Other kinds yield `None`.
+    public fn asBoolean(this): Option[boolean] {
+        return match this.kind {
+            Null => None,
+            Boolean => Some(this.text == "true"),
+            Number => None,
+            Text => None,
+            ArrayValue => None,
+            Object => None,
+        };
+    }
+
+    /// Return the decoded text of a JSON string. Other kinds yield `None`.
+    public fn asString(this): Option[string] {
+        return match this.kind {
+            Null => None,
+            Boolean => None,
+            Number => None,
+            Text => Some(this.text),
+            ArrayValue => None,
+            Object => None,
+        };
+    }
+
+    /// Count immediate array elements or object members, including duplicates. Scalars have size
+    /// zero.
+    public fn size(this): int {
+        return this.children.size();
+    }
+
+    /// Return the child at a zero-based position in source order. Out-of-range indices yield
+    /// `None`.
+    public fn at(this, index: int): Option[Json] {
+        if index < 0 || index >= this.size() {
+            return None;
+        }
+        return Some(this.children[index]);
+    }
+
+    /// Select the last member with this name. at() exposes every member.
+    public fn get(this, key: string): Option[Json] {
+        let object = match this.kind {
+            Object => true,
+            ArrayValue => false,
+            Text => false,
+            Number => false,
+            Boolean => false,
+            Null => false,
+        };
+        if object {
+            let mut i = this.size();
+            while i > 0 {
+                i -= 1;
+                if this.children[i].name == key {
+                    return Some(this.children[i]);
+                }
+            }
+        }
+        return None;
+    }
+
+    /// Build a container node from its ordered children.
+    internal fn group(kind: JsonKind, name: string, items: Array[Json]): Self {
+        return Self { kind: kind, name: name, children: items };
+    }
+}
+
+// Scan exact byte offsets. UTF-8 is checked before reading punctuation,
+// so a run delimited by ASCII can be copied without decoding it again.
+/// Parser state for a single JSON document. All positions are byte offsets into the source.
+internal class JsonReader {
+    exclusive source: string;
+    exclusive pos: int;
+
+    /// Validate UTF-8, parse one value into `ctx` and reject trailing non-whitespace data.
+    internal fn document(ctx: Context, source: string): Json {
+        if !source.isValidUtf8() {
+            raise(Error::new("Invalid UTF-8", "EJSON"));
+        }
+        let mut reader = Self { source: source };
+        let empty: string;
+        let value = reader.read(ctx, empty, 0);
+        reader.space();
+        if reader.peek() != -1 {
+            reader.fail("Trailing data");
+        }
+        return value;
+    }
+
+    /// Raise `EJSON` with the reason and current zero-based byte offset.
+    exclusive fn fail(this, reason: string): Never {
+        let message = "{0} at byte {1}".format(__local, [reason, this.pos]);
+        raise(Error::new(message, "EJSON"));
+    }
+
+    /// Inspect the next byte without consuming it, returning `-1` at end of input.
+    exclusive fn peek(this): int {
+        if this.pos >= this.source.byteLength() {
+            return -1;
+        }
+        return this.source.byteAt(this.pos) as int;
+    }
+
+    /// Advance one byte only when it matches `code`.
+    exclusive fn take(mut this, code: int): boolean {
+        if this.peek() != code {
+            return false;
+        }
+        this.pos += 1;
+        return true;
+    }
+
+    /// Skip the four whitespace characters permitted by JSON.
+    exclusive fn space(mut this) {
+        let mut c = this.peek();
+        while c == 32 || c == 9 || c == 10 || c == 13 {
+            this.pos += 1;
+            c = this.peek();
+        }
+    }
+
+    /// Consume a required literal, reporting the first mismatched byte.
+    exclusive fn word(mut this, expected: string) {
+        let mut i = 0;
+        while i < expected.byteLength() {
+            if !this.take(expected.byteAt(i) as int) {
+                this.fail("Invalid literal");
+            }
+            i += 1;
+        }
+    }
+
+    /// Consume one or more decimal digits, raising an error if none are present.
+    exclusive fn digits(mut this) {
+        let start = this.pos;
+        while this.peek() >= 48 && this.peek() <= 57 {
+            this.pos += 1;
+        }
+        if this.pos == start {
+            this.fail("Expected decimal digit");
+        }
+    }
+
+    /// Scan a JSON number and preserve the exact token for later conversion.
+    exclusive fn number(mut this, ctx: Context): string {
+        let start = this.pos;
+        this.take(45);
+        if !this.take(48) {
+            this.digits();
+        }
+        if this.take(46) {
+            this.digits();
+        }
+        if this.take(101) || this.take(69) {
+            if !this.take(45) {
+                this.take(43);
+            }
+            this.digits();
+        }
+        return this.source.copyBytes(ctx, start, this.pos);
+    }
+
+    /// Read four hexadecimal digits as one UTF-16 code unit.
+    exclusive fn hexUnit(mut this): int {
+        let mut value = 0;
+        let mut i = 0;
+        while i < 4 {
+            let digit = hexDigit(this.peek());
+            if digit < 0 {
+                this.fail("Expected hexadecimal escape");
+            }
+            this.pos += 1;
+            value = value * 16 + digit;
+            i += 1;
+        }
+        return value;
+    }
+
+    /// Decode one escape, combining a valid surrogate pair into a single Unicode scalar.
+    exclusive fn escape(mut this): int {
+        let code = this.peek();
+        if code < 0 {
+            this.fail("Incomplete escape");
+        }
+        this.pos += 1;
+        if code == 34 || code == 47 || code == 92 {
+            return code;
+        }
+        if code == 98 {
+            return 8;
+        }
+        if code == 102 {
+            return 12;
+        }
+        if code == 110 {
+            return 10;
+        }
+        if code == 114 {
+            return 13;
+        }
+        if code == 116 {
+            return 9;
+        }
+        if code != 117 {
+            this.fail("Unknown escape");
+        }
+        let high = this.hexUnit();
+        if high < 55296 || high >= 57344 {
+            return high;
+        }
+        if high >= 56320 || !this.take(92) || !this.take(117) {
+            this.fail("Unpaired surrogate");
+        }
+        let low = this.hexUnit();
+        if low < 56320 || low >= 57344 {
+            this.fail("Expected low surrogate");
+        }
+        return 65536 + (high - 55296) * 1024 + low - 56320;
+    }
+
+    /// Read a quoted string and allocate its decoded contents in `ctx`.
+    exclusive fn quoted(mut this, ctx: Context): string {
+        if !this.take(34) {
+            this.fail("Expected quoted string");
+        }
+        let mut start = this.pos;
+        let mut escaped = false;
+        let mut builder: StringBuilder;
+        while this.peek() != 34 {
+            if this.peek() < 32 {
+                this.fail("Control character or unterminated string");
+            }
+            if this.peek() == 92 {
+                if !escaped {
+                    builder = StringBuilder::create(__local);
+                    escaped = true;
+                }
+                builder.add(this.source.copyBytes(__local, start, this.pos));
+                this.pos += 1;
+                builder.addCode(this.escape());
+                start = this.pos;
+            } else {
+                this.pos += 1;
+            }
+        }
+        this.pos += 1;
+        if !escaped {
+            return this.source.copyBytes(ctx, start, this.pos - 1);
+        }
+        builder.add(this.source.copyBytes(__local, start, this.pos - 1));
+        return builder.finish(ctx);
+    }
+
+    // Bound nesting independently of the input length. Siblings use a
+    // loop so a long array never grows the coroutine's C stack.
+    /// Read one value for the supplied member name, limiting the depth of nested containers.
+    exclusive fn read(mut this, ctx: Context, name: string, depth: int): Json {
+        this.space();
+        if this.peek() == 34 {
+            return Json { kind: Text, name: name, text: this.quoted(ctx) };
+        }
+        if this.peek() == 110 {
+            this.word("null");
+            return Json { kind: Null, name: name };
+        }
+        if this.peek() == 116 {
+            this.word("true");
+            return Json {
+                kind: Boolean,
+                name: name,
+                text: this.source.copyBytes(ctx, this.pos - 4, this.pos)
+            };
+        }
+        if this.peek() == 102 {
+            this.word("false");
+            return Json {
+                kind: Boolean,
+                name: name,
+                text: this.source.copyBytes(ctx, this.pos - 5, this.pos)
+            };
+        }
+        let object = this.take(123);
+        if !object && !this.take(91) {
+            return Json { kind: Number, name: name, text: this.number(ctx) };
+        }
+        if depth >= 24 {
+            this.fail("Nesting limit exceeded");
+        }
+        let mut end = 93;
+        let mut kind: JsonKind = ArrayValue;
+        if object {
+            end = 125;
+            kind = Object;
+        }
+        let mut items: List[Json];
+        this.space();
+        if !this.take(end) {
+            let mut more = true;
+            while more {
+                this.space();
+                let mut key: string;
+                if object {
+                    key = this.quoted(ctx);
+                    this.space();
+                    if !this.take(58) {
+                        this.fail("Expected colon");
+                    }
+                }
+                items.add(this.read(ctx, key, depth + 1));
+                this.space();
+                more = !this.take(end);
+                if more && !this.take(44) {
+                    this.fail("Expected comma or closing delimiter");
+                }
+            }
+        }
+        return Json::group(kind, name, items.toArray(ctx));
+    }
+}

@@ -1,0 +1,201 @@
+import "std:lmk/core";
+import "std:lmk/string";
+import "std:lmk/context";
+import "std:lmk/result";
+
+/// A lexical path that borrows its original spelling. This type never
+/// touches the filesystem or resolves links, dot segments or permissions.
+class Path {
+    exclusive text: string;
+    exclusive win: boolean;
+    exclusive root: int;
+    exclusive absolute: boolean;
+
+    /// Select the separators used by the target runtime.
+    #native("lm_windows_paths")
+    exclusive fn windowsHost(): boolean;
+
+    /// Parse a host path. Malformed UTF-8 and embedded NUL yield None.
+    public fn parse(text: string): Option[Self] {
+        if Path::windowsHost() {
+            return Path::windows(text);
+        }
+        return Path::posix(text);
+    }
+
+    /// Interpret only forward slashes as separators, even on Windows.
+    public fn posix(text: string): Option[Self] {
+        return Path::parseStyle(text, false);
+    }
+
+    /// Accept both separators, drive prefixes and complete UNC shares.
+    /// Device namespace paths are outside this lexical API.
+    public fn windows(text: string): Option[Self] {
+        return Path::parseStyle(text, true);
+    }
+
+    /// Check the original byte at a known in-bounds position.
+    exclusive fn separator(this, index: int): boolean {
+        let b = this.text.byteAt(index) as int;
+        return b == 47 || (this.win && b == 92);
+    }
+
+    /// Find the next separator or end of input.
+    exclusive fn componentEnd(this, from: int): int {
+        let mut end = from;
+        while end < this.text.byteLength() && !this.separator(end) {
+            end += 1;
+        }
+        return end;
+    }
+
+    /// Preserve drive-relative roots (C:foo) and distinguish a path rooted
+    /// on the current drive from a fully qualified Windows path.
+    exclusive fn parseStyle(text: string, win: boolean): Option[Self] {
+        if !text.isValidUtf8() {
+            return None;
+        }
+        let size = text.byteLength();
+        let mut i = 0;
+        while i < size {
+            if text.byteAt(i) == 0 as byte {
+                return None;
+            }
+            i += 1;
+        }
+        let mut path = Self { text: text, win: win };
+        if size == 0 {
+            return Some(path);
+        }
+        if win && size >= 2 && path.separator(0) && path.separator(1) {
+            let server = path.componentEnd(2);
+            if server == 2 || server == size {
+                return None;
+            }
+            if server == 3 && (text.byteAt(2) == 63 as byte || text.byteAt(2) == 46 as byte) {
+                return None;
+            }
+            let share = path.componentEnd(server + 1);
+            if share == server + 1 {
+                return None;
+            }
+            path.root = share;
+            path.absolute = true;
+        } else if win && size >= 2 && text.byteAt(1) == 58 as byte {
+            let letter = (text.byteAt(0) as int) | 32;
+            if letter < 97 || letter > 122 {
+                return None;
+            }
+            path.root = 2;
+            path.absolute = size > 2 && path.separator(2);
+        } else {
+            path.absolute = !win && path.separator(0);
+        }
+        while path.root < size && path.separator(path.root) {
+            path.root += 1;
+        }
+        return Some(path);
+    }
+
+    /// Return the original spelling, including any trailing separators.
+    public fn asString(this): string {
+        return this.text;
+    }
+
+    /// Test whether the path is fully qualified under its selected syntax.
+    public fn isAbsolute(this): boolean {
+        return this.absolute;
+    }
+
+    /// Skip trailing separators without removing any part of the root.
+    exclusive fn end(this): int {
+        let mut pos = this.text.byteLength();
+        while pos > this.root && this.separator(pos - 1) {
+            pos -= 1;
+        }
+        return pos;
+    }
+
+    /// Locate the start of the final nonempty component.
+    exclusive fn lastStart(this, end: int): int {
+        let mut pos = end;
+        while pos > this.root && !this.separator(pos - 1) {
+            pos -= 1;
+        }
+        return pos;
+    }
+
+    /// Copy the final component, including literal dot segments, into ctx.
+    /// Empty paths and bare roots have no component.
+    public fn fileName(this, ctx: Context): Option[string] {
+        let end = this.end();
+        if end == this.root {
+            return None;
+        }
+        return Some(this.text.copyBytes(ctx, this.lastStart(end), end));
+    }
+
+    /// Return the suffix after the last non-leading dot. A trailing dot
+    /// yields Some("") and dot segments have no extension.
+    public fn extension(this, ctx: Context): Option[string] {
+        let end = this.end();
+        let start = this.lastStart(end);
+        if end - start <= 1 {
+            return None;
+        }
+        if end - start == 2 && this.text.byteAt(start) == 46 as byte && this.text.byteAt(start + 1) == 46 as byte {
+            return None;
+        }
+        let mut pos = end - 1;
+        while pos > start {
+            if this.text.byteAt(pos) == 46 as byte {
+                return Some(this.text.copyBytes(ctx, pos + 1, end));
+            }
+            pos -= 1;
+        }
+        return None;
+    }
+
+    /// Remove one component without crossing a root. A one-component
+    /// relative path has an empty parent. Empty paths and roots yield None.
+    public fn parent(this, ctx: Context): Option[Self] {
+        let end = this.end();
+        if end == this.root {
+            return None;
+        }
+        let mut pos = this.lastStart(end);
+        while pos > this.root && this.separator(pos - 1) {
+            pos -= 1;
+        }
+        return Some(Self {
+            text: this.text.copyBytes(ctx, 0, pos),
+            win: this.win,
+            root: this.root,
+            absolute: this.absolute
+        });
+    }
+
+    /// Append a relative path into ctx. Reject rooted and drive-qualified
+    /// children. Dot segments remain literal, so this is not a sandbox check.
+    public fn join(this, ctx: Context, child: string): Option[Self] {
+        let parsed = Path::parseStyle(child, this.win);
+        if parsed.isNone() || parsed.unwrap().root != 0 {
+            return None;
+        }
+        let size = this.text.byteLength();
+        let mut separator = "";
+        if size > 0 && !child.isEmpty() && !this.separator(size - 1) && !(this.win && this.root == 2 && size == 2) {
+            separator = "/";
+            if this.win {
+                separator = "\\";
+            }
+        }
+        let result = "{0}{1}{2}".format(ctx, [this.text, separator, child]);
+        return Some(Self {
+            text: result,
+            win: this.win,
+            root: this.root,
+            absolute: this.absolute
+        });
+    }
+}

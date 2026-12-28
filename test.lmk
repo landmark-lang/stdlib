@@ -1,0 +1,54 @@
+import "std:lmk/env";
+import "std:lmk/core";
+import "std:lmk/string";
+import "std:lmk/result";
+
+/// Run a named case inside its own error boundary so the next case can
+/// still execute. A panic or a native trap remains a fatal test failure.
+class TestSuite {
+    exclusive passed: int;
+    exclusive failed: int;
+
+    /// Run one case and record the outcome. On a raised error, print the name, message and trace
+    /// and continue with the next case.
+    /// @param name Case label printed on failure.
+    /// @param body Test function to execute once.
+    public fn run(mut this, name: string, body: fn()) {
+        let result = try(TestSuite::invoke(body));
+        if result.isErr() {
+            this.failed += 1;
+            let problem = result.unwrapErr();
+            Console::printLine("FAIL {0}".format(__local, [name]));
+            Console::printLine(problem.message());
+            Console::printLine(problem.stackTrace());
+        } else {
+            this.passed += 1;
+        }
+    }
+
+    /// Return a success value so `try` can catch a raised error from a case with no return value.
+    exclusive fn invoke(body: fn()): boolean {
+        body();
+        return true;
+    }
+
+    /// Print the number of passing cases or panic if any case raised an error.
+    public fn finish(this) {
+        if this.failed != 0 {
+            panic("Test suite failed");
+        }
+        let mut noun = "tests";
+        if this.passed == 1 {
+            noun = "test";
+        }
+        Console::printLine("{0} {1} passed".format(__local, [this.passed, noun]));
+    }
+}
+
+/// Raise an `ASSERTION` error with `message` when `condition` is false. A `TestSuite` can catch
+/// this and continue.
+fn expect(condition: boolean, message: string) {
+    if !condition {
+        raise(Error::new(message, "ASSERTION"));
+    }
+}

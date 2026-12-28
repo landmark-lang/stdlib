@@ -1,59 +1,88 @@
 import "std:lmk/context";
 import "std:lmk/core";
+import "std:lmk/integer";
 import "std:lmk/base";
 import "std:lmk/result";
 
+/// Opaque byte-address representation used by the runtime's raw memory interface.
 class ByteArray;
 impl ReferenceType for ByteArray {}
 
-// Compiler representation: a single T*. No wrapper fields or sentinel values.
-// A default reference is empty. Copies alias the pointee.
+/// A managed reference represented by a single `T*` in C. The default address is null.
+/// Copies alias the same pointee and observe writes through other references.
 final class Ref[type T != ReferenceType] {
+    /// Allocate a managed copy of `value` in `ctx` and return a reference to it.
     #intrinsic("box")
     public fn of(ctx: Context, value: T): Ref[T];
 
+    /// Erase the pointee type and return the address as `any`. This does not check liveness.
     #intrinsic("address")
     public fn unwrap(this): any;
 
+    /// Test whether the address is zero. Use `isValid()` to detect a deleted allocation.
     #intrinsic("empty")
     public fn isNull(this): boolean;
 
+    /// Check that the address currently refers to enough live managed memory for a `T`.
     #intrinsic("valid")
     public fn isValid(this): boolean;
 
+    /// Read a copy of a pointee without a destructor. Empty and invalid references yield `None`.
     #intrinsic("read")
     public fn deref(this): Option[T];
 
+    /// Replace the pointee for all aliases. An invalid, read-only or locked target traps.
     #intrinsic("write")
     public fn set(this, value: T);
 
+    /// Pin the owned allocation's lifetime and block writes, moves and deletion. Pair each lock
+    /// with `unlock()`. Use a task mutex for synchronization.
     #intrinsic("lock")
     public fn lock(this);
 
+    /// Release one pin acquired by `lock()`. Unlocking an unlocked reference traps.
     #intrinsic("unlock")
     public fn unlock(this);
 }
+
 impl ReferenceType for Ref {}
 
 impl From[any] for Ref {
-    // Recover a managed pointer only if the erased pointee type matches.
+    /// Recover a managed pointer only if the erased pointee type matches.
     #intrinsic("recover")
     public fn from(value: any): Self;
 }
 
+/// Allocate a zero-initialized `T` in `ctx` and return its managed reference.
 #intrinsic("new")
 fn new[type T != ReferenceType](ctx: Context): Ref[T];
 
+/// Invalidate an owned allocation and its aliases. Empty references are ignored. Locked and
+/// borrowed references cannot be deleted.
 #intrinsic("delete")
 fn delete[type T](chunk: Ref[T]);
 
+/// Transfer an unlocked owned value to `ctx` and return a new reference. References to the old
+/// allocation become invalid.
 #intrinsic("move")
 fn move[type T](ctx: Context, chunk: Ref[T]): Ref[T];
 
+/// Allocate a managed copy of `value` in `ctx`. Reference fields retain their original targets.
 #intrinsic("box")
 fn copy[type T](ctx: Context, value: T): Ref[T];
 
+/// Obtain the byte address of a live managed allocation, or an empty address on failure.
+#header("lmk/const.h")
 internal unsafe foreign fn lmk_getRawOf(value: any): ByteArray;
+
+/// Convert an erased pointer to its numeric address without dereferencing it.
+#header("lmk/const.h")
 internal unsafe foreign fn lmk_getReference(value: any): uint;
+
+/// Recover an erased address only when it resolves to a live managed byte.
+#header("lmk/const.h")
 internal unsafe foreign fn lmk_checkValidPointer(value: uint): any;
+
+/// Write one byte at a checked offset from a writable managed pointer.
+#header("lmk/const.h")
 internal unsafe foreign fn lmk_ptr_setByteAt(ptr: any, i: int32, value: byte);
