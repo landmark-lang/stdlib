@@ -65,3 +65,73 @@ final class Timer {
     #native("lm_io_close")
     public fn close(this);
 }
+
+/// Schedule a repeating timer that calls the given closure every interval milliseconds. The closure may return a value to be ignored.
+/// The timer stops after maxAttempts ticks, or never if maxAttempts is zero. The closure may call timer.stop() to stop early.
+///
+/// @param ctx The context to use for scheduling the timer.
+/// @param interval The interval in milliseconds between ticks.
+/// @param maxAttempts The maximum number of ticks to schedule. Zero means infinite.
+/// @param work The closure to call on each tick. It receives the timer as an argument and may return a value to be ignored.
+///
+/// @return A task that completes when the timer stops, either after maxAttempts ticks or when the closure calls timer.stop().
+fn setInterval(ctx: Context, interval: int, maxAttempts: int, work: fn(Timer)): Task[Unit] {
+    let timer = Timer::periodic(ctx, interval);
+    let completer = TaskCompleter[Unit]::new(ctx);
+    let mut attempts = 0;
+
+    // While there is reasonable cause for parking like this
+    while maxAttempts == 0 || attempts < maxAttempts {
+        attempts = await timer.next(ctx);
+        work(timer);
+
+        if !timer.isActive() {
+            break;
+        }
+    }
+
+    // Dispose the timer
+    timer.stop();
+    timer.close();
+
+    // Now, complete the task
+    completer.complete();
+    return completer.task();
+}
+
+/// Schedule a repeating timer that calls the given closure every interval milliseconds. The closure may return a value to be ignored.
+/// The timer never stops unless the closure calls timer.stop().
+/// 
+/// @param ctx The context to use for scheduling the timer.
+/// @param interval The interval in milliseconds between ticks.
+/// @param work The closure to call on each tick. It receives the timer as an argument and may return a value to be ignored.
+/// 
+/// @return A task that completes when the timer stops, either after maxAttempts ticks or when the closure calls timer.stop().
+fn setInterval(ctx: Context, interval: int, work: fn(Timer)): Task[Unit] {
+    return setInterval(ctx, interval, 0, work);
+}
+
+/// Schedule a one-shot timer that calls the given closure after delay milliseconds. The closure may return a value to be ignored.
+/// @param ctx The context to use for scheduling the timer.
+/// @param delay The delay in milliseconds before the timer fires.
+/// @param work The closure to call when the timer fires. It receives the timer as an argument and may return a value to be ignored.
+/// @return A task that completes when the timer fires and the closure has been called.
+fn setTimeout[type U](ctx: Context, delay: int, work: fn(Timer) => U): Task[U] {
+    let timer = Timer::once(ctx, delay);
+    return timer.next(ctx).then(ctx, fn(tick: int): U {
+        return work(timer);
+    });
+}
+
+/// Schedule a one-shot timer that calls the given closure after delay milliseconds. The closure may return a value to be ignored.
+/// @param ctx The context to use for scheduling the timer.
+/// @param delay The delay in milliseconds before the timer fires.
+/// @param work The closure to call when the timer fires. It receives the timer as an argument and may return a value to be ignored.
+/// @return A task that completes when the timer fires and the closure has been called.
+fn setTimeout(ctx: Context, delay: int, work: fn(Timer)): Task[Unit] {
+    let timer = Timer::once(ctx, delay);
+    return timer.next(ctx).then(ctx, fn(tick: int): Unit {
+        work(timer);
+        return Unit::default();
+    });
+}
