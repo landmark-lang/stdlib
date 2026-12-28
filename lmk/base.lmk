@@ -117,3 +117,11 @@ base Comparable {
     #operator("==")
     public fn equals(this, other: Self): boolean;
 }
+
+/// A total order for keys. Comparisons must remain stable while stored.
+/// Equal keys occupy one entry even if their representations differ.
+base Ord {
+    /// Return a negative integer, zero or a positive integer when this
+    /// key sorts before, equals or follows the other key respectively.
+    public fn compare(this, other: Self): int;
+}

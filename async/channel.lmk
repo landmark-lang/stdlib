@@ -1,0 +1,122 @@
+import "std:lmk/core";
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/memory";
+import "std:async/sync";
+
+/// Bounded FIFO for cooperating tasks on one event loop. Copies share one
+/// ring. Waiting operations suspend only the caller. Ring updates never
+/// suspend or invoke callbacks. Use IntChannel for workers.
+class Channel[type T] {
+    exclusive state: Ref[ChannelState[T]];
+    exclusive readable: Condition;
+    exclusive writable: Condition;
+
+    /// Reserve capacity slots in ctx. Capacity must be positive. Payloads
+    /// must be copyable, and their backing arenas can live as long as ctx.
+    public fn new(ctx: Context, capacity: int): Self {
+        if capacity <= 0 {
+            raise(Error::new("Expected positive channel capacity", "EINVAL"));
+        }
+        let data = Array[Option[T]]::ofSize(ctx, capacity);
+        return Self {
+            state: copy(ctx, ChannelState[T] { data: data }),
+            readable: Condition::new(ctx),
+            writable: Condition::new(ctx)
+        };
+    }
+
+    /// Return the number of unread messages, including after closure.
+    public fn size(this): int {
+        return this.state.deref().unwrap().count;
+    }
+
+    /// Test whether senders have been permanently disabled.
+    public fn isClosed(this): boolean {
+        return this.state.deref().unwrap().closed;
+    }
+
+    /// Enqueue one message. Return false immediately if full or closed.
+    public fn trySend(this, value: T): boolean {
+        let mut ring = this.state.deref().unwrap();
+        if ring.closed || ring.count == ring.data.size() {
+            return false;
+        }
+        ring.data[ring.tail] = Some(value);
+        ring.tail = (ring.tail + 1) % ring.data.size();
+        ring.count += 1;
+        this.state.set(ring);
+        this.readable.notifyAll();
+        return true;
+    }
+
+    /// Dequeue the oldest message. None means the queue is currently empty.
+    public fn tryReceive(this): Option[T] {
+        let mut ring = this.state.deref().unwrap();
+        if ring.count == 0 {
+            return None;
+        }
+        let value = ring.data[ring.head];
+        let empty: Option[T] = None;
+        ring.data[ring.head] = empty;
+        ring.head = (ring.head + 1) % ring.data.size();
+        ring.count -= 1;
+        this.state.set(ring);
+        this.writable.notifyAll();
+        return value;
+    }
+
+    /// Wait for space. Return false if closed before the value was accepted.
+    public fn send(this, value: T): boolean {
+        let mut ticket = this.writable.generation();
+        while !this.trySend(value) {
+            if this.isClosed() {
+                return false;
+            }
+            this.writable.wait(ticket);
+            ticket = this.writable.generation();
+        }
+        return true;
+    }
+
+    /// Wait for the next message. Return None only when closed and drained.
+    public fn receive(this): Option[T] {
+        let mut ticket = this.readable.generation();
+        let mut value = this.tryReceive();
+        while value.isNone() {
+            if this.isClosed() {
+                return this.tryReceive();
+            }
+            this.readable.wait(ticket);
+            ticket = this.readable.generation();
+            value = this.tryReceive();
+        }
+        return value;
+    }
+
+    /// Reject subsequent sends, leaving pending messages available for draining.
+    public fn close(this) {
+        let mut ring = this.state.deref().unwrap();
+        if !ring.closed {
+            ring.closed = true;
+            this.state.set(ring);
+            this.readable.notifyAll();
+            this.writable.notifyAll();
+        }
+    }
+}
+
+/// Shared indices and storage for the task-local channel.
+internal class ChannelState[type T] {
+    /// Slots outside the live range contain None.
+    public data: Array[Option[T]];
+    /// Index of the oldest unread message.
+    public head: int;
+    /// Index of the next free slot when the ring has room.
+    public tail: int;
+    /// Number of pending messages.
+    public count: int;
+    /// Closing is permanent and idempotent.
+    public closed: boolean;
+}

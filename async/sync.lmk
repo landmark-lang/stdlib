@@ -1,0 +1,149 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/memory";
+import "std:lmk/result";
+
+/// Broadcast changes between cooperating tasks on the same event loop.
+/// Take a generation before checking shared state, wait on that generation
+/// if necessary, and recheck the state after every wakeup.
+final class Condition {
+    /// Create an event with no waiters. Copies refer to the same event.
+    #native("lm_condition_new")
+    public fn new(ctx: Context): Condition;
+
+    /// Return the current ticket. Compare tickets for equality only.
+    #native("lm_condition_generation")
+    public fn generation(this): int;
+
+    /// Park the current task until notified or cancelled. Return immediately
+    /// if a notification has already changed the ticket. No lock is released.
+    #native("lm_condition_wait")
+    public fn wait(this, observed: int);
+
+    /// Change the ticket and wake every parked task on this condition.
+    #native("lm_condition_notify_all")
+    public fn notifyAll(this);
+}
+
+/// Shared counters for the event-loop read-write lock. Updates never suspend.
+internal class RwLockState {
+    /// Number of active shared callbacks.
+    public readers: int;
+    /// Writers waiting for existing callbacks to finish.
+    public waiting: int;
+    /// True during an exclusive callback.
+    public writing: boolean;
+}
+
+/// A non-recursive lock for one event loop. Several readers may suspend
+/// concurrently. Queued writers prevent new readers from entering. Do not
+/// acquire this lock again from a callback, including for an upgrade.
+class RwLock {
+    exclusive state: Ref[RwLockState];
+    exclusive changed: Condition;
+
+    /// Allocate an unlocked state. Copies share the lock and its wait queue.
+    public fn new(ctx: Context): Self {
+        return Self { state: copy(ctx, RwLockState {}), changed: Condition::new(ctx) };
+    }
+
+    /// Reserve a reader slot if no writer has priority.
+    exclusive fn tryRead(this): boolean {
+        let mut state = this.state.deref().unwrap();
+        if state.writing || state.waiting != 0 {
+            return false;
+        }
+        state.readers += 1;
+        this.state.set(state);
+        return true;
+    }
+
+    /// Observe the ticket before the predicate, including across loop yields.
+    exclusive fn acquireRead(this) {
+        let mut ticket = this.changed.generation();
+        while !this.tryRead() {
+            this.changed.wait(ticket);
+            ticket = this.changed.generation();
+        }
+    }
+
+    /// Wake writers when the last shared callback finishes.
+    exclusive fn releaseRead(this) {
+        let mut state = this.state.deref().unwrap();
+        state.readers -= 1;
+        this.state.set(state);
+        if state.readers == 0 {
+            this.changed.notifyAll();
+        }
+    }
+
+    /// Reserve an exclusive slot if every previous callback has finished.
+    exclusive fn tryWrite(this): boolean {
+        let mut state = this.state.deref().unwrap();
+        if state.writing || state.readers != 0 {
+            return false;
+        }
+        state.writing = true;
+        this.state.set(state);
+        return true;
+    }
+
+    /// A cancelled writer must let waiting readers reevaluate their predicate.
+    exclusive fn endWait(this) {
+        let mut state = this.state.deref().unwrap();
+        state.waiting -= 1;
+        this.state.set(state);
+        if !state.writing && state.waiting == 0 {
+            this.changed.notifyAll();
+        }
+    }
+
+    /// Record writer priority across suspension and undo it on every exit.
+    exclusive fn acquireWrite(this) {
+        let mut state = this.state.deref().unwrap();
+        state.waiting += 1;
+        this.state.set(state);
+        defer this.endWait();
+        let mut ticket = this.changed.generation();
+        while !this.tryWrite() {
+            this.changed.wait(ticket);
+            ticket = this.changed.generation();
+        }
+    }
+
+    /// Release the exclusive slot and wake all contenders.
+    exclusive fn releaseWrite(this) {
+        let mut state = this.state.deref().unwrap();
+        state.writing = false;
+        this.state.set(state);
+        this.changed.notifyAll();
+    }
+
+    /// Run work with shared access. Release on return, error or cancellation.
+    public fn withRead[type T](this, work: fn() => T): T {
+        this.acquireRead();
+        defer this.releaseRead();
+        return work();
+    }
+
+    /// Run a shared callback with no result, retaining access across awaits.
+    public fn withRead(this, work: fn()) {
+        this.acquireRead();
+        defer this.releaseRead();
+        work();
+    }
+
+    /// Run work exclusively. Release on return, error or cancellation.
+    public fn withWrite[type T](this, work: fn() => T): T {
+        this.acquireWrite();
+        defer this.releaseWrite();
+        return work();
+    }
+
+    /// Run an exclusive callback with no result, retaining access across awaits.
+    public fn withWrite(this, work: fn()) {
+        this.acquireWrite();
+        defer this.releaseWrite();
+        work();
+    }
+}

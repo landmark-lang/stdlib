@@ -1,3 +1,4 @@
+import "std:lmk/base";
 import "std:lmk/core";
 import "std:lmk/integer";
 import "std:lmk/array";
@@ -7,173 +8,7 @@ import "std:lmk/result";
 import "std:lmk/string";
 import "std:collection/stream";
 
-/// A total order for keys. Comparisons must remain stable while stored.
-/// Equal keys occupy one entry even if their representations differ.
-base Ord {
-    /// Return a negative integer, zero or a positive integer when this
-    /// key sorts before, equals or follows the other key respectively.
-    public fn compare(this, other: Self): int;
-}
-
-impl Ord for int {
-    /// Return `-1`, `0` or `1` for a smaller, equal or larger integer, respectively.
-    public fn compare(this, other: Self): int {
-        if this < other {
-            return -1;
-        }
-        if this > other {
-            return 1;
-        }
-        return 0;
-    }
-}
-
-impl Ord for byte {
-    /// Return `-1`, `0` or `1` for a smaller, equal or larger integer, respectively.
-    public fn compare(this, other: Self): int {
-        if this < other {
-            return -1;
-        }
-        if this > other {
-            return 1;
-        }
-        return 0;
-    }
-}
-
-impl Ord for int16 {
-    /// Return `-1`, `0` or `1` for a smaller, equal or larger integer, respectively.
-    public fn compare(this, other: Self): int {
-        if this < other {
-            return -1;
-        }
-        if this > other {
-            return 1;
-        }
-        return 0;
-    }
-}
-
-impl Ord for int32 {
-    /// Return `-1`, `0` or `1` for a smaller, equal or larger integer, respectively.
-    public fn compare(this, other: Self): int {
-        if this < other {
-            return -1;
-        }
-        if this > other {
-            return 1;
-        }
-        return 0;
-    }
-}
-
-impl Ord for int64 {
-    /// Return `-1`, `0` or `1` for a smaller, equal or larger integer, respectively.
-    public fn compare(this, other: Self): int {
-        if this < other {
-            return -1;
-        }
-        if this > other {
-            return 1;
-        }
-        return 0;
-    }
-}
-
-impl Ord for int128 {
-    /// Return `-1`, `0` or `1` for a smaller, equal or larger integer, respectively.
-    public fn compare(this, other: Self): int {
-        if this < other {
-            return -1;
-        }
-        if this > other {
-            return 1;
-        }
-        return 0;
-    }
-}
-
-impl Ord for uint {
-    /// Return `-1`, `0` or `1` for a smaller, equal or larger integer, respectively.
-    public fn compare(this, other: Self): int {
-        if this < other {
-            return -1;
-        }
-        if this > other {
-            return 1;
-        }
-        return 0;
-    }
-}
-
-impl Ord for uint16 {
-    /// Return `-1`, `0` or `1` for a smaller, equal or larger integer, respectively.
-    public fn compare(this, other: Self): int {
-        if this < other {
-            return -1;
-        }
-        if this > other {
-            return 1;
-        }
-        return 0;
-    }
-}
-
-impl Ord for uint32 {
-    /// Return `-1`, `0` or `1` for a smaller, equal or larger integer, respectively.
-    public fn compare(this, other: Self): int {
-        if this < other {
-            return -1;
-        }
-        if this > other {
-            return 1;
-        }
-        return 0;
-    }
-}
-
-impl Ord for uint64 {
-    /// Return `-1`, `0` or `1` for a smaller, equal or larger integer, respectively.
-    public fn compare(this, other: Self): int {
-        if this < other {
-            return -1;
-        }
-        if this > other {
-            return 1;
-        }
-        return 0;
-    }
-}
-
-impl Ord for uint128 {
-    /// Return `-1`, `0` or `1` for a smaller, equal or larger integer, respectively.
-    public fn compare(this, other: Self): int {
-        if this < other {
-            return -1;
-        }
-        if this > other {
-            return 1;
-        }
-        return 0;
-    }
-}
-
-impl Ord for string {
-    /// Lexicographic UTF-8 byte order, with shorter prefixes first.
-    public fn compare(this, other: Self): int {
-        let a = this.byteLength();
-        let b = other.byteLength();
-        let mut i = 0;
-        while i < a && i < b {
-            let difference = (this.byteAt(i) as int) - (other.byteAt(i) as int);
-            if difference != 0 {
-                return difference;
-            }
-            i += 1;
-        }
-        return a - b;
-    }
-}
+import "std:lmk/compare";
 
 // The first child precedes every key. Each slot holds the branch on the
 // right of its key, so a shift always moves the corresponding child too.
@@ -262,6 +97,38 @@ internal class TreeState[type K == Ord, type V] {
     public root: Ref[TreeNode[K, V]];
     /// Head of the list of nodes available for reuse.
     public spare: Ref[TreeNode[K, V]];
+
+    // Use the tree's context for traversal. Every child belongs to that
+    // same context, so moving the cursor never needs a scratch arena.
+    /// Look up a key without changing the tree.
+    internal fn get(this, ctx: Context, key: K): Option[V] {
+        let mut ptr = this.root;
+        while !ptr.isNull() {
+            let node = ptr.deref().unwrap();
+            let i = TreeState[K, V]::locate(node, key);
+            if i < node.count && node.slots[i].key.compare(key) == 0 {
+                return Some(node.slots[i].value);
+            }
+            ptr = node.child(i);
+        }
+        return None;
+    }
+
+    /// Find the smallest stored key greater than or equal to `key`.
+    /// Visit only one path, keeping the best ancestor as a fallback.
+    internal fn lowerBound(this, ctx: Context, key: K): Option[K] {
+        let mut ptr = this.root;
+        let mut candidate: Option[K] = None;
+        while !ptr.isNull() {
+            let node = ptr.deref().unwrap();
+            let i = TreeState[K, V]::locate(node, key);
+            if i < node.count {
+                candidate = Some(node.slots[i].key);
+            }
+            ptr = node.child(i);
+        }
+        return candidate;
+    }
 
     /// Reuse a spare node when possible, otherwise allocate an empty node.
     public fn allocate(mut this): Ref[TreeNode[K, V]] {
@@ -385,6 +252,16 @@ internal class TreeState[type K == Ord, type V] {
         ptr.set(parent);
     }
 
+    /// Account for an erased entry and collapse a root that lost its last key.
+    public fn removed(mut this) {
+        this.count -= 1;
+        let root = this.root.deref().unwrap();
+        if root.count == 0 && !root.first.isNull() {
+            this.recycle(this.root);
+            this.root = root.first;
+        }
+    }
+
     /// Remove the largest entry of a subtree for use as a predecessor.
     public fn takeLast(mut this, ptr: Ref[TreeNode[K, V]]): TreeSlot[K, V] {
         let mut node = ptr.deref().unwrap();
@@ -441,37 +318,24 @@ class BTreeMap[type K == Ord, type V] {
 
     /// Return the number of distinct keys.
     public fn size(this): int {
+        // A zero-initialized owning wrapper has nothing to drain.
+        if this.state.isNull() {
+            return 0;
+        }
         return this.state.deref().unwrap().count;
     }
 
     /// Look up a key without changing the tree.
     public fn get(this, key: K): Option[V] {
-        let mut ptr = this.state.deref().unwrap().root;
-        while !ptr.isNull() {
-            let node = ptr.deref().unwrap();
-            let i = TreeState[K, V]::locate(node, key);
-            if i < node.count && node.slots[i].key.compare(key) == 0 {
-                return Some(node.slots[i].value);
-            }
-            ptr = node.child(i);
-        }
-        return None;
+        let tree = this.state.deref().unwrap();
+        return tree.get(tree.ctx, key);
     }
 
     /// Find the smallest stored key greater than or equal to `key`.
     /// Visit only one path, keeping the best ancestor as a fallback.
     public fn lowerBound(this, key: K): Option[K] {
-        let mut ptr = this.state.deref().unwrap().root;
-        let mut candidate: Option[K] = None;
-        while !ptr.isNull() {
-            let node = ptr.deref().unwrap();
-            let i = TreeState[K, V]::locate(node, key);
-            if i < node.count {
-                candidate = Some(node.slots[i].key);
-            }
-            ptr = node.child(i);
-        }
-        return candidate;
+        let tree = this.state.deref().unwrap();
+        return tree.lowerBound(tree.ctx, key);
     }
 
     /// Insert or replace a value and return its previous value, if any.
@@ -496,15 +360,24 @@ class BTreeMap[type K == Ord, type V] {
         let mut tree = this.state.deref().unwrap();
         let old = tree.erase(tree.root, key);
         if old.isSome() {
-            tree.count -= 1;
-            let root = tree.root.deref().unwrap();
-            if root.count == 0 && !root.first.isNull() {
-                tree.recycle(tree.root);
-                tree.root = root.first;
-            }
+            tree.removed();
             this.state.set(tree);
         }
         return old;
+    }
+
+    /// Detach the greatest value without comparing keys. The owning
+    /// wrapper uses this for cleanup even when a key method can raise.
+    internal fn takeLast(mut this): Option[V] {
+        let mut tree = this.state.deref().unwrap();
+        if tree.count == 0 {
+            return None;
+        }
+        let root = tree.root;
+        let item = tree.takeLast(root);
+        tree.removed();
+        this.state.set(tree);
+        return Some(item.value);
     }
 
     /// Snapshot the keys in ascending order. Later mutations leave this iterator unchanged.
@@ -553,5 +426,76 @@ class BTreeSet[type K == Ord] {
     /// Snapshot the keys in ascending order.
     public fn stream(this, ctx: Context): LazyIterator[K] {
         return this.items.keys(ctx);
+    }
+}
+
+/// A BTreeMap with copyable keys and sole ownership of the stored boxes.
+/// Access to a live box requires removing it. Moving this collection
+/// transfers responsibility for destroying all remaining values.
+class OwnedBTreeMap[type K == Ord, type V != ReferenceType] {
+    exclusive items: BTreeMap[K, Ref[V]];
+    exclusive ctx: Context;
+
+    /// Allocate the map and place incoming boxes in ctx.
+    public fn new(ctx: Context): Self {
+        return Self { items: BTreeMap[K, Ref[V]]::new(ctx), ctx: ctx };
+    }
+
+    /// Count the boxes still owned by the map.
+    public fn size(this): int {
+        return this.items.size();
+    }
+
+    /// Check membership without exposing an alias to the stored resource.
+    public fn contains(this, key: K): boolean {
+        return this.items.get(key).isSome();
+    }
+
+    /// Consume a live, unlocked box and invalidate all previous aliases.
+    /// A replacement transfers the previous box to the caller. If a key
+    /// operation raises before insertion, release the incoming box.
+    public fn insert(mut this, key: K, value: Ref[V]): Option[Ref[V]] {
+        let mut pending = move(this.ctx, value);
+        defer delete(pending);
+        let old = this.items.insert(key, pending);
+        let empty: Ref[V];
+        pending = empty;
+        return old;
+    }
+
+    /// Transfer a matching box to the caller. A missing key yields None.
+    public fn remove(mut this, key: K): Option[Ref[V]] {
+        return this.items.remove(key);
+    }
+
+    /// Snapshot the keys in ctx without duplicating any owned value.
+    public fn keys(this, ctx: Context): LazyIterator[K] {
+        return this.items.keys(ctx);
+    }
+
+    /// Return the first key at or above the requested lower bound.
+    public fn lowerBound(this, key: K): Option[K] {
+        return this.items.lowerBound(key);
+    }
+
+    /// Destroy all remaining boxes, keeping storage available for reuse.
+    public fn clear(mut this) {
+        this.drain();
+    }
+
+    /// Detach each entry before invoking its destructor. The local handle
+    /// shares the underlying table and the owning wrapper never escapes.
+    exclusive fn drain(this) {
+        let mut entries = this.items;
+        while entries.size() > 0 {
+            delete(entries.takeLast().unwrap());
+        }
+    }
+}
+
+impl Droppable for OwnedBTreeMap {
+    /// Release all entries that were neither removed nor replaced.
+    internal fn drop(this) {
+        this.drain();
     }
 }

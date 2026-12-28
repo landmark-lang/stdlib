@@ -1,0 +1,184 @@
+import "std:lmk/core";
+import "std:lmk/integer";
+import "std:lmk/float";
+import "std:lmk/string";
+import "std:lmk/context";
+import "std:lmk/result";
+
+/// Diagnostic representation of a value. Implementations should escape
+/// embedded control characters and omit secrets. Display still uses Into[string].
+base Debug {
+    /// Return a diagnostic string in the supplied lifetime.
+    public fn debug(this, ctx: Context): string;
+}
+
+impl Debug for string {
+    /// Quote UTF-8 with visible ASCII controls, quotes and backslashes.
+    /// Malformed bytes use hexadecimal escapes so diagnostics retain the input.
+    public fn debug(this, ctx: Context): string {
+        let mut output = StringBuilder::create(__local);
+        let digits = "0123456789abcdef";
+        let valid = this.isValidUtf8();
+        output.addCode(34);
+        let mut start = 0;
+        let mut i = 0;
+        while i < this.byteLength() {
+            let b = this.byteAt(i) as int;
+            if b < 32 || b == 127 || b == 34 || b == 92 || (!valid && b >= 128) {
+                if start < i {
+                    output.add(this.copyBytes(__local, start, i));
+                }
+                output.addCode(92);
+                if b == 34 || b == 92 {
+                    output.addCode(b);
+                } else if b == 10 {
+                    output.add("n");
+                } else if b == 13 {
+                    output.add("r");
+                } else if b == 9 {
+                    output.add("t");
+                } else {
+                    if b >= 128 {
+                        output.add("x");
+                    } else {
+                        output.add("u00");
+                    }
+                    output.addCode(digits.byteAt(b >> 4) as int);
+                    output.addCode(digits.byteAt(b & 15) as int);
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        if start < i {
+            output.add(this.copyBytes(__local, start, i));
+        }
+        output.addCode(34);
+        return output.finish(ctx);
+    }
+}
+
+impl Debug for boolean {
+    /// Use the standard boolean spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for byte {
+    /// Use the standard byte spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for int {
+    /// Use the standard int spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for int16 {
+    /// Use the standard int16 spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for int32 {
+    /// Use the standard int32 spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for int64 {
+    /// Use the standard int64 spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for int128 {
+    /// Use the standard int128 spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for uint {
+    /// Use the standard uint spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for uint16 {
+    /// Use the standard uint16 spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for uint32 {
+    /// Use the standard uint32 spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for uint64 {
+    /// Use the standard uint64 spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for uint128 {
+    /// Use the standard uint128 spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for float32 {
+    /// Use the standard float32 spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Debug for float64 {
+    /// Use the standard float64 spelling without quotes.
+    public fn debug(this, ctx: Context): string {
+        return this as string;
+    }
+}
+
+impl Option {
+    /// Show the variant and the payload's Debug representation when present.
+    public fn debug(this, ctx: Context): string {
+        return match this {
+            Some(item) => "Some({0})".format(ctx, [item.debug(__local)]),
+            None => "None",
+        };
+    }
+}
+
+impl Result {
+    /// Show a successful Debug payload or an escaped error code and message.
+    /// The full stack trace remains available from the original error.
+    public fn debug(this, ctx: Context): string {
+        return match this {
+            Okay(item) => "Okay({0})".format(ctx, [item.debug(__local)]),
+            Err(problem) => "Err({0}, {1})".format(
+                ctx,
+                [
+                    problem.code().debug(__local),
+                    problem.message().debug(__local)
+                ]
+            ),
+        };
+    }
+}

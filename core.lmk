@@ -1,0 +1,15 @@
+// The core prelude is independent of the event loop and the operating
+// system. Arena-backed operations still require a live Landmark context.
+import "std:lmk/core";
+import "std:lmk/base";
+import "std:lmk/integer";
+import "std:lmk/float";
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:lmk/string";
+import "std:lmk/result";
+import "std:lmk/memory";
+import "std:lmk/iterable";
+import "std:lmk/collection";
+import "std:lmk/ext/string";
+import "std:lmk/compare";

@@ -6,48 +6,26 @@ import "std:lmk/memory";
 import "std:lmk/string";
 import "std:lmk/result";
 import "std:collection/stream";
-import "std:crypto/digest";
 import "std:crypto/random";
 
-/// Equal keys must have identical bytes. Keep the per-table seed private
-/// and the encoding stable for as long as a key is stored.
-base HashKey {
-    /// Encode this key in `ctx`. Equal keys must always produce identical bytes.
-    public fn hashBytes(this, ctx: Context): Array[byte];
+import "std:lmk/compare";
 
-    /// Test key equality when resolving collisions. Use a stable equivalence relation.
-    public fn keyEquals(this, other: Self): boolean;
+/// Hash the eight little-endian bytes specified by HashKey for int.
+#native("lm_bucket_int")
+internal fn bucketCode(seed: Array[byte], key: int): int;
+
+/// Hash the exact string bytes, including embedded zeroes.
+#native("lm_bucket_string")
+internal fn bucketCode(seed: Array[byte], key: string): int;
+
+/// Use a custom key encoding only until the provider returns.
+internal fn bucketCode[type K == HashKey](seed: Array[byte], key: K): int {
+    return bucketBytes(seed, key.hashBytes(__local));
 }
 
-impl HashKey for string {
-    /// Compare string keys byte for byte.
-    public fn keyEquals(this, other: Self): boolean {
-        return this == other;
-    }
-
-    /// Copy the raw UTF-8 bytes into `ctx` without normalization or a terminator.
-    public fn hashBytes(this, ctx: Context): Array[byte] {
-        return this.bytes(ctx);
-    }
-}
-
-impl HashKey for int {
-    /// Test whether two integer keys have the same numeric value.
-    public fn keyEquals(this, other: Self): boolean {
-        return this == other;
-    }
-
-    /// Encode the integer as eight bytes in little-endian order.
-    public fn hashBytes(this, ctx: Context): Array[byte] {
-        let mut data = Array[byte]::ofSize(ctx, 8);
-        let mut i = 0;
-        while i < 8 {
-            data[i] = ((this >> (i * 8)) & 255) as byte;
-            i += 1;
-        }
-        return data;
-    }
-}
+/// Reduce a custom byte encoding through the same provider as built-in keys.
+#native("lm_bucket_bytes")
+internal fn bucketBytes(seed: Array[byte], data: Array[byte]): int;
 
 /// One key-value pair in a bucket chain, or a reusable empty slot.
 internal class HashSlot[type K, type V] {
@@ -114,21 +92,18 @@ class HashMap[type K == HashKey, type V] {
         return Self { table: copy(ctx, table) };
     }
 
-    /// Compute a nonnegative bucket hash from the first seven digest bytes.
+    /// Concrete overloads borrow built-in keys. Custom encodings use
+    /// a short-lived arena and the same seven-byte bucket selection.
     exclusive fn hash(this, key: K): int {
-        let bytes = key.hashBytes(__local);
-        let digest = hmacSha256(__local, this.table.deref().unwrap().seed, bytes);
-        let mut code = 0;
-        let mut i = 0;
-        while i < 7 {
-            code = (code << 8) | (digest[i] as int);
-            i += 1;
-        }
-        return code;
+        return bucketCode(this.table.deref().unwrap().seed, key);
     }
 
     /// Return the number of distinct keys currently stored.
     public fn size(this): int {
+        // A zero-initialized owning wrapper has nothing to drain.
+        if this.table.isNull() {
+            return 0;
+        }
         return this.table.deref().unwrap().count;
     }
 
@@ -209,6 +184,23 @@ class HashMap[type K == HashKey, type V] {
         return None;
     }
 
+    /// Remove one value without hashing a key. The owning wrapper visits
+    /// each bucket once, even when several keys share a collision chain.
+    internal fn takeBucket(mut this, bucket: int): Option[V] {
+        let mut data = this.table.deref().unwrap();
+        if bucket >= data.buckets.size() || data.buckets[bucket] == 0 {
+            return None;
+        }
+        let link = data.buckets[bucket];
+        let slot = data.slots[link - 1];
+        data.buckets[bucket] = slot.link;
+        data.slots[link - 1] = HashSlot[K, V] { link: data.free };
+        data.free = link;
+        data.count -= 1;
+        this.table.set(data);
+        return Some(slot.value);
+    }
+
     /// Snapshot the current keys into `ctx` in unspecified order. Later edits leave the snapshot
     /// unchanged.
     public fn keys(this, ctx: Context): LazyIterator[K] {
@@ -262,5 +254,77 @@ class HashSet[type K == HashKey] {
     /// Snapshot the members into `ctx` in unspecified order.
     public fn stream(this, ctx: Context): LazyIterator[K] {
         return this.items.keys(ctx);
+    }
+}
+
+/// A HashMap with copyable keys and sole ownership of the stored boxes.
+/// Access to a live box requires removing it. Moving this collection
+/// transfers responsibility for destroying all remaining values.
+class OwnedHashMap[type K == HashKey, type V != ReferenceType] {
+    exclusive items: HashMap[K, Ref[V]];
+    exclusive ctx: Context;
+
+    /// Allocate the map and place incoming boxes in ctx.
+    public fn new(ctx: Context): Self {
+        return Self { items: HashMap[K, Ref[V]]::new(ctx), ctx: ctx };
+    }
+
+    /// Count the boxes still owned by the map.
+    public fn size(this): int {
+        return this.items.size();
+    }
+
+    /// Check membership without exposing an alias to the stored resource.
+    public fn contains(this, key: K): boolean {
+        return this.items.get(key).isSome();
+    }
+
+    /// Consume a live, unlocked box and invalidate all previous aliases.
+    /// A replacement transfers the previous box to the caller. If a key
+    /// operation raises before insertion, release the incoming box.
+    public fn insert(mut this, key: K, value: Ref[V]): Option[Ref[V]] {
+        let mut pending = move(this.ctx, value);
+        defer delete(pending);
+        let old = this.items.insert(key, pending);
+        let empty: Ref[V];
+        pending = empty;
+        return old;
+    }
+
+    /// Transfer a matching box to the caller. A missing key yields None.
+    public fn remove(mut this, key: K): Option[Ref[V]] {
+        return this.items.remove(key);
+    }
+
+    /// Snapshot the keys in ctx without duplicating any owned value.
+    public fn keys(this, ctx: Context): LazyIterator[K] {
+        return this.items.keys(ctx);
+    }
+
+    /// Destroy all remaining boxes, keeping storage available for reuse.
+    public fn clear(mut this) {
+        this.drain();
+    }
+
+    /// Detach each entry before invoking its destructor. The local handle
+    /// shares the underlying table and the owning wrapper never escapes.
+    exclusive fn drain(this) {
+        let mut entries = this.items;
+        let mut bucket = 0;
+        while entries.size() > 0 {
+            let item = entries.takeBucket(bucket);
+            if item.isSome() {
+                delete(item.unwrap());
+            } else {
+                bucket += 1;
+            }
+        }
+    }
+}
+
+impl Droppable for OwnedHashMap {
+    /// Release all entries that were neither removed nor replaced.
+    internal fn drop(this) {
+        this.drain();
     }
 }

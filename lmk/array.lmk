@@ -3,6 +3,7 @@ import "std:lmk/core";
 import "std:lmk/base";
 
 /// A fixed-length sequence with zero-based indexing. Copies share the underlying storage.
+/// Elements must be copyable. Use OwnedDeque for boxes that require unique destruction.
 class Array[type T] {
     /// Allocate a fixed-size array of zero-initialized elements.
     /// @param ctx Lifetime of the backing storage.

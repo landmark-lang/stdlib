@@ -1,0 +1,178 @@
+import "std:io/io";
+import "std:async/task";
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:lmk/string";
+import "std:lmk/memory";
+import "std:lmk/result";
+
+/// One shared cursor over a fixed allocation. No task handle or temporary
+/// read result is kept in the buffer's long-lived arena.
+internal class ByteBuffer {
+    /// Fixed-capacity storage shared by copies of the handle.
+    public data: Array[byte];
+    /// First unread or unacknowledged byte.
+    public start: int;
+    /// Exclusive end of the active range.
+    public end: int;
+    /// True while the sink may have written bytes without reporting progress.
+    public uncertain: boolean;
+
+    /// Allocate a positive capacity accepted by the native stream API.
+    internal fn create(ctx: Context, capacity: int): Ref[Self] {
+        if capacity < 1 || capacity > 2147483647 {
+            raise(Error::new("Invalid buffer capacity", "EINVAL"));
+        }
+        return copy(ctx, Self { data: Array[byte]::ofSize(ctx, capacity) });
+    }
+
+    /// Copy arbitrary bytes, including a partial UTF-8 sequence, into ctx.
+    #native("lm_string_bytes")
+    exclusive fn raw(ctx: Context, data: Array[byte]): string;
+
+    /// Snapshot an active prefix without converting any code points.
+    internal fn prefix(this, ctx: Context, count: int): string {
+        if this.start == 0 && count == this.data.size() {
+            return ByteBuffer::raw(ctx, this.data);
+        }
+        let mut part = Array[byte]::ofSize(__local, count);
+        let mut i = 0;
+        while i < count {
+            part[i] = this.data[this.start + i];
+            i += 1;
+        }
+        return ByteBuffer::raw(ctx, part);
+    }
+
+    /// Reject overlapping calls on any alias before the first suspension.
+    internal fn enter(busy: Ref[boolean]) {
+        if busy.deref().unwrap() {
+            raise(Error::new("Buffer operation in progress", "EBUSY"));
+        }
+        busy.set(true);
+    }
+}
+
+/// Buffered sequential reads over a shared handle. Copies share the unread
+/// prefix. Operations await the source only when the buffer is empty.
+class BufReader[type R == Reader] {
+    exclusive source: R;
+    exclusive buffer: Ref[ByteBuffer];
+    exclusive busy: Ref[boolean];
+
+    /// Borrow the source. The caller remains responsible for closing it.
+    public fn new(ctx: Context, source: R, capacity: int): Self {
+        return Self {
+            source: source,
+            buffer: ByteBuffer::create(ctx, capacity),
+            busy: copy(ctx, false)
+        };
+    }
+
+    /// Read up to count bytes into ctx. A short result is allowed. An empty
+    /// result indicates EOF. This method may suspend the current task.
+    public fn read(this, ctx: Context, count: int): string {
+        if count < 1 {
+            raise(Error::new("Expected a positive byte count", "EINVAL"));
+        }
+        ByteBuffer::enter(this.busy);
+        defer this.busy.set(false);
+        let mut state = this.buffer.deref().unwrap();
+        if state.start == state.end {
+            let chunk = await this.source.read(__local, state.data.size());
+            if chunk.byteLength() > state.data.size() {
+                raise(Error::new("Reader exceeded capacity", "EIO"));
+            }
+            state.start = 0;
+            state.end = chunk.byteLength();
+            let mut i = 0;
+            while i < state.end {
+                state.data[i] = chunk.byteAt(i);
+                i += 1;
+            }
+        }
+        let mut size = state.end - state.start;
+        if size > count {
+            size = count;
+        }
+        let result = state.prefix(ctx, size);
+        state.start += size;
+        this.buffer.set(state);
+        return result;
+    }
+}
+
+/// Buffered byte sink. Copies share pending writes. Flush explicitly before
+/// closing the underlying handle. A failed or cancelled write can have
+/// unknown external effects, so it must never be replayed automatically.
+class BufWriter[type W == Writer] {
+    exclusive sink: W;
+    exclusive buffer: Ref[ByteBuffer];
+    exclusive busy: Ref[boolean];
+
+    /// Allocate a fixed buffer. The caller retains responsibility for the sink.
+    public fn new(ctx: Context, sink: W, capacity: int): Self {
+        return Self {
+            sink: sink,
+            buffer: ByteBuffer::create(ctx, capacity),
+            busy: copy(ctx, false)
+        };
+    }
+
+    /// Submit the unacknowledged suffix until every byte has been accepted.
+    /// Mark it uncertain before suspension and clear that flag only on success.
+    exclusive fn drain(this) {
+        let mut state = this.buffer.deref().unwrap();
+        if state.uncertain {
+            raise(Error::new("Previous write has unknown progress", "EIO"));
+        }
+        while state.start < state.end {
+            lifetime attempt;
+            let bytes = state.prefix(attempt, state.end - state.start);
+            state.uncertain = true;
+            this.buffer.set(state);
+            let n = await this.sink.write(attempt, bytes);
+            if n <= 0 || n > bytes.byteLength() {
+                raise(Error::new("Invalid write progress", "EIO"));
+            }
+            state.start += n;
+            state.uncertain = false;
+            this.buffer.set(state);
+        }
+        state.start = 0;
+        state.end = 0;
+        this.buffer.set(state);
+    }
+
+    /// Accept all bytes or propagate an error. A full buffer can suspend
+    /// the current task. Discard this writer after a failed operation.
+    public fn write(this, data: string): int {
+        ByteBuffer::enter(this.busy);
+        defer this.busy.set(false);
+        let mut state = this.buffer.deref().unwrap();
+        if state.uncertain {
+            raise(Error::new("Previous write has unknown progress", "EIO"));
+        }
+        let mut i = 0;
+        while i < data.byteLength() {
+            if state.end == state.data.size() {
+                this.buffer.set(state);
+                this.drain();
+                state = this.buffer.deref().unwrap();
+            }
+            state.data[state.end] = data.byteAt(i);
+            state.end += 1;
+            i += 1;
+        }
+        this.buffer.set(state);
+        return i;
+    }
+
+    /// Await all pending bytes. For durable files, call File.sync separately.
+    public fn flush(this) {
+        ByteBuffer::enter(this.busy);
+        defer this.busy.set(false);
+        this.drain();
+    }
+}

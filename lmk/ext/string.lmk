@@ -22,7 +22,7 @@ impl string {
         if index < 0 {
             return None;
         }
-        let mut input = this.cursor(__local);
+        let mut input = this.cursor();
         let mut i = 0;
         while i < index {
             if input.read() < 0 {
@@ -35,7 +35,7 @@ impl string {
 }
 
 impl Iterable[int] for string {
-    /// The bidirectional iterator needs a snapshot. Use cursor(ctx) or
+    /// The bidirectional iterator needs a snapshot. Use cursor() or
     /// forEach for a forward-only stream without a code point array.
     public fn iter(this): Iterator[int, string] {
         return Iterator[int, string]::from(this.codePoints(__object));
@@ -43,13 +43,13 @@ impl Iterable[int] for string {
 
     /// Return the first Unicode scalar, or `None` for empty text.
     public fn first(this): Option[int] {
-        let mut input = this.cursor(__local);
+        let mut input = this.cursor();
         return input.next();
     }
 
     /// Scan to the last Unicode scalar. Empty text yields `None`.
     public fn last(this): Option[int] {
-        let mut input = this.cursor(__local);
+        let mut input = this.cursor();
         let mut item = input.next();
         while item.isSome() {
             let next = input.next();
@@ -61,7 +61,7 @@ impl Iterable[int] for string {
         return None;
     }
 
-    /// Read the first scalar without advancing. Use `cursor(ctx).next()` for repeated reads.
+    /// Read the first scalar without advancing. Use `cursor().next()` for repeated reads.
     public fn next(this): Option[int] {
         return this.first();
     }
@@ -73,7 +73,7 @@ impl Iterable[int] for string {
 
     /// Call `predicate` once per decoded Unicode scalar, in order.
     public fn forEach(this, predicate: fn(int)) {
-        let mut input = this.cursor(__local);
+        let mut input = this.cursor();
         let mut item = input.next();
         while item.isSome() {
             predicate(item.unwrap());
@@ -101,4 +101,77 @@ impl string {
     /// Copy an array already checked by `fromUtf8` into a string in `ctx`.
     #native("lm_string_bytes")
     exclusive fn validatedBytes(ctx: Context, bytes: Array[byte]): string;
+}
+
+/// A validated UTF-8 range. The string field retains its backing arena.
+/// The zero value is an empty view. All positions are relative byte offsets.
+class StringView {
+    exclusive source: string;
+    exclusive start: int;
+    exclusive count: int;
+
+    /// Validate once and borrow the complete input. Malformed text returns None.
+    public fn from(text: string): Option[Self] {
+        if !text.isValidUtf8() {
+            return None;
+        }
+        return Some(Self { source: text, count: text.byteLength() });
+    }
+
+    /// Return the byte count without walking the characters.
+    public fn byteLength(this): int {
+        return this.count;
+    }
+
+    /// Return one byte by relative position. Reading outside the view traps.
+    public fn byteAt(this, index: int): byte {
+        if index < 0 || index >= this.count {
+            panic("String view index out of bounds");
+        }
+        return this.source.byteAt(this.start + index);
+    }
+
+    /// Check bounds and reject positions inside a UTF-8 sequence.
+    public fn isBoundary(this, index: int): boolean {
+        if index < 0 || index > this.count {
+            return false;
+        }
+        return index == this.count || ((this.byteAt(index) as int) & 192) != 128;
+    }
+
+    /// Borrow [start, end) in constant time. Both endpoints must be scalar boundaries.
+    public fn slice(this, start: int, end: int): Option[Self] {
+        if start > end || !this.isBoundary(start) || !this.isBoundary(end) {
+            return None;
+        }
+        return Some(Self { source: this.source, start: this.start + start, count: end - start });
+    }
+
+    /// Decode just this view without copying its bytes.
+    public fn cursor(this): Utf8Cursor {
+        return Utf8Cursor::borrow(this.source, this.start, this.start + this.count);
+    }
+
+    /// Count Unicode scalars in this range.
+    public fn length(this): int {
+        let mut input = this.cursor();
+        let mut count = 0;
+        while input.read() >= 0 {
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Copy the selected UTF-8 bytes into a new string in ctx.
+    public fn toString(this, ctx: Context): string {
+        return this.source.copyBytes(ctx, this.start, this.start + this.count);
+    }
+}
+
+impl string {
+    /// Validate the text and borrow its full range. Use slice on the result
+    /// to obtain further ranges without repeating validation.
+    public fn view(this): Option[StringView] {
+        return StringView::from(this);
+    }
 }

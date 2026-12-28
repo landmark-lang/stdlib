@@ -3,11 +3,14 @@ import "std:lmk/base";
 import "std:lmk/core";
 import "std:lmk/array";
 
-/// Forward-only UTF-8 decoder over a byte array. Advancing the cursor leaves the
+/// Forward-only UTF-8 decoder over borrowed bytes or text. Advancing the cursor leaves the
 /// bytes intact and requires no intermediate array of decoded integers.
 class Utf8Cursor {
     exclusive data: Array[byte];
+    exclusive text: string;
     exclusive offset: int;
+    exclusive limit: int;
+    exclusive borrowedText: boolean;
     exclusive malformed: boolean;
 
     /// Distinguish a decoding error from a genuine U+FFFD in the input.
@@ -17,16 +20,33 @@ class Utf8Cursor {
 
     /// Start decoding at byte zero of the supplied array. The cursor shares its storage.
     public fn from(data: Array[byte]): Self {
-        return Self { data: data, offset: 0 };
+        return Self { data: data, limit: data.size() };
+    }
+
+    /// Decode the given byte range without copying. A split sequence is
+    /// malformed and never consumes bytes beyond the supplied range.
+    public fn borrow(text: string, start: int, end: int): Self {
+        if start < 0 || end < start || end > text.byteLength() {
+            panic("Invalid UTF-8 cursor bounds");
+        }
+        return Self { text: text, offset: start, limit: end, borrowedText: true };
+    }
+
+    /// Read the current byte from the selected backing storage.
+    exclusive fn current(this): int {
+        if this.borrowedText {
+            return this.text.byteAt(this.offset) as int;
+        }
+        return this.data[this.offset] as int;
     }
 
     /// Decode one Unicode scalar or return -1 at EOF. A malformed prefix produces U+FFFD and
     /// leaves the first unrelated byte for the next call, even at EOF.
     public fn read(mut this): int {
-        if this.offset >= this.data.size() {
+        if this.offset >= this.limit {
             return -1;
         }
-        let lead = this.data[this.offset] as int;
+        let lead = this.current();
         this.offset += 1;
         if lead < 128 {
             return lead;
@@ -61,11 +81,11 @@ class Utf8Cursor {
         }
 
         while remaining > 0 {
-            if this.offset >= this.data.size() {
+            if this.offset >= this.limit {
                 this.malformed = true;
                 return 65533;
             }
-            let trail = this.data[this.offset] as int;
+            let trail = this.current();
             if trail < low || trail > high {
                 this.malformed = true;
                 return 65533;
@@ -159,11 +179,6 @@ impl string {
     #native("lm_remove")
     public fn removeAll(this, ctx: Context, pattern: string): string;
 
-    /// Compare exact bytes, including embedded zeroes, without Unicode normalization.
-    #operator("==")
-    #intrinsic("equal")
-    public fn equals(this, other: string): boolean;
-
     /// Return the byte count in constant time. Use `length()` to count Unicode scalars.
     #native("lm_byte_length")
     public fn byteLength(this): int;
@@ -174,7 +189,7 @@ impl string {
 
     /// Return `true` if the entire input decodes without malformed UTF-8 sequences.
     public fn isValidUtf8(this): boolean {
-        let mut input = this.cursor(__local);
+        let mut input = this.cursor();
         while input.read() >= 0 {
             if input.hasErrors() {
                 return false;
@@ -188,6 +203,22 @@ impl string {
         return this == "";
     }
 
+    /// Borrow the current string bytes for a forward-only scan. Reassigning
+    /// or appending to the source leaves this cursor on its original text.
+    public fn cursor(this): Utf8Cursor {
+        return Utf8Cursor::borrow(this, 0, this.byteLength());
+    }
+
+    /// Copy exactly [start, end) into ctx. This byte operation can split
+    /// UTF-8 sequences. Use view() for checked text boundaries.
+    public fn copyBytes(this, ctx: Context, start: int, end: int): string {
+        return string::rangeBytes(ctx, this, start, end);
+    }
+
+    /// Use the runtime's checked range copy after selecting the destination arena.
+    #native("lm_text_range")
+    exclusive fn rangeBytes(ctx: Context, data: string, start: int, end: int): string;
+
     /// Copy the bytes into `ctx` and return a forward-only decoder positioned at the start.
     public fn cursor(this, ctx: Context): Utf8Cursor {
         return Utf8Cursor::from(this.bytes(ctx));
@@ -195,7 +226,7 @@ impl string {
 
     /// Count Unicode scalar values, not UTF-8 bytes or grapheme clusters.
     public fn length(this): int {
-        let mut input = this.cursor(__local);
+        let mut input = this.cursor();
         let mut count = 0;
         while input.read() >= 0 {
             count += 1;
@@ -205,14 +236,9 @@ impl string {
 
     /// Decode the text into an array of Unicode scalar values in `ctx`.
     public fn codePoints(this, ctx: Context): Array[int] {
-        let raw = this.bytes(__local);
-        let mut input = Utf8Cursor::from(raw);
-        let mut count = 0;
-        while input.read() >= 0 {
-            count += 1;
-        }
+        let count = this.length();
         let mut result = Array[int]::ofSize(ctx, count);
-        input = Utf8Cursor::from(raw);
+        let mut input = this.cursor();
         let mut i = 0;
         while i < count {
             result[i] = input.read();
@@ -223,17 +249,16 @@ impl string {
 
     /// Call `predicate` once per raw byte in storage order, including embedded zeroes.
     public fn forEachByte(this, predicate: fn(byte)) {
-        let raw = this.bytes(__local);
         let mut i = 0;
-        while i < raw.size() {
-            predicate(raw[i]);
+        while i < this.byteLength() {
+            predicate(this.byteAt(i));
             i += 1;
         }
     }
 
     /// Repair the receiver in place, replacing malformed UTF-8 prefixes with U+FFFD.
     public fn correct(mut this) {
-        let mut input = this.cursor(__local);
+        let mut input = this.cursor();
         let mut output = StringBuilder::create(__local);
         let mut item = input.read();
         while item >= 0 {
@@ -299,7 +324,7 @@ impl string {
     /// @param start First scalar index to include. Negative values start at zero.
     /// @param end Exclusive upper bound. An empty or reversed range yields `""`.
     public fn slice(this, ctx: Context, start: int, end: int): string {
-        let mut input = this.cursor(__local);
+        let mut input = this.cursor();
         let mut output = StringBuilder::create(__local);
         let mut i = 0;
         while i < end {
@@ -457,5 +482,38 @@ impl string {
             output.addCode(code);
         }
         return output.finish(ctx);
+    }
+}
+
+impl Ord for string {
+    /// Lexicographic UTF-8 byte order, with shorter prefixes first.
+    public fn compare(this, other: Self): int {
+        let a = this.byteLength();
+        let b = other.byteLength();
+        let mut i = 0;
+        while i < a && i < b {
+            let difference = (this.byteAt(i) as int) - (other.byteAt(i) as int);
+            if difference != 0 {
+                return difference;
+            }
+            i += 1;
+        }
+        return a - b;
+    }
+}
+
+impl Comparable for string {
+    /// Compare exact bytes, including embedded zeroes, without Unicode normalization.
+    #intrinsic("equal")
+    public fn equals(this, other: string): boolean;
+
+    /// Compare two strings by unsigned UTF-8 bytes, with shorter prefixes first.
+    public fn lesser(this, other: Self): boolean {
+        return this.compare(other) < 0;
+    }
+
+    /// Test whether this string follows another in UTF-8 byte order.
+    public fn greater(this, other: Self): boolean {
+        return this.compare(other) > 0;
     }
 }

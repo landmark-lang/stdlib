@@ -1,0 +1,57 @@
+import "std:collection/dictionary";
+import "std:collection/ordered";
+import "std:collection/deque";
+import "std:lmk/base";
+import "std:lmk/core";
+import "std:lmk/memory";
+import "std:lmk/result";
+import "std:lmk/context";
+
+/// A double-ended queue of uniquely owned boxes. Insertion invalidates
+/// the caller's handle and its aliases. Removal transfers a live box to
+/// the caller. Dropping the queue releases its remaining items in order.
+class OwnedDeque[type T != ReferenceType] {
+    exclusive items: VecDeque[Ref[T]];
+
+    /// Count live boxes still owned by the queue.
+    public fn size(this): int {
+        return this.items.size();
+    }
+
+    /// Move an unlocked owned box to the front. Empty or borrowed handles trap.
+    public fn pushFront(mut this, item: Ref[T]) {
+        this.items.pushFront(move(__object, item));
+    }
+
+    /// Move an unlocked owned box to the back. Empty or borrowed handles trap.
+    public fn pushBack(mut this, item: Ref[T]) {
+        this.items.pushBack(move(__object, item));
+    }
+
+    /// Transfer the first box to the caller, who must delete it or move it again.
+    public fn popFront(mut this): Option[Ref[T]] {
+        return this.items.popFront();
+    }
+
+    /// Transfer the last box to the caller, who must delete it or move it again.
+    public fn popBack(mut this): Option[Ref[T]] {
+        return this.items.popBack();
+    }
+
+    /// Destroy all remaining boxes from front to back. Keep capacity for reuse.
+    public fn clear(mut this) {
+        while this.items.size() > 0 {
+            delete(this.items.popFront().unwrap());
+        }
+    }
+}
+
+impl Droppable for OwnedDeque {
+    /// Drain a local cursor over the ring so cleanup needs no mutable receiver.
+    internal fn drop(this) {
+        let mut rest = this.items;
+        while rest.size() > 0 {
+            delete(rest.popFront().unwrap());
+        }
+    }
+}

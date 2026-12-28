@@ -24,6 +24,11 @@ final class Context {
     #native("lm_region_owns")
     public fn owns(this, address: any): boolean;
 
+    /// Count lifetime creations on this loop, including retired arenas.
+    /// Compare two readings to measure temporary allocation scopes.
+    #native("lm_region_created")
+    public fn createdLifetimes(): int;
+
     /// Totals on this event loop, excluding static and native scratch space.
     #native("lm_region_count")
     public fn activeLifetimes(): int;

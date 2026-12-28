@@ -1,5 +1,6 @@
 import "std:lmk/context";
 import "std:lmk/core";
+import "std:lmk/integer";
 import "std:lmk/base";
 import "std:lmk/result";
 
@@ -26,7 +27,7 @@ final class Ref[type T != ReferenceType] {
     #intrinsic("valid")
     public fn isValid(this): boolean;
 
-    /// Read a copy of the pointee. Empty and invalid references yield `None`.
+    /// Read a copy of a pointee without a destructor. Empty and invalid references yield `None`.
     #intrinsic("read")
     public fn deref(this): Option[T];
 
@@ -71,13 +72,17 @@ fn move[type T](ctx: Context, chunk: Ref[T]): Ref[T];
 fn copy[type T](ctx: Context, value: T): Ref[T];
 
 /// Obtain the byte address of a live managed allocation, or an empty address on failure.
+#header("lmk/const.h")
 internal unsafe foreign fn lmk_getRawOf(value: any): ByteArray;
 
 /// Convert an erased pointer to its numeric address without dereferencing it.
+#header("lmk/const.h")
 internal unsafe foreign fn lmk_getReference(value: any): uint;
 
 /// Recover an erased address only when it resolves to a live managed byte.
+#header("lmk/const.h")
 internal unsafe foreign fn lmk_checkValidPointer(value: uint): any;
 
 /// Write one byte at a checked offset from a writable managed pointer.
+#header("lmk/const.h")
 internal unsafe foreign fn lmk_ptr_setByteAt(ptr: any, i: int32, value: byte);

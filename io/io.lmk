@@ -4,6 +4,19 @@ import "std:lmk/string";
 import "std:lmk/array";
 import "std:async/task";
 
+/// A sequential byte source. A positive capacity bounds the result.
+/// A successful empty read indicates EOF. A chunk may split UTF-8.
+base Reader {
+    /// Start one bounded read on the underlying handle.
+    public fn read(this, ctx: Context, capacity: int): Task[string];
+}
+
+/// A sequential byte sink. A successful write reports its accepted prefix.
+base Writer {
+    /// Start a write. Callers must account for short writes.
+    public fn write(this, ctx: Context, data: string): Task[int];
+}
+
 // Each operation starts immediately when scheduled. Use await to consume its
 // result or await operation.outcome() to inspect cancellation and I/O errors.
 
@@ -37,15 +50,6 @@ final class TcpConnection {
     #native("lm_tcp_connect")
     public fn connect(ctx: Context, address: string, port: int): Task[TcpConnection];
 
-    /// Read up to `capacity` bytes. An empty result means EOF. Only one read can be pending and a
-    /// chunk can end inside a UTF-8 sequence.
-    #native("lm_stream_read")
-    public fn read(this, ctx: Context, capacity: int): Task[string];
-
-    /// Send `data` on the stream. Await the task for the number of bytes written.
-    #native("lm_stream_write")
-    public fn write(this, ctx: Context, data: string): Task[int];
-
     /// Finish pending writes and close the sending side while keeping the read side available.
     #native("lm_stream_shutdown")
     public fn shutdown(this, ctx: Context): Task[Unit];
@@ -65,6 +69,19 @@ final class TcpConnection {
     /// Close both directions of this connection and release the socket.
     #native("lm_io_close")
     public fn close(this);
+}
+
+impl Writer for TcpConnection {
+    /// Send `data` on the stream. Await the task for the number of bytes written.
+    #native("lm_stream_write")
+    public fn write(this, ctx: Context, data: string): Task[int];
+}
+
+impl Reader for TcpConnection {
+    /// Read up to `capacity` bytes. An empty result means EOF. Only one read can be pending and a
+    /// chunk can end inside a UTF-8 sequence.
+    #native("lm_stream_read")
+    public fn read(this, ctx: Context, capacity: int): Task[string];
 }
 
 /// Receive one datagram at a time. A connected socket can use send without a destination.
@@ -139,14 +156,6 @@ final class PipeConnection {
     #native("lm_pipe_connect")
     public fn connect(ctx: Context, path: string): Task[PipeConnection];
 
-    /// Read up to `capacity` bytes, with one pending read at a time. An empty result means EOF.
-    #native("lm_stream_read")
-    public fn read(this, ctx: Context, capacity: int): Task[string];
-
-    /// Write `data` to the pipe and return the number of bytes written.
-    #native("lm_stream_write")
-    public fn write(this, ctx: Context, data: string): Task[int];
-
     /// Finish queued writes and close the write side of the pipe.
     #native("lm_stream_shutdown")
     public fn shutdown(this, ctx: Context): Task[Unit];
@@ -154,6 +163,18 @@ final class PipeConnection {
     /// Close this pipe connection in both directions.
     #native("lm_io_close")
     public fn close(this);
+}
+
+impl Writer for PipeConnection {
+    /// Write `data` to the pipe and return the number of bytes written.
+    #native("lm_stream_write")
+    public fn write(this, ctx: Context, data: string): Task[int];
+}
+
+impl Reader for PipeConnection {
+    /// Read up to `capacity` bytes, with one pending read at a time. An empty result means EOF.
+    #native("lm_stream_read")
+    public fn read(this, ctx: Context, capacity: int): Task[string];
 }
 
 /// Resolve a hostname or look up an address. Numeric literals also work.
@@ -190,21 +211,11 @@ final class File {
     #native("lm_file_append")
     public fn append(ctx: Context, path: string): Task[File];
 
-    /// Read up to `capacity` bytes from the current position and advance it. An empty result
-    /// means EOF.
-    #native("lm_file_read")
-    public fn read(this, ctx: Context, capacity: int): Task[string];
-
     /// Read up to `capacity` bytes at an absolute byte offset without advancing the file
     /// position.
     /// @param offset Nonnegative byte position from the start of the file.
     #native("lm_file_read_at")
     public fn readAt(this, ctx: Context, capacity: int, offset: int): Task[string];
-
-    /// Write the bytes of `data` at the current position, or at EOF in append mode. Return the
-    /// byte count.
-    #native("lm_file_write")
-    public fn write(this, ctx: Context, data: string): Task[int];
 
     /// Write at an absolute byte offset without advancing the file position. Append-mode handles
     /// reject this operation.
@@ -224,6 +235,20 @@ final class File {
     /// the path.
     #native("lm_file_close")
     public fn close(this, ctx: Context): Task[Unit];
+}
+
+impl Writer for File {
+    /// Write the bytes of `data` at the current position, or at EOF in append mode. Return the
+    /// byte count.
+    #native("lm_file_write")
+    public fn write(this, ctx: Context, data: string): Task[int];
+}
+
+impl Reader for File {
+    /// Read up to `capacity` bytes from the current position and advance it. An empty result
+    /// means EOF.
+    #native("lm_file_read")
+    public fn read(this, ctx: Context, capacity: int): Task[string];
 }
 
 /// Path operations run on the event loop or libuv worker pool. Watch and poll each return one change.
@@ -318,11 +343,13 @@ final class Terminal {
     #native("lm_terminal_mode")
     public fn setRawMode(this, ctx: Context, enabled: boolean): Task[Unit];
 
-    /// Wait for up to `capacity` bytes of terminal input. An empty result means EOF.
-    #native("lm_stream_read")
-    public fn read(this, ctx: Context, capacity: int): Task[string];
-
     /// Restore normal terminal mode and release exclusive access to standard input.
     #native("lm_io_close")
     public fn close(this);
+}
+
+impl Reader for Terminal {
+    /// Wait for up to `capacity` bytes of terminal input. An empty result means EOF.
+    #native("lm_stream_read")
+    public fn read(this, ctx: Context, capacity: int): Task[string];
 }

@@ -1,25 +1,8 @@
-// For the foundational bits of the standard library, we want to be able to import
-import "std:lmk/core";
-import "std:lmk/base";
-import "std:lmk/integer";
-import "std:lmk/float";
-import "std:lmk/string";
-import "std:lmk/iterable";
-import "std:lmk/collection";
-import "std:lmk/memory";
+// The default hosted prelude extends the same core used by small libraries.
+import "std:core";
 import "std:lmk/env";
-import "std:lmk/array";
 import "std:async/task";
-
-// For the capability to work with result opaque types, we need to import the result module.
-import "std:lmk/result";
-import "std:lmk/context";
-
-// For collections
 import "std:collection/linear";
-
-// For the part of the standard library for core extensions...
-import "std:lmk/ext/string";
 import "std:io/io";
 import "std:lmk/reflection";
 import "std:async/group";

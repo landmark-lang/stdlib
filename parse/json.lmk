@@ -222,10 +222,6 @@ internal class JsonReader {
         }
     }
 
-    /// Copy the bytes in `[start, end)` to `ctx` without decoding them again.
-    #native("lm_text_range")
-    exclusive fn span(ctx: Context, data: string, start: int, end: int): string;
-
     /// Scan a JSON number and preserve the exact token for later conversion.
     exclusive fn number(mut this, ctx: Context): string {
         let start = this.pos;
@@ -242,7 +238,7 @@ internal class JsonReader {
             }
             this.digits();
         }
-        return JsonReader::span(ctx, this.source, start, this.pos);
+        return this.source.copyBytes(ctx, start, this.pos);
     }
 
     /// Read four hexadecimal digits as one UTF-16 code unit.
@@ -320,7 +316,7 @@ internal class JsonReader {
                     builder = StringBuilder::create(__local);
                     escaped = true;
                 }
-                builder.add(JsonReader::span(__local, this.source, start, this.pos));
+                builder.add(this.source.copyBytes(__local, start, this.pos));
                 this.pos += 1;
                 builder.addCode(this.escape());
                 start = this.pos;
@@ -330,9 +326,9 @@ internal class JsonReader {
         }
         this.pos += 1;
         if !escaped {
-            return JsonReader::span(ctx, this.source, start, this.pos - 1);
+            return this.source.copyBytes(ctx, start, this.pos - 1);
         }
-        builder.add(JsonReader::span(__local, this.source, start, this.pos - 1));
+        builder.add(this.source.copyBytes(__local, start, this.pos - 1));
         return builder.finish(ctx);
     }
 
@@ -353,7 +349,7 @@ internal class JsonReader {
             return Json {
                 kind: Boolean,
                 name: name,
-                text: JsonReader::span(ctx, this.source, this.pos - 4, this.pos)
+                text: this.source.copyBytes(ctx, this.pos - 4, this.pos)
             };
         }
         if this.peek() == 102 {
@@ -361,7 +357,7 @@ internal class JsonReader {
             return Json {
                 kind: Boolean,
                 name: name,
-                text: JsonReader::span(ctx, this.source, this.pos - 5, this.pos)
+                text: this.source.copyBytes(ctx, this.pos - 5, this.pos)
             };
         }
         let object = this.take(123);
