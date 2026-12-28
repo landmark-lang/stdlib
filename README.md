@@ -7,7 +7,7 @@ The default hosted prelude in [std.lmk](std.lmk) extends [core.lmk](core.lmk). S
 
 Run `lmc fmt` to format package sources and tests, then `lmc test --sanitize` to run the [package tests](../compiler/docs/native-build.md#run-package-tests). Use `lmc fmt --check` in automation. The standard library itself can be formatted with `lmc fmt std` from the SDK root.
 
-See [owned collections](FOUNDATIONS.md#owning-resources-in-a-collection) for transferring resource boxes, [coordinating tasks](FOUNDATIONS.md#coordinating-tasks) for shared access across waits, and [paths and child processes](FOUNDATIONS.md#paths-and-child-processes) for bounded subprocess capture.
+See [owned collections](FOUNDATIONS.md#owning-resources-in-a-collection) for transferring resource boxes, [coordinating tasks](FOUNDATIONS.md#coordinating-tasks) for shared access across waits, and [paths and child processes](FOUNDATIONS.md#paths-and-child-processes) for bounded capture or [streaming child I/O](FOUNDATIONS.md#streaming-subprocess-output).
 
 ## Writing API documentation
 

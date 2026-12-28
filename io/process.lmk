@@ -3,10 +3,18 @@ import "std:lmk/context";
 import "std:lmk/string";
 import "std:lmk/array";
 import "std:async/task";
+import "std:io/io";
+import "std:lmk/base";
 
 /// Start a child process on the owner event loop. Arguments are passed
 /// separately. The child inherits the current directory and environment.
 final class Process {
+    /// Start immediately and return an owner of three independent pipes.
+    /// Spawn failures raise here. Drain both readers concurrently with any
+    /// large writes. Close stdin when finished so the child can observe EOF.
+    #native("lm_process_start")
+    public fn start(ctx: Context, program: string, args: Array[string]): ChildProcess;
+
     /// Run a program with stdin closed. The argument array excludes argv[0].
     public fn run(ctx: Context, program: string, args: Array[string]): Task[ProcessOutput] {
         return Process::run(ctx, program, args, "");
@@ -43,4 +51,80 @@ final class ProcessOutput {
     /// Return the captured standard error bytes including embedded NULs.
     #native("lm_process_stderr")
     public fn stderr(this): string;
+}
+
+/// Own a running child and its three pipes. Moving this value transfers
+/// cleanup responsibility. Keep the owner alive while using the streams.
+final class ChildProcess {
+    /// Return the writable end of the child's standard input.
+    #native("lm_child_input")
+    public fn stdin(this): ProcessInput;
+
+    /// Return a shared reader for standard output, with no total byte cap.
+    #native("lm_child_output")
+    public fn stdout(this): ProcessReader;
+
+    /// Return a shared reader for standard error, with no total byte cap.
+    #native("lm_child_error")
+    public fn stderr(this): ProcessReader;
+
+    /// Observe the same exit task on every call. Cancelling this task
+    /// stops the direct child. Waiting alone never drains either reader.
+    #native("lm_child_wait")
+    public fn wait(this): Task[ProcessStatus];
+
+    /// Close all local pipes and cancel unfinished work. This is idempotent.
+    /// Await the wait task's outcome to observe reaping after cancellation.
+    #native("lm_child_close")
+    public fn close(this);
+}
+
+impl Droppable for ChildProcess {
+    /// Cancel a still-running process when the owner leaves its scope.
+    internal fn drop(this) {
+        this.close();
+    }
+}
+
+/// A shared writable pipe. Other aliases observe closure immediately.
+final class ProcessInput {
+    /// Deliver EOF to the child. Await all writes before closing.
+    #native("lm_io_close")
+    public fn close(this);
+}
+
+impl Writer for ProcessInput {
+    /// Submit binary input and report the accepted byte count.
+    #native("lm_stream_write")
+    public fn write(this, ctx: Context, data: string): Task[int];
+}
+
+/// One child output stream. Copies share the cursor and pending read.
+final class ProcessReader {
+    /// Stop reading and release the local pipe. Pending reads are cancelled.
+    #native("lm_io_close")
+    public fn close(this);
+}
+
+impl Reader for ProcessReader {
+    /// Read up to capacity bytes into ctx. Empty indicates EOF. Each
+    /// chunk may contain partial UTF-8. Only one read may be pending.
+    #native("lm_stream_read")
+    public fn read(this, ctx: Context, capacity: int): Task[string];
+}
+
+/// Exit details available independently of the streamed output.
+final class ProcessStatus {
+    /// Return the exit status. Check signal() for abnormal termination.
+    #native("lm_process_code")
+    public fn exitCode(this): int;
+
+    /// Return the terminating signal number or zero after normal exit.
+    #native("lm_process_signal")
+    public fn signal(this): int;
+
+    /// Test for ordinary termination with exit status zero.
+    public fn success(this): boolean {
+        return this.signal() == 0 && this.exitCode() == 0;
+    }
 }

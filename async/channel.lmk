@@ -4,6 +4,7 @@ import "std:lmk/context";
 import "std:lmk/result";
 import "std:lmk/memory";
 import "std:async/sync";
+import "std:async/group";
 
 /// Bounded FIFO for cooperating tasks on one event loop. Copies share one
 /// ring. Waiting operations suspend only the caller. Ring updates never
@@ -12,6 +13,21 @@ class Channel[type T] {
     exclusive state: Ref[ChannelState[T]];
     exclusive readable: Condition;
     exclusive writable: Condition;
+
+    exclusive senders: Mutex;
+    exclusive receivers: Mutex;
+
+    /// Reserve the next turn in FIFO order. A cancelled waiter detaches.
+    #native("lm_admit")
+    exclusive fn enter(gate: Mutex);
+
+    /// Hand the turn directly to the oldest remaining waiter.
+    #native("lm_depart")
+    exclusive fn leave(gate: Mutex);
+
+    /// Prevent a nonblocking call from bypassing an earlier waiter.
+    #native("lm_may_enter")
+    exclusive fn available(gate: Mutex): boolean;
 
     /// Reserve capacity slots in ctx. Capacity must be positive. Payloads
     /// must be copyable, and their backing arenas can live as long as ctx.
@@ -23,7 +39,9 @@ class Channel[type T] {
         return Self {
             state: copy(ctx, ChannelState[T] { data: data }),
             readable: Condition::new(ctx),
-            writable: Condition::new(ctx)
+            writable: Condition::new(ctx),
+            senders: Mutex::new(ctx),
+            receivers: Mutex::new(ctx)
         };
     }
 
@@ -37,10 +55,10 @@ class Channel[type T] {
         return this.state.deref().unwrap().closed;
     }
 
-    /// Enqueue one message. Return false immediately if full or closed.
+    /// Enqueue one message. Return false immediately if full, closed or reserved for a waiter.
     public fn trySend(this, value: T): boolean {
         let mut ring = this.state.deref().unwrap();
-        if ring.closed || ring.count == ring.data.size() {
+        if ring.closed || ring.count == ring.data.size() || !Channel[T]::available(this.senders) {
             return false;
         }
         ring.data[ring.tail] = Some(value);
@@ -51,10 +69,10 @@ class Channel[type T] {
         return true;
     }
 
-    /// Dequeue the oldest message. None means the queue is currently empty.
+    /// Dequeue the oldest message. None means empty or reserved for a waiter.
     public fn tryReceive(this): Option[T] {
         let mut ring = this.state.deref().unwrap();
-        if ring.count == 0 {
+        if ring.count == 0 || !Channel[T]::available(this.receivers) {
             return None;
         }
         let value = ring.data[ring.head];
@@ -69,6 +87,8 @@ class Channel[type T] {
 
     /// Wait for space. Return false if closed before the value was accepted.
     public fn send(this, value: T): boolean {
+        Channel[T]::enter(this.senders);
+        defer Channel[T]::leave(this.senders);
         let mut ticket = this.writable.generation();
         while !this.trySend(value) {
             if this.isClosed() {
@@ -82,6 +102,8 @@ class Channel[type T] {
 
     /// Wait for the next message. Return None only when closed and drained.
     public fn receive(this): Option[T] {
+        Channel[T]::enter(this.receivers);
+        defer Channel[T]::leave(this.receivers);
         let mut ticket = this.readable.generation();
         let mut value = this.tryReceive();
         while value.isNone() {

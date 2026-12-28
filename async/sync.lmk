@@ -2,6 +2,7 @@ import "std:lmk/core";
 import "std:lmk/context";
 import "std:lmk/memory";
 import "std:lmk/result";
+import "std:async/group";
 
 /// Broadcast changes between cooperating tasks on the same event loop.
 /// Take a generation before checking shared state, wait on that generation
@@ -29,28 +30,39 @@ final class Condition {
 internal class RwLockState {
     /// Number of active shared callbacks.
     public readers: int;
-    /// Writers waiting for existing callbacks to finish.
-    public waiting: int;
     /// True during an exclusive callback.
     public writing: boolean;
 }
 
 /// A non-recursive lock for one event loop. Several readers may suspend
-/// concurrently. Queued writers prevent new readers from entering. Do not
+/// concurrently. Requests enter in FIFO order across readers and writers. Do not
 /// acquire this lock again from a callback, including for an upgrade.
 class RwLock {
     exclusive state: Ref[RwLockState];
     exclusive changed: Condition;
+    exclusive admission: Mutex;
+
+    /// Reserve the next turn in FIFO order. A cancelled waiter detaches.
+    #native("lm_admit")
+    exclusive fn enter(gate: Mutex);
+
+    /// Hand the turn directly to the oldest remaining waiter.
+    #native("lm_depart")
+    exclusive fn leave(gate: Mutex);
 
     /// Allocate an unlocked state. Copies share the lock and its wait queue.
     public fn new(ctx: Context): Self {
-        return Self { state: copy(ctx, RwLockState {}), changed: Condition::new(ctx) };
+        return Self {
+            state: copy(ctx, RwLockState {}),
+            changed: Condition::new(ctx),
+            admission: Mutex::new(ctx)
+        };
     }
 
     /// Reserve a reader slot if no writer has priority.
     exclusive fn tryRead(this): boolean {
         let mut state = this.state.deref().unwrap();
-        if state.writing || state.waiting != 0 {
+        if state.writing {
             return false;
         }
         state.readers += 1;
@@ -60,6 +72,8 @@ class RwLock {
 
     /// Observe the ticket before the predicate, including across loop yields.
     exclusive fn acquireRead(this) {
+        RwLock::enter(this.admission);
+        defer RwLock::leave(this.admission);
         let mut ticket = this.changed.generation();
         while !this.tryRead() {
             this.changed.wait(ticket);
@@ -88,22 +102,10 @@ class RwLock {
         return true;
     }
 
-    /// A cancelled writer must let waiting readers reevaluate their predicate.
-    exclusive fn endWait(this) {
-        let mut state = this.state.deref().unwrap();
-        state.waiting -= 1;
-        this.state.set(state);
-        if !state.writing && state.waiting == 0 {
-            this.changed.notifyAll();
-        }
-    }
-
-    /// Record writer priority across suspension and undo it on every exit.
+    /// Wait at the head of the queue until all active readers leave.
     exclusive fn acquireWrite(this) {
-        let mut state = this.state.deref().unwrap();
-        state.waiting += 1;
-        this.state.set(state);
-        defer this.endWait();
+        RwLock::enter(this.admission);
+        defer RwLock::leave(this.admission);
         let mut ticket = this.changed.generation();
         while !this.tryWrite() {
             this.changed.wait(ticket);
