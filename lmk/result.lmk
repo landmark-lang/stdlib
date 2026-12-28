@@ -200,6 +200,7 @@ enum Result[type T, type E == RuntimeError] {
     }
 }
 
+/// A result that carries a value of type `T` on success or the standard `Error` on failure.
 type SimpleResult[type T] = Result[T, Error];
 
 // Normalize custom errors at the propagation boundary. Typed Result values
