@@ -60,7 +60,7 @@ class LazyIterator[type T] {
 impl Slice {
     /// Allocate a cursor in `ctx` over the existing slice. Writes to unread elements remain
     /// visible.
-    public fn stream(this, ctx: Context): LazyIterator[T] {
+    public fn stream(this, ctx: Context): Stream[T] {
         let items = this;
         let position = copy(ctx, 0);
         return LazyIterator[T]::from(fn(): Option[T] {
@@ -76,7 +76,7 @@ impl Slice {
 
 impl Array {
     /// Traverse the array in index order without copying its elements. The cursor lives in `ctx`.
-    public fn stream(this, ctx: Context): LazyIterator[T] {
+    public fn stream(this, ctx: Context): Stream[T] {
         return this.slice(0, this.size()).stream(ctx);
     }
 }
@@ -84,7 +84,11 @@ impl Array {
 impl List {
     /// Traverse the list's current view. The length is fixed and a later resize can detach the
     /// list from this storage.
-    public fn stream(this, ctx: Context): LazyIterator[T] {
+    public fn stream(this, ctx: Context): Stream[T] {
         return this.view().stream(ctx);
     }
 }
+
+/// The stream type alias is a convenience for users who want to avoid the `LazyIterator` name.
+/// Functionally equivalent to `LazyIterator[T]`, it is the preferred type for public APIs that return a stream.
+type Stream[type T] = LazyIterator[T];
