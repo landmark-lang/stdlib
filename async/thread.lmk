@@ -1,0 +1,29 @@
+import "std:lmk/context";
+import "std:async/task";
+
+/// Dedicated OS threads with independent Landmark schedulers and libuv loops.
+/// Await the returned task to join after the thread's other tasks drain.
+/// Entry points are named functions. Each loop initializes its own globals.
+final class Thread {
+    /// Start a no-argument function and copy its scalar result back to the caller.
+    #intrinsic("thread_start")
+    public fn start[type U](ctx: Context, work: fn() => U): Task[U];
+
+    /// Start a no-argument procedure and join it through a Unit task.
+    #intrinsic("thread_start")
+    public fn start(ctx: Context, work: fn()): Task[Unit];
+
+    /// Copy input into a new thread. Inputs may contain scalars, AtomicInt
+    /// and IntChannel handles. Results contain only copied scalar values.
+    #intrinsic("thread_start")
+    public fn start[type T, type U](ctx: Context, work: fn(T) => U, input: T): Task[U];
+
+    /// Start a procedure with one transferable input. Cancellation requests
+    /// cooperative cleanup of active tasks on the new loop before joining.
+    #intrinsic("thread_start")
+    public fn start[type T](ctx: Context, work: fn(T), input: T): Task[Unit];
+
+    /// Return a process-local identity for the calling OS thread.
+    #native("lm_thread_id")
+    public fn id(): int;
+}

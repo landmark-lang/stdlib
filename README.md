@@ -16,6 +16,7 @@ A Landmark program starts in `main`. Functions describe work, classes group data
 - [Lifetimes and references](#lifetimes-and-references)
 - [Compile-time evaluation](#compile-time-evaluation)
 - [Tasks and shared state](#tasks-and-shared-state)
+  - [OS threads and shared channels](#os-threads-and-shared-channels)
 - [Timers and the event loop](#timers-and-the-event-loop)
 - [Files and networking](#files-and-networking)
   - [TLS streams](#tls-streams)
@@ -496,7 +497,7 @@ A `Context` identifies an arena that owns storage. Functions that allocate take 
 | --- | --- |
 | `__local` | The current function's local arena |
 | `__object` | The receiver's arena, available inside an instance method |
-| `__static` | The lifetime of the program |
+| `__static` | Until the owning event loop finishes global cleanup |
 | `lifetime trip;` | A named arena introduced in the current scope. Pass `trip` wherever a `Context` is expected. |
 
 Landmark reference-counts whole arenas. Leaving a scope releases its claim on an arena. A returned value, another arena or an unfinished task can keep the storage alive. A small reference can therefore retain the other allocations in the same arena.
@@ -635,6 +636,56 @@ The second send waits until the first message leaves the single slot. Closing th
 The same `std:async/sync` module provides `Semaphore::new(ctx, permits)` and `Barrier::new(ctx, participants)`. Use `withPermit` to limit the number of tasks using a resource at once. At a barrier, each call to `wait()` suspends until the round fills. The final arrival receives `true` and the others receive `false`. Cancelling a waiting task withdraws its arrival.
 
 `TaskGroup[T]::new(ctx, limit)` bounds the number of active jobs. `all(ctx)` collects their results in submission order. `race(ctx)` selects the first completion and cancels the other jobs. For CPU work, `parallel(ctx, work, input)` runs a named, isolated calculation on a worker. Workers exchange scalar values or synchronized handles such as `AtomicInt` and `IntChannel`.
+
+### OS threads and shared channels
+
+Use `Thread::start(ctx, work)` or `Thread::start(ctx, work, input)` to run a named Landmark function on a dedicated OS thread. Each thread owns a libuv event loop. It can run timers, open sockets, start more threads and use `spawn` and `await`. The hosted prelude includes `Thread`, `IntChannel` and `AtomicInt`.
+
+This program distributes four jobs across two threads. Either consumer can take the next job. The two subtotals always add up to 30.
+
+```landmark
+fn sumSquares(jobs: IntChannel): int {
+    let mut total = 0;
+    let mut job = jobs.receive();
+    while job.isSome() {
+        let n = job.unwrap();
+        total += n * n;
+        job = jobs.receive();
+    }
+    return total;
+}
+
+fn main() {
+    let jobs = IntChannel::new(__local, 2);
+    let first = Thread::start(__local, sumSquares, jobs);
+    let second = Thread::start(__local, sumSquares, jobs);
+    jobs.send(1);
+    jobs.send(2);
+    jobs.send(3);
+    jobs.send(4);
+    jobs.close();
+    let total = (await first) + (await second);
+    Console::printLine(total as string);
+}
+```
+
+A thread returns a `Task[T]` on its caller's loop. A procedure returns a `Task[Unit]`. Awaiting the task joins the thread after its work and cleanup finish. A raised error reaches the caller through `try(await task)`. Calling `task.cancel()` requests cooperative cancellation of the thread's active tasks. Use `await task.outcome(ctx)` to wait for cleanup without propagating cancellation. Discarding the handle lets the thread keep running.
+
+Pass a named function without captures. Inputs can be scalar values, `AtomicInt`, `IntChannel`, or copyable records, tuples and enums composed of those types. Results can contain copied scalar values. References, strings, arrays, sockets and task handles belong to their original loop. Each loop initializes its own globals and owns its own `__static` storage. Start threads from a function after global initialization. Use `Thread::id()` to identify the calling thread. All loops share the process environment and working directory.
+
+| Operation | Behavior |
+| --- | --- |
+| `IntChannel::new(ctx, capacity)` | Create a bounded FIFO with a positive number of integer slots. |
+| `send(n)` | Wait for room or return `false` on closure. |
+| `receive()` | Wait for a value or return `None` when closed and drained. |
+| `trySend(n)`, `tryReceive()` | Attempt an immediate transfer. A full or closed queue rejects writes. |
+| `receiveOr(fallback)` | Take the next value or return a scalar fallback immediately. |
+| `size()`, `isClosed()` | Read a snapshot of the buffered count or closure state. |
+| `close()` | Wake waiters, reject subsequent sends and let receivers drain queued values. |
+
+Waiting for a slot or a value suspends only the calling task. Cancellation removes a pending waiter. A transfer that has already completed stays committed. Use `Channel[T]` for arbitrary copyable values within one loop. Use `AtomicInt` for an integer counter shared across threads.
+
+`parallel(ctx, work, input)` uses the shared libuv worker pool for isolated calculations. Pool workers can use `trySend` and `receiveOr`. They cannot suspend. The pool defaults to the number of available CPUs minus one, clamped to 4 through 64. Set `UV_THREADPOOL_SIZE` before launching the program to override the default. Dedicated threads are separate from this pool.
 
 ## Timers and the event loop
 

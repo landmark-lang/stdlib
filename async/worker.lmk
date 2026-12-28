@@ -30,8 +30,9 @@ final class AtomicInt {
     public fn compareExchange(this, expected: int, replacement: int): boolean;
 }
 
-/// Bounded FIFO. A closed channel rejects writes. Existing items can
-/// still be received. Neither operation waits for another participant.
+/// Thread-safe bounded FIFO shared by event loops and parallel workers.
+/// A closed channel rejects writes but lets receivers drain queued items.
+/// Use trySend and receiveOr on pool workers, which cannot suspend.
 final class IntChannel {
     /// Create an empty channel in `ctx` with room for `capacity` integers. Capacity must be
     /// positive.
@@ -50,7 +51,23 @@ final class IntChannel {
     #native("lm_channel_receive_or")
     public fn receiveOr(this, fallback: int): int;
 
-    /// Reject future sends while allowing receivers to drain queued values.
+    /// Wait for room without blocking the event loop. Return false on close.
+    #native("lm_channel_wait_send")
+    public fn send(this, value: int): boolean;
+
+    /// Suspend only this task until a value arrives or the closed queue drains.
+    #intrinsic("channel_wait_receive")
+    public fn receive(this): Option[int];
+
+    /// Snapshot the buffered count. A concurrent transfer can change it immediately.
+    #native("lm_channel_size")
+    public fn size(this): int;
+
+    /// Test whether the channel has permanently stopped accepting sends.
+    #native("lm_channel_closed")
+    public fn isClosed(this): boolean;
+
+    /// Reject future sends, wake waiters and keep queued values available.
     #native("lm_channel_close")
     public fn close(this);
 }
