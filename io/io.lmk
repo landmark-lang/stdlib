@@ -105,9 +105,10 @@ final class TcpListener {
 
 /// Each connect or accept owns a separate socket. An empty read means EOF.
 final class TcpConnection {
-    /// Finish an exclusive protocol session on the current task before closing.
-    #native("lm_tcp_shutdown_until")
-    __library__ public fn shutdownUntil(this, deadline: int);
+    /// Drain pending writes until the monotonic deadline, signal EOF and close
+    /// both directions. Only the task that owns the entire session may finish it.
+    #native("lm_tcp_finish_session")
+    __library__ public fn finishSession(this, deadline: int);
 
     /// Borrow the OS descriptor. Do not close, poll, reconfigure or retain it beyond this handle’s lifetime.
     #native("lm_descriptor")
