@@ -33,6 +33,21 @@ final class Context {
     #native("lm_region_count")
     public fn activeLifetimes(): int;
 
+    /// Capacity retained together with this lifetime after cyclic dependencies
+    /// merge lifetimes. Excludes separate groups reachable through references.
+    #native("lm_region_group_capacity")
+    public fn groupCapacity(this): int;
+
+    /// Highest total reserved capacity of tracked lifetimes on this loop.
+    /// Excludes static storage, idle blocks and native request arenas.
+    #native("lm_region_peak")
+    public fn peakReservedBytes(): int;
+
+    /// Count live ownership links between groups on the current loop.
+    /// Multiple references within a lifetime can share one link.
+    #native("lm_region_dependencies")
+    public fn dependencyCount(): int;
+
     /// Return the total bytes reserved by tracked arenas on the current event loop.
     #native("lm_region_total")
     public fn reservedBytes(): int;

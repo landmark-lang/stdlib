@@ -521,6 +521,10 @@ A `Context` identifies an arena that owns storage. Functions that allocate take 
 
 Landmark reference-counts whole arenas. Leaving a scope releases its claim on an arena. A returned value, another arena or an unfinished task can keep the storage alive. A small reference can therefore retain the other allocations in the same arena.
 
+Use `trip.allocatedBytes()` for the live payload and `trip.capacity()` for the space reserved by the arena. When lifetimes retain one another, they share an ownership group. `trip.groupCapacity()` includes the other arenas in that group. Storage retained by separate groups can outlive it independently.
+
+`Context::activeLifetimes()` and `Context::reservedBytes()` describe live managed lifetimes on the current event loop. `Context::peakReservedBytes()` reports the highest total so far. These totals exclude static storage, cached blocks and native I/O buffers. `Context::dependencyCount()` counts ownership links between groups.
+
 ```landmark
 fn advance(km: Ref[int]) {
     let before = km.deref().unwrap();
@@ -733,6 +737,12 @@ This prints `Advanced true, one-shot 1`. Tick numbers start at one. If several t
 - A second simultaneous wait fails with `EBUSY`. A stopped or exhausted timer reports `EOF`. Waiting after close reports `EBADF`. Use [task outcomes](#failure-cancellation-and-ownership) to distinguish these errors from task cancellation.
 
 Import `std:async/loop` to await a single `EventLoop::idle(ctx)`, `prepare(ctx)` or `check(ctx)` notification. These mark the idle phase, the point before polling and the point after polling. The scheduler resumes your task when it can run. Use `EventLoop::now()` for monotonic milliseconds and `EventLoop::metrics(ctx)` for cumulative poll counters where supported.
+
+Use `EventLoop::parkedTasks()` to count suspended tasks and `EventLoop::runnableTasks()` to inspect queued work. A task waiting to resume can appear in both counts. `EventLoop::mappedStackBytes()` includes guard pages and stacks cached for reuse. `EventLoop::cachedStacks()` counts those idle stacks. The amount of physical memory in use can differ from the mapped size.
+
+Landmark checks for cancellation on each loop iteration and periodically returns control to the event loop. `EventLoop::elapsedTurns()` counts scheduler turns that reached their time budget. A long synchronous call can hold the thread past that point. Use `yieldNow()` for an explicit scheduling opportunity.
+
+Each task stack has 256 KiB of usable space by default. Set `LMK_TASK_STACK_KB` before launching a program to choose a size from 64 to 8192 KiB. The runtime rounds up to a page boundary. A smaller size saves space when many shallow tasks wait at once. Deep recursion and native calls need room on the same fixed stack.
 
 Use `EventLoop::activeHandleTypes(ctx)` to see which handles are active. This list includes the scheduler and timers that allow the loop to exit. `backendTimeout()` reports the current poll deadline in milliseconds. A result of `-1` means there is no deadline. Import `std:time` for `monotonicNanoseconds()` to measure elapsed time or `unixNanoseconds()` for wall-clock timestamps.
 

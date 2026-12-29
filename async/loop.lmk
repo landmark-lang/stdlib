@@ -53,6 +53,29 @@ final class EventLoop {
     #native("lm_loop_descriptor")
     public unsafe fn backendDescriptor(): int;
 
+    /// Count tasks suspended in a wait, including those queued to resume.
+    #native("lm_loop_parked")
+    public fn parkedTasks(): int;
+
+    /// Count queued dispatches, including global work eligible for this loop.
+    /// A woken task can count as both parked and runnable until it resumes.
+    #native("lm_loop_runnable")
+    public fn runnableTasks(): int;
+
+    /// Bytes mapped for task stacks on this loop, including guard pages and
+    /// cached stacks. The operating system controls physical residency.
+    #native("lm_loop_stack_bytes")
+    public fn mappedStackBytes(): int;
+
+    /// Count completed stacks available for reuse on this event loop.
+    #native("lm_loop_cached_stacks")
+    public fn cachedStacks(): int;
+
+    /// Count scheduler turns that reached their elapsed-time budget.
+    /// A native call can exceed this budget before returning control.
+    #native("lm_loop_time_slices")
+    public fn elapsedTurns(): uint;
+
     /// Count active handles on this loop, including internal scheduler handles.
     #native("lm_loop_handles")
     public fn activeHandles(): int;
