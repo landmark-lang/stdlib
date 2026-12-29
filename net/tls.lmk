@@ -453,6 +453,26 @@ final class TlsConnection {
     }
 }
 
+impl TimedStream for TlsConnection {
+    /// Keep decryption and record buffering inside the TLS session. Copy only
+    /// authenticated plaintext into the caller's unused buffer space.
+    __library__ public fn readUntil(this, bytes: Array[byte], start: int, deadline: int): int {
+        let mut buffer = bytes;
+        let chunk = await this.read(__local, buffer.size() - start).deadline(__local, deadline);
+        let mut i = 0;
+        while i < chunk.byteLength() {
+            buffer[start + i] = chunk.byteAt(i);
+            i += 1;
+        }
+        return i;
+    }
+
+    /// Apply one deadline to all encrypted records produced by this write.
+    __library__ public fn writeUntil(this, data: string, deadline: int): int {
+        return await this.write(__local, data).deadline(__local, deadline);
+    }
+}
+
 impl Reader for TlsConnection {
     /// Read at most capacity plaintext bytes. A short read can split UTF-8.
     public fn read(this, ctx: Context, capacity: int): Task[string] {

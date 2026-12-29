@@ -190,7 +190,14 @@ class StringBuilder {
     /// Collect the fragments into a string in `ctx` without consuming the builder.
     public fn finish(this, ctx: Context): string {
         let mut value = "";
-        let mut level = 63;
+        // The highest occupied group is the leading bit of the count.
+        // Small builders need only a few probes to find it.
+        let mut level = 0;
+        let mut groups = this.count;
+        while groups > 1 {
+            groups = groups >> 1;
+            level += 1;
+        }
         while level >= 0 {
             if ((this.count >> level) & 1) != 0 {
                 value.append(__local, this.parts[level]);
@@ -454,18 +461,9 @@ impl string {
 
     /// Insert this separator between successive fields, preserving empty fields. An empty array
     /// yields `""`.
-    public fn join(this, ctx: Context, parts: Array[string]): string {
-        let mut output = StringBuilder::create(__local);
-        let mut i = 0;
-        while i < parts.size() {
-            if i > 0 {
-                output.add(this);
-            }
-            output.add(parts[i]);
-            i += 1;
-        }
-        return output.finish(ctx);
-    }
+    /// Measure the encoded lengths first and allocate the result once in `ctx`.
+    #native("lm_join_text")
+    public fn join(this, ctx: Context, parts: Array[string]): string;
 
     /// Convert each argument once. Literal arrays opt in to element-wise
     /// 'as string' before array construction, so their source types may differ.
@@ -495,34 +493,53 @@ impl string {
 
     /// Expand preconverted values without interpreting their contents as template syntax.
     exclusive fn interpolate(this, ctx: Context, values: Array[string]): string {
-        let items = this.codePoints(__local);
+        // Braces and digits are single-byte UTF-8 scalars. Copy literal runs
+        // as a whole, preserving the decoder's replacement policy for invalid
+        // templates. Argument bytes are always inserted verbatim.
+        let mut text = this;
+        if !text.isValidUtf8() {
+            text.correct();
+        }
+        let size = text.byteLength();
         let mut output = StringBuilder::create(__local);
+        let mut start = 0;
         let mut i = 0;
-        while i < items.size() {
-            let code = items[i];
+        while i < size {
+            let code = text.byteAt(i) as int;
             i += 1;
-            if (code == 123 || code == 125) && i < items.size() && items[i] == code {
-                output.addCode(code);
+            if (code == 123 || code == 125) && i < size && (text.byteAt(i) as int) == code {
+                // Include the first brace in this literal and skip its twin.
+                output.add(text.copyBytes(__local, start, i));
                 i += 1;
-                continue;
-            }
-            if code == 123 {
+                start = i;
+            } else if code == 123 {
                 let mut j = i;
                 let mut index = 0;
-                while j < items.size() && items[j] >= 48 && items[j] <= 57 {
-                    // Stop accumulating once the index cannot be in bounds.
+                while j < size {
+                    let digit = (text.byteAt(j) as int) - 48;
+                    if digit < 0 || digit > 9 {
+                        break;
+                    }
                     if index <= values.size() {
-                        index = index * 10 + (items[j] - 48);
+                        index = index * 10 + digit;
                     }
                     j += 1;
                 }
-                if j > i && j < items.size() && items[j] == 125 && index < values.size() {
+                if j > i && j < size && (text.byteAt(j) as int) == 125 && index < values.size() {
+                    if start < i - 1 {
+                        output.add(text.copyBytes(__local, start, i - 1));
+                    }
                     output.add(values[index]);
                     i = j + 1;
-                    continue;
+                    start = i;
                 }
             }
-            output.addCode(code);
+        }
+        if start == 0 {
+            return text.copyBytes(ctx, 0, size);
+        }
+        if start < size {
+            output.add(text.copyBytes(__local, start, size));
         }
         return output.finish(ctx);
     }

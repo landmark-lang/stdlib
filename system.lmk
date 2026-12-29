@@ -4,6 +4,98 @@ import "std:lmk/float";
 import "std:lmk/string";
 import "std:lmk/array";
 
+/// The system family reported by the running host. Systems that report the
+/// same kernel name share a variant, regardless of release or distribution.
+enum OperatingSystem {
+    /// An unrecognized system name. Use System::name(ctx) for the original text.
+    Unknown,
+    /// Linux, including Android hosts that report Linux.
+    Linux,
+    /// Apple's Darwin kernel, including macOS.
+    Darwin,
+    /// Windows NT, including builds using MinGW.
+    Windows,
+    /// FreeBSD.
+    FreeBSD,
+    /// OpenBSD.
+    OpenBSD,
+    /// NetBSD.
+    NetBSD,
+    /// DragonFly BSD.
+    DragonFlyBSD,
+    /// Solaris and illumos hosts reporting SunOS.
+    SunOS,
+    /// IBM AIX.
+    AIX,
+    /// Haiku.
+    Haiku,
+
+    /// Classify a case-sensitive system name from System::name(ctx).
+    /// MinGW includes the Windows version in the reported name.
+    fn fromName(name: string): OperatingSystem {
+        if name == "Linux" {
+            return OperatingSystem::Linux;
+        }
+        if name == "Darwin" {
+            return OperatingSystem::Darwin;
+        }
+        if name == "Windows_NT" || name.startsWith("MINGW32_NT-") || name.startsWith("MINGW64_NT-") {
+            return OperatingSystem::Windows;
+        }
+        if name == "FreeBSD" {
+            return OperatingSystem::FreeBSD;
+        }
+        if name == "OpenBSD" {
+            return OperatingSystem::OpenBSD;
+        }
+        if name == "NetBSD" {
+            return OperatingSystem::NetBSD;
+        }
+        if name == "DragonFly" {
+            return OperatingSystem::DragonFlyBSD;
+        }
+        if name == "SunOS" {
+            return OperatingSystem::SunOS;
+        }
+        if name == "AIX" {
+            return OperatingSystem::AIX;
+        }
+        if name == "Haiku" {
+            return OperatingSystem::Haiku;
+        }
+        return OperatingSystem::Unknown;
+    }
+
+    /// Return the canonical system name, without any version suffix.
+    fn name(this): string {
+        return match this {
+            Unknown => "Unknown",
+            Linux => "Linux",
+            Darwin => "Darwin",
+            Windows => "Windows_NT",
+            FreeBSD => "FreeBSD",
+            OpenBSD => "OpenBSD",
+            NetBSD => "NetBSD",
+            DragonFlyBSD => "DragonFly",
+            SunOS => "SunOS",
+            AIX => "AIX",
+            Haiku => "Haiku",
+        };
+    }
+
+    /// Compare system families. All unrecognized names map to the same variant.
+    #operator("==")
+    fn equals(this, other: OperatingSystem): boolean {
+        return this.name() == other.name();
+    }
+
+    /// Test whether the two system families differ.
+    #operator("!=")
+    fn differs(this, other: OperatingSystem): boolean {
+        return !this.equals(other);
+    }
+}
+
 /// Host queries copy their results into the supplied lifetime. Unsupported
 /// platform-specific queries raise ENOSYS or the native libuv error.
 final class System {
@@ -15,7 +107,13 @@ final class System {
     #native("lm_hostname")
     public fn hostname(ctx: Context): string;
 
-    /// Read the operating system name.
+    /// Identify the running host. An unfamiliar name yields OperatingSystem::Unknown.
+    /// A failed host query propagates the same error as System::name(ctx).
+    public fn os(): OperatingSystem {
+        return OperatingSystem::fromName(System::name(__local));
+    }
+
+    /// Read the unmodified operating system name reported by the host.
     #native("lm_os_name")
     public fn name(ctx: Context): string;
 

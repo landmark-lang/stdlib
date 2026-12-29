@@ -273,9 +273,28 @@ fn main() {
 | Declaration | Where it can be used |
 | --- | --- |
 | `public` | Wherever the declaring type or function is visible |
+| `__library__` | Within the declaring package, including its other namespaces and tests |
 | `internal` | Within the declaring namespace |
 | `exclusive` | Within the owning type and its implementations in the declaring namespace |
 | `classified` | Within the owning type's methods, including extensions in other namespaces |
+
+Use `__library__` for helpers shared by several modules of one package. For example, a module in `src/session.lmk` can declare a public type with a package-only method.
+
+```landmark
+class Session {
+    __library__ public fn reset(this) {
+        // Clear connection state here.
+    }
+}
+
+__library__ fn newSession(): Session {
+    return Session {};
+}
+```
+
+A sibling module can import `"self:session"` and call `newSession().reset()`. A different package can name `Session` but cannot call either helper, even through an import alias or during `comptime`. The same rule applies to `std`. All standard library modules share one boundary. Importing a standard module from your application leaves you outside it.
+
+A declaration takes one namespace modifier. Use `internal` for a single namespace or `__library__` for the entire package. Member restrictions such as `exclusive` still apply. Marking an `impl` block with `__library__` restricts every method in it.
 
 A `final` field can be initialized during construction and cannot be reassigned. An `impl Odometer { … }` block can add methods separately from the class declaration. For a `final class`, those additional methods must be in the declaring namespace.
 
@@ -753,6 +772,90 @@ The client sends one byte and prints the echoed `x`. Each accepted connection ha
 
 TCP preserves byte order. A single write can arrive across several reads. A read and a write may overlap. A second pending read on a stream or a second pending accept on a listener fails with `EBUSY`. `await connection.shutdown(ctx)` finishes the writable side while leaving the readable side open.
 
+### Sharing ports across event loops
+
+Create the listener inside a named `Thread::start` entry. Give each worker the same numeric address, nonzero port, backlog and options. Set `reusePort` on every participating listener. For an automatically chosen port, let the first worker bind to zero, then send its `localPort()` to the other workers through an `IntChannel`.
+
+```landmark
+let options = TcpListenOptions { reusePort: true };
+let listener = await TcpListener::listen(__local, "127.0.0.1", 8080, 128, options);
+defer listener.close();
+```
+
+The default keeps port sharing disabled. An IPv6 listener can also set `ipv6Only: true`. The boolean overload with one flag still means IPv6-only. With two flags the order is `ipv6Only, reusePort`. Unsupported port sharing reports an I/O error.
+
+The OS selects the receiving listener for each new connection. TCP sessions stay on that worker for their entire lifetime. On macOS, workers in one Landmark process accept from the same kernel queue through independent handles. Closing one listener leaves the others active. No ordering or equal distribution is guaranteed.
+
+#### HTTP workers
+
+Each worker creates the handler and any TLS configuration locally. This example starts three independent event loops. The first worker to exit ends the task group and the other monitors request cancellation of their threads.
+
+```landmark
+import "std:net/http1";
+import "std:net/http/request";
+import "std:net/http/response";
+
+fn respond(request: HttpRequest): HttpResponse {
+    return HttpResponse::text("worker {0} {1}".format(__local, [Thread::id(), request.target()]));
+}
+
+fn worker() {
+    let options = TcpListenOptions { reusePort: true };
+    let mut server = HttpServer::new("127.0.0.1", 8080, 128, options, respond);
+    server.start(64);
+}
+
+fn main() {
+    let count = 3;
+    let group = TaskGroup[Unit]::new(__local, count);
+    defer group.close();
+    let mut i = 0;
+    while i < count {
+        group.spawn(__local, fn() {
+            let job = Thread::start(__local, worker);
+            defer job.cancel();
+            await job;
+        });
+        i += 1;
+    }
+    await group.race(__local);
+}
+```
+
+`start()` allows up to 64 simultaneous clients per worker. Use `start(limit)` to choose a different connection limit. Both forms close the connection after one response.
+
+To allow HTTP/1.1 clients to reuse a connection, replace the call to `start` in the example with the following call.
+
+```landmark
+server.start(64, 1000);
+```
+
+Each worker can now serve 64 connections with up to 1,000 requests each. Both arguments must be positive. One connection holds a slot until it closes, including time spent waiting for another request. The server replies to pipelined requests in order. A client can end the session early with `Connection: close`. HTTP/1.0 requests always receive a closing response.
+
+The handler receives bodyless GET and HEAD requests. Use `verb()` for the method and `target()` for the path and query. For HEAD, the server sends the length of the handler's UTF-8 response in bytes and omits the payload. Other methods receive 405. The server accepts up to 8 KiB for the request line and headers together, with a ten-second deadline for each complete header section. HTTP/1.1 requires one nonempty Host field. Invalid framing, transfer coding and unsupported body lengths on GET or HEAD produce a closing 400 response. Omit Content-Length or send a single `Content-Length: 0`.
+
+For HTTPS, import `"std:net/tls"` and pass `TlsOptions` before `TcpListenOptions` in the constructor. A persistent connection performs the TLS handshake once.
+
+#### UDP workers
+
+Use `bindShared` for unconnected UDP servers. In each thread, receive a packet and reply to its original sender.
+
+```landmark
+let socket = await UdpSocket::bindShared(__local, "127.0.0.1", 8080, false);
+defer socket.close();
+forever {
+    lifetime packet;
+    let message = await socket.receive(packet, 4096);
+    if !message.truncated() {
+        await socket.sendTo(packet, message.data(), message.address(), message.port());
+    }
+}
+```
+
+The last argument is `ipv6Only`. Shared workers use `sendTo` because `connect` and `disconnect` would change peer filtering. Both operations raise `ENOTSUP`. On macOS, these workers share a kernel receive queue and socket settings within the process. On systems with independent load-balanced binds, the kernel may consistently route a given flow to one worker.
+
+For separate peer filters, multicast memberships or buffer settings, bind independent UDP sockets with `UdpBindOptions { reusePort: true }`. The OS chooses the recipient and can favor one socket on macOS. The independent `reuseAddress` option requests libuv's address reuse policy. The positional flags are `reuseAddress, ipv6Only, reusePort`. Omitting the final flag preserves the existing two-flag form.
+
 ### TLS streams
 
 Import `std:net/tls` to authenticate a peer and encrypt a TCP byte stream. The default `TlsVersion::Automatic` prefers TLS 1.3 and also accepts TLS 1.2. To require a specific version, set `TlsOptions.version` to `TlsVersion::Tls12` or `TlsVersion::Tls13`. Applications that use TLS need OpenSSL 3 headers and libraries at build time. Set `LMK_OPENSSL` to the absolute installation prefix if it is outside the compiler's search paths.
@@ -854,6 +957,25 @@ UDP sockets provide `trySendTo` for individual destinations and `trySend` after 
 `Environment::variables(ctx)` returns a snapshot of names and values. Use `currentDirectory(ctx)`, `homeDirectory(ctx)`, `temporaryDirectory(ctx)` and `executablePath(ctx)` to find host paths. A change through `setCurrentDirectory` affects all tasks in the process.
 
 Import `std:system` for `System::cpus(ctx)`, `interfaces(ctx)`, `currentUser(ctx)`, memory counters, load averages and OS details. `CurrentThread` queries priority and CPU affinity where supported. A scheduling change affects every task on that thread. A platform may report `ENOSYS` for an unsupported query.
+
+Use `System::os()` to identify the running host. It returns an `OperatingSystem` enum. You can compare variants with `==` and `!=` or handle all variants with `match`.
+
+```landmark
+import "std:system";
+
+fn main() {
+    let os = System::os();
+    if os == OperatingSystem::Unknown {
+        Console::printLine(System::name(__local));
+    } else {
+        Console::printLine(os.name());
+    }
+}
+```
+
+The variants are `Linux`, `Darwin`, `Windows`, `FreeBSD`, `OpenBSD`, `NetBSD`, `DragonFlyBSD`, `SunOS`, `AIX`, `Haiku` and `Unknown`. macOS reports `Darwin`. Hosts reporting the same kernel name share a variant, so a Linux distribution or an Apple platform cannot be identified from this value alone.
+
+`System::name(ctx)` returns the original system name. `OperatingSystem::fromName(name)` classifies that string, and `os.name()` gives the canonical spelling. For example, both `Windows_NT` and `MINGW32_NT-10.0` map to `OperatingSystem::Windows`. Unrecognized names yield `Unknown`. A failed system query raises an error.
 
 Import `std:io/process` to read `Process::id()`, `parentId()` and `usage(ctx)`. Send a signal to a live child with `child.sendSignal(number)` or to a positive process ID with `Signal::send(pid, number)`. Signal zero checks reachability. An open terminal reports its window size with `columns()` and `rows()`.
 

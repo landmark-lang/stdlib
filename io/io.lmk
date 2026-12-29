@@ -4,6 +4,17 @@ import "std:lmk/string";
 import "std:lmk/array";
 import "std:async/task";
 
+/// Serial protocol operations that suspend the current task until completion.
+/// The caller owns the stream and buffer exclusively until each call returns.
+/// Deadlines use absolute monotonic milliseconds.
+__library__ base TimedStream {
+    /// Fill the nonempty suffix at start. Zero means orderly EOF.
+    public fn readUntil(this, bytes: Array[byte], start: int, deadline: int): int;
+
+    /// Send the entire message or fail. A failed stream must be closed.
+    public fn writeUntil(this, data: string, deadline: int): int;
+}
+
 /// A sequential byte source. A positive capacity bounds the result.
 /// A successful empty read indicates EOF. A chunk may split UTF-8.
 base Reader {
@@ -20,6 +31,15 @@ base Writer {
 // Each operation starts immediately when scheduled. Use await to consume its
 // result or await operation.outcome() to inspect cancellation and I/O errors.
 
+/// TCP bind policy. The zero value keeps ordinary, exclusive listener binding.
+final class TcpListenOptions {
+    /// Reject IPv4-mapped connections. Requires an IPv6 bind address.
+    public ipv6Only: boolean;
+    /// Allow cooperating listeners to accept on one port. Enable on every
+    /// participant before binding. The OS chooses a listener per connection.
+    public reusePort: boolean;
+}
+
 /// Bind an IPv4 or IPv6 address. Port zero asks the OS to choose a free port.
 final class TcpListener {
     /// Borrow the OS descriptor. Do not close, poll, reconfigure or retain it beyond this handle’s lifetime.
@@ -29,6 +49,25 @@ final class TcpListener {
     /// Start a listener with explicit IPv6-only binding.
     #native("lm_tcp_listen_options")
     public fn listen(ctx: Context, address: string, port: int, backlog: int, ipv6Only: boolean): Task[TcpListener];
+
+    /// Bind with explicit IPv6 and port sharing policies. Pass the same numeric
+    /// address, nonzero port, backlog and options to every worker. On macOS,
+    /// cooperating loops in this process share one kernel accept queue.
+    public fn listen(ctx: Context, address: string, port: int, backlog: int, options: TcpListenOptions): Task[TcpListener] {
+        return TcpListener::listen(ctx, address, port, backlog, options.ipv6Only, options.reusePort);
+    }
+
+    /// Apply both socket flags before binding. Unsupported port sharing raises
+    /// an I/O error. Closing one listener leaves its peers running.
+    #native("lm_tcp_listen_flags")
+    public fn listen(
+        ctx: Context,
+        address: string,
+        port: int,
+        backlog: int,
+        ipv6Only: boolean,
+        reusePort: boolean
+    ): Task[TcpListener];
 
     /// Configure simultaneous accepts where supported.
     #native("lm_tcp_accepts")
@@ -46,6 +85,11 @@ final class TcpListener {
     #native("lm_tcp_listen")
     public fn listen(ctx: Context, address: string, port: int, backlog: int): Task[TcpListener];
 
+    /// Suspend an exclusive accept loop until its next session is ready.
+    /// The returned socket belongs to ctx, even if the listener later closes.
+    #native("lm_tcp_accept_session")
+    __library__ public fn acceptSession(this, ctx: Context): TcpConnection;
+
     /// Wait for the next client and return a separate connection for its byte stream.
     #native("lm_tcp_accept")
     public fn accept(this, ctx: Context): Task[TcpConnection];
@@ -61,6 +105,10 @@ final class TcpListener {
 
 /// Each connect or accept owns a separate socket. An empty read means EOF.
 final class TcpConnection {
+    /// Finish an exclusive protocol session on the current task before closing.
+    #native("lm_tcp_shutdown_until")
+    __library__ public fn shutdownUntil(this, deadline: int);
+
     /// Borrow the OS descriptor. Do not close, poll, reconfigure or retain it beyond this handle’s lifetime.
     #native("lm_descriptor")
     public unsafe fn descriptor(this): int;
@@ -149,11 +197,34 @@ impl Writer for TcpConnection {
     public fn write(this, ctx: Context, data: string): Task[int];
 }
 
+impl TimedStream for TcpConnection {
+    /// Borrow the destination until libuv stops reading, including on cancellation.
+    #native("lm_tcp_read_until")
+    __library__ public fn readUntil(this, bytes: Array[byte], start: int, deadline: int): int;
+
+    /// Send immediately if possible. Backpressure suspends only this task.
+    #native("lm_tcp_write_until")
+    __library__ public fn writeUntil(this, data: string, deadline: int): int;
+}
+
 impl Reader for TcpConnection {
     /// Read up to `capacity` bytes. An empty result means EOF. Only one read can be pending and a
     /// chunk can end inside a UTF-8 sequence.
     #native("lm_stream_read")
     public fn read(this, ctx: Context, capacity: int): Task[string];
+}
+
+/// UDP bind policy. The zero value leaves all flags disabled.
+final class UdpBindOptions {
+    /// Request libuv's address reuse policy, commonly used for multicast.
+    public reuseAddress: boolean;
+
+    /// Accept only IPv6 datagrams on an IPv6 bind address.
+    public ipv6Only: boolean;
+
+    /// Allow independent sockets to bind the same port. The OS selects
+    /// recipients and may consistently prefer one socket, especially on macOS.
+    public reusePort: boolean;
 }
 
 /// Receive one datagram at a time. A connected socket can use send without a destination.
@@ -217,6 +288,37 @@ final class UdpSocket {
     /// Remove the default destination without closing the socket.
     #native("lm_udp_disconnect")
     public fn disconnect(this);
+
+    /// Bind an unconnected worker on a shared unicast port. Use receive and
+    /// sendTo. Connect and disconnect raise ENOTSUP. On macOS these handles
+    /// share one kernel receive queue and socket settings within this process.
+    #native("lm_udp_bind_shared")
+    public fn bindShared(ctx: Context, address: string, port: int, ipv6Only: boolean): Task[UdpSocket];
+
+    /// Bind with named flags. All sockets sharing a unicast port should opt
+    /// into reusePort. Each socket keeps its own peer and multicast settings.
+    public fn bind(ctx: Context, address: string, port: int, options: UdpBindOptions): Task[UdpSocket] {
+        return UdpSocket::bind(
+            ctx,
+            address,
+            port,
+            options.reuseAddress,
+            options.ipv6Only,
+            options.reusePort
+        );
+    }
+
+    /// Apply address reuse, IPv6-only and port reuse before binding.
+    /// Failure to enable port sharing raises an I/O error.
+    #native("lm_udp_bind_flags")
+    public fn bind(
+        ctx: Context,
+        address: string,
+        port: int,
+        reuseAddress: boolean,
+        ipv6Only: boolean,
+        reusePort: boolean
+    ): Task[UdpSocket];
 
     /// Bind with explicit address reuse and IPv6-only flags.
     #native("lm_udp_bind_options")

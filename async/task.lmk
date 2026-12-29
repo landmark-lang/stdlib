@@ -2,6 +2,11 @@ import "std:lmk/context";
 import "std:lmk/core";
 import "std:lmk/result";
 
+/// The same monotonic clock used by task groups. Keep deadline usable when
+/// importing Task alone, without a circular dependency on the group module.
+#native("lm_monotonic_ms")
+internal fn taskClock(): int;
+
 /// A completed operation with no payload still has an awaitable result.
 final class Unit;
 
@@ -32,7 +37,7 @@ final class Task[type T] {
     /// @param ctx Lifetime of the timeout task.
     /// @param instant Absolute time in milliseconds from `monotonicMilliseconds()`.
     public fn deadline(this, ctx: Context, instant: int): Task[T] {
-        let now = monotonicMilliseconds();
+        let now = taskClock();
         if instant <= now {
             return this.timeout(ctx, 0);
         }
