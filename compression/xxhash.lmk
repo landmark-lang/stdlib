@@ -1,0 +1,104 @@
+import "std:crypto/words";
+import "std:lmk/array";
+import "std:lmk/core";
+import "std:lmk/integer";
+import "std:lmk/target";
+
+/// The largest 64-bit product plus a 64-bit addend still fits in 128 bits.
+/// Truncate only after both operations so checked arithmetic stays enabled.
+internal fn xxMultiply(x: uint, y: uint, add: uint): uint {
+    return (((x as uint128) * (y as uint128) + (add as uint128)) & (18446744073709551615 as uint128)) as uint;
+}
+
+/// Read one full lane from the verified stripe or tail. Assemble bytes
+/// explicitly so unaligned data and big-endian targets have the same hash.
+internal fn xxLane(data: Array[byte], pos: int): uint {
+    let lo = (data[pos] as uint) | ((data[pos + 1] as uint) << 8) | ((data[pos + 2] as uint) << 16) | ((data[pos + 3] as uint) << 24);
+    let hi = (data[pos + 4] as uint) | ((data[pos + 5] as uint) << 8) | ((data[pos + 6] as uint) << 16) | ((data[pos + 7] as uint) << 24);
+    return lo | (hi << 32);
+}
+
+/// Mix one little-endian lane into an XXH64 accumulator.
+internal fn xxRound(acc: uint, lane: uint): uint {
+    if comptime(Target::arch() == "aarch64") {
+        // Register-only operations. The hardware supplies the exact low
+        // 64 bits required by XXH64. The early output cannot alias p1.
+        let mut mixed = 0 as uint;
+        unsafe {
+            asm(
+                `madd %0, %1, %2, %3
+                 ror %0, %0, #33
+                 mul %0, %0, %4` : "=&r"(mixed) : "r"(lane),
+                "r"(14029467366897019727 as uint),
+                "r"(acc),
+                "r"(11400714785074694791 as uint)
+            );
+        }
+        return mixed;
+    }
+    let sum = xxMultiply(lane, 14029467366897019727 as uint, acc);
+    return xxMultiply(right64(sum, 33), 11400714785074694791 as uint, 0 as uint);
+}
+
+/// Fold one of the four independent stripe accumulators into the hash.
+internal fn xxMerge(hash: uint, acc: uint): uint {
+    return xxMultiply(
+        hash ^ xxRound(0 as uint, acc),
+        11400714785074694791 as uint,
+        9650029242287828579 as uint
+    );
+}
+
+/// Zstandard's optional content checksum is the low half of seed-zero XXH64.
+/// Hash only this frame's reconstructed bytes, excluding surrounding frames.
+__library__ fn zstdChecksum(data: Array[byte], start: int, end: int): int {
+    let p1 = 11400714785074694791 as uint;
+    let p2 = 14029467366897019727 as uint;
+    let p3 = 1609587929392839161 as uint;
+    let p4 = 9650029242287828579 as uint;
+    let p5 = 2870177450012600261 as uint;
+    let mut pos = start;
+    let mut h = p5;
+    if end - pos >= 32 {
+        let mut a = add64(p1, p2);
+        let mut b = p2;
+        let mut c = 0 as uint;
+        let mut d = 7046029288634856825 as uint;
+        while end - pos >= 32 {
+            a = xxRound(a, xxLane(data, pos));
+            b = xxRound(b, xxLane(data, pos + 8));
+            c = xxRound(c, xxLane(data, pos + 16));
+            d = xxRound(d, xxLane(data, pos + 24));
+            pos += 32;
+        }
+        h = add64(
+            add64(right64(a, 63), right64(b, 57)),
+            add64(right64(c, 52), right64(d, 46))
+        );
+        h = xxMerge(xxMerge(xxMerge(xxMerge(h, a), b), c), d);
+    }
+    h = add64(h, (end - start) as uint);
+    while end - pos >= 8 {
+        h = xxMultiply(right64(h ^ xxRound(0 as uint, xxLane(data, pos)), 37), p1, p4);
+        pos += 8;
+    }
+    if end - pos >= 4 {
+        h = xxMultiply(
+            right64(h ^ xxMultiply(loadLE(data, pos, 4), p1, 0 as uint), 41),
+            p2,
+            p3
+        );
+        pos += 4;
+    }
+    while pos < end {
+        h = xxMultiply(
+            right64(h ^ xxMultiply(data[pos] as uint, p5, 0 as uint), 53),
+            p1,
+            0 as uint
+        );
+        pos += 1;
+    }
+    h = xxMultiply(h ^ (h >> 33), p2, 0 as uint);
+    h = xxMultiply(h ^ (h >> 29), p3, 0 as uint);
+    return ((h ^ (h >> 32)) & 4294967295) as int;
+}

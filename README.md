@@ -1200,14 +1200,15 @@ Import `std:compression` to compress binary data. Choose the same format at both
 | `Deflate` | Raw DEFLATE blocks (RFC 1951) | The surrounding protocol supplies any checksum |
 | `Zlib` | Zlib header and DEFLATE stream (RFC 1950) | Adler-32 |
 | `Gzip` | One or more gzip members (RFC 1952) | CRC-32 and uncompressed size per member |
+| `Zstd` | One or more Zstandard frames (RFC 8878) | Content size and low 32 bits of XXH64 when present |
 
 ```landmark
 import "std:compression";
 
 fn main() {
     let message = "Landmark 🌊 Landmark 🌊 Landmark 🌊";
-    let packed = Gzip::compress(__local, message.bytes(__local));
-    let result = Gzip::decompress(__local, packed, 4096);
+    let packed = Zstd::compress(__local, message.bytes(__local));
+    let result = Zstd::decompress(__local, packed, 4096);
     let text = match result {
         Okay(bytes) => string::fromUtf8(__local, bytes).unwrapOr("Invalid UTF-8"),
         Err(problem) => problem.message(),
@@ -1216,9 +1217,13 @@ fn main() {
 }
 ```
 
-The example allows at most 4096 bytes of output. Choose a limit appropriate to the message you are expecting. For concatenated gzip members, the limit applies to their combined output. A negative limit or a stream that would exceed the limit returns an error with code `COMPRESSION_LIMIT`. A limit of zero accepts only an empty decoded message.
+The example allows at most 4096 bytes of output. Choose a limit appropriate to the message you are expecting. For concatenated gzip members or Zstandard frames, the limit applies to their combined output. A negative limit or a stream that would exceed the limit returns an error with code `COMPRESSION_LIMIT`. A limit of zero accepts only an empty decoded message.
 
-Invalid headers, truncated blocks, bad checksums and trailing garbage return `COMPRESSION_DATA`. Zlib streams that require a preset dictionary are unsupported. The decoder accepts stored blocks and both fixed and dynamic Huffman trees. The encoder chooses between stored blocks and fixed Huffman codes. These functions process complete buffers and allocate the returned bytes in `ctx`. Compressed bytes can contain zeroes and invalid UTF-8. Decode them before interpreting them as text.
+Invalid headers, truncated blocks, bad checksums and trailing garbage return `COMPRESSION_DATA`. These functions process complete buffers and allocate the returned bytes in `ctx`. Compressed bytes can contain zeroes and invalid UTF-8. Decode them before interpreting them as text.
+
+`Zstd::compress` writes a single frame with its content size and checksum. It uses back-references within each 128 KiB block and predefined entropy tables. A repeated byte can occupy a single run. Blocks that would grow are stored uncompressed. `Zstd::decompress` also accepts frames with unknown output sizes, Huffman-compressed literals and custom or reused sequence tables. Skippable metadata frames contribute no output. Use dictionary-free input. A nonzero dictionary ID returns `COMPRESSION_DICTIONARY`.
+
+`Deflate`, `Zlib` and `Gzip` accept stored blocks and both fixed and dynamic Huffman trees. Their encoders choose between stored blocks and fixed Huffman codes. Zlib streams that require a preset dictionary are unsupported.
 
 ## Randomness, encoding and cryptography
 

@@ -1,0 +1,289 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/integer";
+
+/// Index of the most significant bit of a positive integer.
+__library__ fn zstdLog(value: int): int {
+    let mut bits = 0;
+    let mut rest = value;
+    while rest > 1 {
+        bits += 1;
+        rest = rest >> 1;
+    }
+    return bits;
+}
+
+/// The small literal and match codes are direct. The remaining codes
+/// identify a power-of-two interval followed by that many extra bits.
+__library__ final class ZstdLengths {
+    public baseline: Array[int];
+    public width: Array[int];
+
+    /// Construct the length ranges from RFC 8878 tables 16 and 17.
+    public fn create(ctx: Context, matches: boolean): Self {
+        let mut count = 36;
+        let mut direct = 16;
+        let mut first = 0;
+        let mut large = 25;
+        if matches {
+            count = 53;
+            direct = 32;
+            first = 3;
+            large = 43;
+        }
+        let mut lengths = Self {
+            baseline: Array[int]::ofSize(ctx, count),
+            width: Array[int]::ofSize(ctx, count)
+        };
+        let regular = [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5];
+        let mut i = 0;
+        let mut value = first;
+        while i < count {
+            let mut width = 0;
+            if i >= large {
+                width = i - count + 17;
+            } else {
+                if i >= direct {
+                    width = regular[i - direct];
+                }
+            }
+            lengths.baseline[i] = value;
+            lengths.width[i] = width;
+            value += 1 << width;
+            i += 1;
+        }
+        return lengths;
+    }
+
+    /// Return the highest baseline that does not exceed the requested length.
+    public fn code(this, length: int): int {
+        let mut lo = 0;
+        let mut hi = this.baseline.size();
+        while hi - lo > 1 {
+            let mid = (lo + hi) >> 1;
+            if this.baseline[mid] > length {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return lo;
+    }
+}
+
+/// One finite state entropy decoding table. A state emits its symbol and
+/// selects its successor by adding width bits to the state's baseline.
+__library__ final class ZstdFse {
+    public log: int;
+    public symbol: Array[int];
+    public baseline: Array[int];
+    public width: Array[int];
+    public ready: boolean;
+
+    /// Allocate once per frame. Repeated tables keep their state across blocks.
+    public fn create(ctx: Context, capacity: int): Self {
+        return Self {
+            symbol: Array[int]::ofSize(ctx, capacity),
+            baseline: Array[int]::ofSize(ctx, capacity),
+            width: Array[int]::ofSize(ctx, capacity),
+        };
+    }
+
+    /// The three predefined distributions use a signed count of -1 for
+    /// low-probability symbols placed at the high end of the table.
+    public fn predefined(mut this, maximum: int): boolean {
+        if maximum == 35 {
+            return this.build(
+                6,
+                [
+                    4,
+                    3,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    1,
+                    1,
+                    1,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    3,
+                    2,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    -1,
+                    -1,
+                    -1,
+                    -1
+                ]
+            );
+        }
+        if maximum == 52 {
+            return this.build(
+                6,
+                [
+                    1,
+                    4,
+                    3,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    2,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    -1,
+                    -1,
+                    -1,
+                    -1,
+                    -1,
+                    -1,
+                    -1
+                ]
+            );
+        }
+        return this.build(
+            5,
+            [
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                2,
+                2,
+                2,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1
+            ]
+        );
+    }
+
+    /// Spread normalized counts around the table with the format's odd step.
+    /// Every slot is filled exactly once before deriving transition intervals.
+    public fn build(mut this, log: int, counts: Array[int]): boolean {
+        let size = 1 << log;
+        let mut next = Array[int]::ofSize(__local, counts.size());
+        let mut high = size;
+        let mut total = 0;
+        let mut i = 0;
+        while i < counts.size() {
+            if counts[i] == -1 {
+                high -= 1;
+                if high < 0 {
+                    return false;
+                }
+                this.symbol[high] = i;
+                next[i] = 1;
+            } else {
+                next[i] = counts[i];
+            }
+            total += next[i];
+            i += 1;
+        }
+        if total != size {
+            return false;
+        }
+        let step = (size >> 1) + (size >> 3) + 3;
+        let mut pos = 0;
+        i = 0;
+        while i < counts.size() {
+            let mut left = counts[i];
+            while left > 0 {
+                this.symbol[pos] = i;
+                pos = (pos + step) & (size - 1);
+                while pos >= high {
+                    pos = (pos + step) & (size - 1);
+                }
+                left -= 1;
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < size {
+            let code = this.symbol[i];
+            let n = next[code];
+            next[code] = n + 1;
+            let bits = log - zstdLog(n);
+            this.width[i] = bits;
+            this.baseline[i] = (n << bits) - size;
+            i += 1;
+        }
+        this.log = log;
+        this.ready = true;
+        return true;
+    }
+}

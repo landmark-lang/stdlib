@@ -1,0 +1,22 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/integer";
+
+/// Copy a verified range between distinct buffers without constructing
+/// slice objects or checking for overlap inside the hot loop.
+__library__ fn codecCopy(dest: Array[byte], offset: int, src: Array[byte], start: int, count: int) {
+    let mut out = dest;
+    let mut i = 0;
+    while i < count {
+        out[offset + i] = src[start + i];
+        i += 1;
+    }
+}
+
+/// Copy only the live prefix into the caller's arena. Scratch space stays local.
+__library__ fn codecBytes(ctx: Context, data: Array[byte], size: int): Array[byte] {
+    let result = Array[byte]::ofSize(ctx, size);
+    codecCopy(result, 0, data, 0, size);
+    return result;
+}

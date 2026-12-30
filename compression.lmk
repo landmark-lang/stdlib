@@ -1,3 +1,6 @@
+import "std:compression/buffer";
+import "std:compression/decode";
+import "std:compression/encode";
 import "std:lmk/array";
 import "std:lmk/context";
 import "std:lmk/core";
@@ -44,15 +47,25 @@ final class Gzip {
     }
 }
 
-/// Copy only the live prefix into the caller's arena. Scratch space stays local.
-internal fn codecBytes(ctx: Context, data: Array[byte], size: int): Array[byte] {
-    let mut result = Array[byte]::ofSize(ctx, size);
-    let mut i = 0;
-    while i < size {
-        result[i] = data[i];
-        i += 1;
+/// Zstandard frames (RFC 8878) without an external dictionary.
+final class Zstd {
+    /// Write one checksummed frame. Each block chooses between LZ77 with
+    /// predefined entropy tables, a single repeated byte, and raw data.
+    /// @param ctx Lifetime of the returned frame.
+    /// @param data Uncompressed binary input, which may be empty.
+    public fn compress(ctx: Context, data: Array[byte]): Array[byte] {
+        return zstdEncode(ctx, data);
     }
-    return result;
+
+    /// Read concatenated frames and skip metadata. Verify content sizes
+    /// and checksums where present. No partial output is returned on error.
+    /// @param ctx Lifetime of the decoded bytes.
+    /// @param data Complete Zstandard frames, including any skippable frames.
+    /// @param maxBytes Nonnegative upper bound on their combined output.
+    /// @returns Decoded bytes or COMPRESSION_LIMIT, COMPRESSION_DATA or COMPRESSION_DICTIONARY.
+    public fn decompress(ctx: Context, data: Array[byte], maxBytes: int): Result[Array[byte], Error] {
+        return zstdDecode(ctx, data, maxBytes);
+    }
 }
 
 /// Adler-32 uses two sums modulo the largest prime below 65536.

@@ -1,0 +1,787 @@
+import "std:compression/buffer";
+import "std:compression/entropy";
+import "std:compression/xxhash";
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/integer";
+import "std:lmk/result";
+import "std:lmk/string";
+
+/// Headers and normalized counts are read forwards. A nested section
+/// temporarily narrows end so corrupt counts cannot borrow the next section.
+internal class ZstdInput {
+    public data: Array[byte];
+    public at: int;
+    public end: int;
+    public bits: int;
+    public left: int;
+    public failed: boolean;
+
+    /// Read at most 40 little-endian bits, recording truncation once.
+    public fn read(mut this, width: int): int {
+        while this.left < width {
+            if this.at >= this.end {
+                this.failed = true;
+                return 0;
+            }
+            this.bits = this.bits | ((this.data[this.at] as int) << this.left);
+            this.at += 1;
+            this.left += 8;
+        }
+        let value = this.bits & ((1 << width) - 1);
+        this.bits = this.bits >> width;
+        this.left -= width;
+        return value;
+    }
+
+    /// Counts use a truncated binary code with an alphabet that shrinks
+    /// as slots are assigned. A zero count introduces runs of absent symbols.
+    public fn distribution(mut this, table: ZstdFse, maximum: int, maxLog: int): ZstdFse {
+        let mut result = table;
+        let log = this.read(4) + 5;
+        if log > maxLog {
+            this.failed = true;
+            return result;
+        }
+        let mut counts = Array[int]::ofSize(__local, maximum + 1);
+        let mut remaining = 1 << log;
+        let mut symbol = 0;
+        while remaining > 0 && symbol <= maximum && !this.failed {
+            let width = zstdLog(remaining + 1);
+            let threshold = (2 << width) - remaining - 2;
+            let mut value = this.read(width);
+            if value >= threshold && this.read(1) != 0 {
+                value += (1 << width) - threshold;
+            }
+            let freq = value - 1;
+            // A one-symbol alphabet needs RLE mode. A custom table with
+            // no state changes cannot terminate a weight stream.
+            if freq == (1 << log) {
+                this.failed = true;
+                return result;
+            }
+            counts[symbol] = freq;
+            symbol += 1;
+            if freq == -1 {
+                remaining -= 1;
+            } else {
+                remaining -= freq;
+            }
+            if freq == 0 {
+                let mut skip = 3;
+                while skip == 3 && symbol <= maximum && !this.failed {
+                    skip = this.read(2);
+                    symbol += skip;
+                }
+            }
+        }
+        this.bits = 0;
+        this.left = 0;
+        if this.failed || remaining != 0 || !result.build(log, counts) {
+            this.failed = true;
+        }
+        return result;
+    }
+
+    /// Select a predefined, one-symbol, custom, or previous sequence table.
+    public fn select(mut this, table: ZstdFse, mode: int, maximum: int): ZstdFse {
+        let mut result = table;
+        if mode == 0 {
+            if !result.predefined(maximum) {
+                this.failed = true;
+            }
+        }
+        if mode == 1 {
+            let symbol = this.read(8);
+            if symbol > maximum {
+                this.failed = true;
+                return result;
+            }
+            result.log = 0;
+            result.symbol[0] = symbol;
+            result.baseline[0] = 0;
+            result.width[0] = 0;
+            result.ready = true;
+        }
+        if mode == 2 {
+            let mut maxLog = 9;
+            if maximum == 31 {
+                maxLog = 8;
+            }
+            return this.distribution(table, maximum, maxLog);
+        }
+        if !result.ready {
+            this.failed = true;
+        }
+        return result;
+    }
+}
+
+/// Entropy streams run backwards from a mandatory high stop bit. The
+/// lower bound is local to one stream, even in a four-stream literal block.
+internal class ZstdBits {
+    public data: Array[byte];
+    public lower: int;
+    public pos: int;
+    public failed: boolean;
+
+    /// Exclude the stop bit and its byte padding from the readable range.
+    public fn open(data: Array[byte], start: int, end: int): Self {
+        if end <= start || end > data.size() || data[end - 1] == 0 {
+            return Self { failed: true };
+        }
+        return Self {
+            data: data,
+            lower: start * 8,
+            pos: (end - 1) * 8 + zstdLog(data[end - 1] as int)
+        };
+    }
+
+    /// Huffman lookup may peek beyond the last short code. Pad the
+    /// unobserved low bits with zero but never consume them.
+    public fn peek(this, width: int): int {
+        let mut start = this.pos - width;
+        let mut padding = 0;
+        if start < this.lower {
+            padding = this.lower - start;
+            start = this.lower;
+        }
+        let mut i = (this.pos + 7) >> 3;
+        let mut value = 0;
+        while i > (start >> 3) {
+            i -= 1;
+            value = (value << 8) | (this.data[i] as int);
+        }
+        return ((value >> (start & 7)) << padding) & ((1 << width) - 1);
+    }
+
+    /// Reject truncated offsets, state transitions and length fields.
+    public fn read(mut this, width: int): int {
+        if width > this.pos - this.lower || this.failed {
+            this.failed = true;
+            return 0;
+        }
+        if width == 0 {
+            return 0;
+        }
+        let value = this.peek(width);
+        this.pos -= width;
+        return value;
+    }
+}
+
+/// Prefix lookup table for all literal streams sharing the same tree.
+internal class ZstdHuffman {
+    public symbols: Array[byte];
+    public widths: Array[int];
+    public depth: int;
+
+    /// Interleaved FSE states describe up to 255 explicit weights. Once a
+    /// transition runs past the stream, the other state emits one last weight.
+    public fn weights(input: ZstdInput, values: Array[int]): int {
+        let mut source = input;
+        let table = source.distribution(ZstdFse::create(__local, 64), 11, 6);
+        if source.failed {
+            return 0;
+        }
+        let mut bits = ZstdBits::open(source.data, source.at, source.end);
+        let mut a = bits.read(table.log);
+        let mut b = bits.read(table.log);
+        let mut count = 0;
+        let mut weights = values;
+        while !bits.failed && count < 255 {
+            weights[count] = table.symbol[a];
+            count += 1;
+            let width = table.width[a];
+            if width > bits.pos - bits.lower {
+                if count == 255 {
+                    return 0;
+                }
+                weights[count] = table.symbol[b];
+                return count + 1;
+            }
+            let next = table.baseline[a] + bits.read(width);
+            a = b;
+            b = next;
+        }
+        return 0;
+    }
+
+    /// The omitted final weight must complete a power of two. Sort by
+    /// increasing weight then symbol and replicate short codes across slots.
+    public fn build(mut this, values: Array[int], count: int): boolean {
+        let mut weights = values;
+        let mut total = 0;
+        let mut i = 0;
+        while i < count {
+            let w = weights[i];
+            if w > 11 {
+                return false;
+            }
+            if w != 0 {
+                total += 1 << (w - 1);
+            }
+            i += 1;
+        }
+        if total == 0 || total >= 2048 {
+            return false;
+        }
+        this.depth = zstdLog(total) + 1;
+        let missing = (1 << this.depth) - total;
+        if (missing & (missing - 1)) != 0 {
+            return false;
+        }
+        weights[count] = zstdLog(missing) + 1;
+        let mut w = 1;
+        let mut slot = 0;
+        while w <= this.depth {
+            i = 0;
+            while i <= count {
+                if weights[i] == w {
+                    let end = slot + (1 << (w - 1));
+                    while slot < end {
+                        this.symbols[slot] = i as byte;
+                        this.widths[slot] = this.depth + 1 - w;
+                        slot += 1;
+                    }
+                }
+                i += 1;
+            }
+            if w == 1 && (slot < 2 || (slot & 1) != 0) {
+                return false;
+            }
+            w += 1;
+        }
+        return true;
+    }
+
+    /// Decode exactly count literals and require the stream to end on the
+    /// last symbol. Each jump-table partition is validated independently.
+    public fn stream(
+        this,
+        data: Array[byte],
+        start: int,
+        end: int,
+        dest: Array[byte],
+        offset: int,
+        count: int
+    ): boolean {
+        let mut bits = ZstdBits::open(data, start, end);
+        if bits.failed {
+            return false;
+        }
+        let mut output = dest;
+        let mut i = 0;
+        while i < count {
+            let slot = bits.peek(this.depth);
+            bits.pos -= this.widths[slot];
+            if bits.pos < bits.lower {
+                return false;
+            }
+            output[offset + i] = this.symbols[slot];
+            i += 1;
+        }
+        return bits.pos == bits.lower;
+    }
+}
+
+/// One decoder per call. Blocks reuse bounded literal and entropy storage.
+/// Frame boundaries reset the dictionary, repeat offsets and table validity.
+internal class ZstdDecoder {
+    public input: ZstdInput;
+    public limit: int;
+    public exceeded: boolean;
+    public dictionary: boolean;
+    public output: Array[byte];
+    public written: int;
+    public origin: int;
+    public window: int;
+    public frameSize: int;
+    public blockStart: int;
+    public blockLimit: int;
+    public rep1: int;
+    public rep2: int;
+    public rep3: int;
+    public literals: Array[byte];
+    public literalCount: int;
+    public tree: ZstdHuffman;
+    public ll: ZstdLengths;
+    public ml: ZstdLengths;
+    public lt: ZstdFse;
+    public mt: ZstdFse;
+    public ot: ZstdFse;
+
+    /// Reserve only verified output. Neither a large declared window nor
+    /// a caller's generous limit triggers a correspondingly large allocation.
+    public fn reserve(mut this, count: int): boolean {
+        if count > this.blockLimit - (this.written - this.blockStart) {
+            return false;
+        }
+        if this.frameSize >= 0 && count > this.frameSize - (this.written - this.origin) {
+            return false;
+        }
+        if count > this.limit - this.written {
+            this.exceeded = true;
+            return false;
+        }
+        let needed = this.written + count;
+        if needed > this.output.size() {
+            let mut capacity = this.output.size() * 2 + 256;
+            if capacity < needed {
+                capacity = needed;
+            }
+            if capacity > this.limit {
+                capacity = this.limit;
+            }
+            let next = Array[byte]::ofSize(__object, capacity);
+            if this.written > 0 {
+                codecCopy(next, 0, this.output, 0, this.written);
+            }
+            this.output = next;
+        }
+        return true;
+    }
+
+    /// Decode either paired nibbles or a length-delimited FSE weight stream.
+    public fn readTree(mut this): boolean {
+        if this.tree.symbols.size() == 0 {
+            this.tree.symbols = Array[byte]::ofSize(__object, 2048);
+            this.tree.widths = Array[int]::ofSize(__object, 2048);
+        }
+        let header = this.input.read(8);
+        let mut weights = Array[int]::ofSize(__local, 256);
+        let mut count = header - 127;
+        if header >= 128 {
+            let mut i = 0;
+            while i < count {
+                let pair = this.input.read(8);
+                weights[i] = pair >> 4;
+                weights[i + 1] = pair & 15;
+                i += 2;
+            }
+        } else {
+            if header == 0 || header > this.input.end - this.input.at {
+                return false;
+            }
+            let mut section = this.input;
+            section.end = section.at + header;
+            count = ZstdHuffman::weights(section, weights);
+            this.input.at = section.end;
+        }
+        return !this.input.failed && count > 0 && this.tree.build(weights, count);
+    }
+
+    /// A four-stream section has three explicit compressed lengths. Its
+    /// first three streams regenerate equal sizes, rounded up to whole bytes.
+    public fn huffman(mut this, four: boolean): boolean {
+        if this.tree.depth == 0 {
+            return false;
+        }
+        let size = this.literalCount;
+        if !four {
+            return this.tree.stream(
+                this.input.data,
+                this.input.at,
+                this.input.end,
+                this.literals,
+                0,
+                size
+            );
+        }
+        let group = (size + 3) >> 2;
+        if size < 6 || group * 3 > size {
+            return false;
+        }
+        let a = this.input.read(16);
+        let b = this.input.read(16);
+        let c = this.input.read(16);
+        let start = this.input.at;
+        let second = start + a;
+        let third = second + b;
+        let fourth = third + c;
+        if this.input.failed || fourth >= this.input.end {
+            return false;
+        }
+        return this.tree.stream(this.input.data, start, second, this.literals, 0, group) && this.tree.stream(this.input.data, second, third, this.literals, group, group) && this.tree.stream(this.input.data, third, fourth, this.literals, group * 2, group) && this.tree.stream(
+            this.input.data,
+            fourth,
+            this.input.end,
+            this.literals,
+            group * 3,
+            size - group * 3
+        );
+    }
+
+    /// Parse the variable-width literals header before touching its payload.
+    /// Type 3 reuses a previous Huffman tree from the same frame.
+    public fn readLiterals(mut this): boolean {
+        let header = this.input.read(8);
+        let kind = header & 3;
+        let format = (header >> 2) & 3;
+        let mut size = header >> 3;
+        let mut compressed = 0;
+        if kind < 2 {
+            if format == 1 || format == 3 {
+                size = (header >> 4) | (this.input.read(((format + 1) >> 1) * 8) << 4);
+            }
+        } else {
+            let mut width = 10;
+            if format > 1 {
+                width = 6 + 4 * format;
+            }
+            let fields = (header >> 4) | (this.input.read(2 * width - 4) << 4);
+            size = fields & ((1 << width) - 1);
+            compressed = fields >> width;
+        }
+        if this.input.failed || size > this.blockLimit {
+            return false;
+        }
+        if this.frameSize >= 0 && size > this.frameSize - (this.written - this.origin) {
+            return false;
+        }
+        if size > this.limit - this.written {
+            this.exceeded = true;
+            return false;
+        }
+        this.literalCount = size;
+        if size > this.literals.size() {
+            let mut capacity = this.literals.size() * 2 + 256;
+            if capacity < size {
+                capacity = size;
+            }
+            if capacity > 131072 {
+                capacity = 131072;
+            }
+            this.literals = Array[byte]::ofSize(__object, capacity);
+        }
+        if kind == 0 {
+            if size > this.input.end - this.input.at {
+                return false;
+            }
+            if size > 0 {
+                codecCopy(this.literals, 0, this.input.data, this.input.at, size);
+            }
+            this.input.at += size;
+            return true;
+        }
+        if kind == 1 {
+            let value = this.input.read(8) as byte;
+            let mut i = 0;
+            while i < size {
+                this.literals[i] = value;
+                i += 1;
+            }
+            return !this.input.failed;
+        }
+        let blockEnd = this.input.end;
+        if compressed > blockEnd - this.input.at {
+            return false;
+        }
+        this.input.end = this.input.at + compressed;
+        if kind == 2 && !this.readTree() {
+            return false;
+        }
+        if !this.huffman(format != 0) {
+            return false;
+        }
+        this.input.at = this.input.end;
+        this.input.end = blockEnd;
+        return true;
+    }
+
+    /// Codes 1..3 select recent offsets. A zero literal run shifts those
+    /// choices by one, introducing the special first-offset-minus-one case.
+    public fn distance(mut this, value: int, run: int): int {
+        let mut offset = value - 3;
+        if value <= 3 {
+            let mut index = value;
+            if run == 0 {
+                index += 1;
+            }
+            if index == 1 {
+                return this.rep1;
+            }
+            if index == 2 {
+                offset = this.rep2;
+                this.rep2 = this.rep1;
+                this.rep1 = offset;
+                return offset;
+            }
+            offset = this.rep3;
+            if index == 4 {
+                offset = this.rep1 - 1;
+            }
+        }
+        this.rep3 = this.rep2;
+        this.rep2 = this.rep1;
+        this.rep1 = offset;
+        return offset;
+    }
+
+    /// Execute interleaved literal, offset and match states. Match bytes
+    /// must be copied forwards, since overlapping runs extend their own source.
+    public fn sequences(mut this, count: int): boolean {
+        let modes = this.input.read(8);
+        if (modes & 3) != 0 || count > this.blockLimit / 3 {
+            return false;
+        }
+        // Raw, run-length and literals-only blocks never need these tables.
+        if this.lt.symbol.size() == 0 {
+            this.ll = ZstdLengths::create(__object, false);
+            this.ml = ZstdLengths::create(__object, true);
+            this.lt = ZstdFse::create(__object, 512);
+            this.mt = ZstdFse::create(__object, 512);
+            this.ot = ZstdFse::create(__object, 256);
+        }
+        this.lt = this.input.select(this.lt, modes >> 6, 35);
+        this.ot = this.input.select(this.ot, (modes >> 4) & 3, 31);
+        this.mt = this.input.select(this.mt, (modes >> 2) & 3, 52);
+        if this.input.failed {
+            return false;
+        }
+        let mut bits = ZstdBits::open(this.input.data, this.input.at, this.input.end);
+        let mut ls = bits.read(this.lt.log);
+        let mut os = bits.read(this.ot.log);
+        let mut ms = bits.read(this.mt.log);
+        let mut used = 0;
+        let mut i = 0;
+        while i < count {
+            let lc = this.lt.symbol[ls];
+            let oc = this.ot.symbol[os];
+            let mc = this.mt.symbol[ms];
+            let value = (1 << oc) + bits.read(oc);
+            let length = this.ml.baseline[mc] + bits.read(this.ml.width[mc]);
+            let run = this.ll.baseline[lc] + bits.read(this.ll.width[lc]);
+            if bits.failed || run > this.literalCount - used || !this.reserve(run + length) {
+                return false;
+            }
+            let distance = this.distance(value, run);
+            if distance < 1 || distance > this.window || distance > this.written - this.origin + run {
+                return false;
+            }
+            let mut j = 0;
+            while j < run {
+                this.output[this.written + j] = this.literals[used + j];
+                j += 1;
+            }
+            used += run;
+            this.written += run;
+            let end = this.written + length;
+            while this.written < end {
+                this.output[this.written] = this.output[this.written - distance];
+                this.written += 1;
+            }
+            i += 1;
+            if i < count {
+                ls = this.lt.baseline[ls] + bits.read(this.lt.width[ls]);
+                ms = this.mt.baseline[ms] + bits.read(this.mt.width[ms]);
+                os = this.ot.baseline[os] + bits.read(this.ot.width[os]);
+            }
+        }
+        if bits.failed || bits.pos != bits.lower {
+            return false;
+        }
+        this.input.at = this.input.end;
+        return this.tail(used);
+    }
+
+    /// Copy all literals left over after the last sequence.
+    public fn tail(mut this, used: int): boolean {
+        let count = this.literalCount - used;
+        if !this.reserve(count) {
+            return false;
+        }
+        if count > 0 {
+            codecCopy(this.output, this.written, this.literals, used, count);
+            this.written += count;
+        }
+        return true;
+    }
+
+    /// No sequences means no mode byte, state tables or entropy bitstream.
+    public fn compressed(mut this): boolean {
+        if !this.readLiterals() {
+            return false;
+        }
+        let first = this.input.read(8);
+        let mut count = first;
+        if first == 255 {
+            count = 32512 + this.input.read(16);
+        }
+        if first >= 128 && first < 255 {
+            count = ((first - 128) << 8) + this.input.read(8);
+        }
+        if this.input.failed {
+            return false;
+        }
+        if count == 0 {
+            return this.input.at == this.input.end && this.tail(0);
+        }
+        return this.sequences(count);
+    }
+
+    /// Both the compressed size and regenerated size are bounded by the
+    /// smaller of the frame window and 128 KiB. RLE consumes just one byte.
+    public fn block(mut this, kind: int, size: int): boolean {
+        this.blockStart = this.written;
+        if size > this.blockLimit || kind == 3 {
+            return false;
+        }
+        if kind == 1 {
+            let value = this.input.read(8) as byte;
+            if this.input.failed || !this.reserve(size) {
+                return false;
+            }
+            let end = this.written + size;
+            while this.written < end {
+                this.output[this.written] = value;
+                this.written += 1;
+            }
+            return true;
+        }
+        if size > this.input.end - this.input.at {
+            return false;
+        }
+        if kind == 0 {
+            if !this.reserve(size) {
+                return false;
+            }
+            if size > 0 {
+                codecCopy(this.output, this.written, this.input.data, this.input.at, size);
+            }
+            this.written += size;
+            this.input.at += size;
+            return true;
+        }
+        let end = this.input.end;
+        this.input.end = this.input.at + size;
+        let valid = this.compressed();
+        this.input.end = end;
+        return valid;
+    }
+
+    /// Decode one ordinary frame. Content size is optional for streams
+    /// with a separate window descriptor. Check all eight bytes of large
+    /// sizes before converting them to a signed array length.
+    public fn frame(mut this): boolean {
+        let flags = this.input.read(8);
+        if (flags & 8) != 0 {
+            return false;
+        }
+        let single = (flags & 32) != 0;
+        if !single {
+            let descriptor = this.input.read(8);
+            let unit = 1 << (10 + (descriptor >> 3));
+            this.window = unit + (unit >> 3) * (descriptor & 7);
+        }
+        let dict = flags & 3;
+        if dict != 0 && this.input.read(8 << (dict - 1)) != 0 {
+            this.dictionary = true;
+            return false;
+        }
+        let format = flags >> 6;
+        let mut size = -1;
+        if format == 0 && single {
+            size = this.input.read(8);
+        }
+        if format == 1 {
+            size = 256 + this.input.read(16);
+        }
+        if format >= 2 {
+            size = this.input.read(32);
+        }
+        if format == 3 {
+            let high = this.input.read(32);
+            if high > 2147483647 {
+                this.exceeded = true;
+                return false;
+            }
+            size = size | (high << 32);
+        }
+        if this.input.failed {
+            return false;
+        }
+        if size > this.limit - this.written {
+            this.exceeded = true;
+            return false;
+        }
+        if single {
+            this.window = size;
+        }
+        this.blockLimit = this.window;
+        if this.blockLimit > 131072 {
+            this.blockLimit = 131072;
+        }
+        this.origin = this.written;
+        this.frameSize = size;
+        this.rep1 = 1;
+        this.rep2 = 4;
+        this.rep3 = 8;
+        this.lt.ready = false;
+        this.mt.ready = false;
+        this.ot.ready = false;
+        this.tree.depth = 0;
+        let mut last = false;
+        while !last {
+            let header = this.input.read(24);
+            last = (header & 1) != 0;
+            if this.input.failed || !this.block((header >> 1) & 3, header >> 3) {
+                return false;
+            }
+        }
+        if size >= 0 && size != this.written - this.origin {
+            return false;
+        }
+        if (flags & 4) != 0 {
+            let expected = this.input.read(32);
+            return !this.input.failed && expected == zstdChecksum(this.output, this.origin, this.written);
+        }
+        return true;
+    }
+
+    /// Concatenate ordinary frames and skip length-delimited metadata.
+    /// Invalid magic, trailing garbage and incomplete frames are errors.
+    public fn decode(mut this): boolean {
+        if this.input.end == 0 {
+            return false;
+        }
+        while this.input.at < this.input.end {
+            let magic = this.input.read(32);
+            if magic >= 407710288 && magic <= 407710303 {
+                let size = this.input.read(32);
+                if this.input.failed || size > this.input.end - this.input.at {
+                    return false;
+                }
+                this.input.at += size;
+            } else {
+                if magic != 4247762216 || !this.frame() {
+                    return false;
+                }
+            }
+        }
+        return !this.input.failed;
+    }
+}
+
+/// Keep the output in a temporary arena until every frame has passed
+/// size, history, entropy-stream and optional content checksum validation.
+__library__ fn zstdDecode(ctx: Context, data: Array[byte], maxBytes: int): Result[Array[byte], Error] {
+    if maxBytes < 0 {
+        return Err(Error::new("Negative decompression limit", "COMPRESSION_LIMIT"));
+    }
+    let mut decoder = ZstdDecoder {
+        input: ZstdInput { data: data, end: data.size() },
+        limit: maxBytes,
+    };
+    if !decoder.decode() {
+        if decoder.exceeded {
+            return Err(Error::new("Decompressed data exceeds maxBytes", "COMPRESSION_LIMIT"));
+        }
+        if decoder.dictionary {
+            return Err(Error::new("Zstandard frame requires an external dictionary", "COMPRESSION_DICTIONARY"));
+        }
+        return Err(Error::new("Invalid or truncated Zstandard data", "COMPRESSION_DATA"));
+    }
+    return Okay(codecBytes(ctx, decoder.output, decoder.written));
+}

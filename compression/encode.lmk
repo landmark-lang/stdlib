@@ -1,0 +1,304 @@
+import "std:compression/buffer";
+import "std:compression/entropy";
+import "std:compression/xxhash";
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/integer";
+
+/// Byte-aligned headers and the little-endian sequence bitstream share a buffer.
+internal class ZstdWriter {
+    public data: Array[byte];
+    public used: int;
+    public bits: int;
+    public pending: int;
+
+    /// Append a field of at most 32 bits. The sequence decoder reads the
+    /// fields in reverse order but preserves the order of bits in each field.
+    public fn write(mut this, value: int, width: int) {
+        this.bits = this.bits | ((value & ((1 << width) - 1)) << this.pending);
+        this.pending += width;
+        while this.pending >= 8 {
+            this.data[this.used] = (this.bits & 255) as byte;
+            this.used += 1;
+            this.bits = this.bits >> 8;
+            this.pending -= 8;
+        }
+    }
+
+    /// Include the content size and checksum. Two-byte sizes are biased by 256.
+    public fn header(mut this, size: int) {
+        this.write(4247762216, 32);
+        if size < 256 {
+            this.write(36, 8);
+            this.write(size, 8);
+            return;
+        }
+        if size < 65792 {
+            this.write(100, 8);
+            this.write(size - 256, 16);
+            return;
+        }
+        if size <= 131072 {
+            this.write(164, 8);
+            this.write(size, 32);
+            return;
+        }
+        // Multiple independent blocks only need a 128 KiB decoder window.
+        // Advertising the full input size here would penalize streaming readers.
+        let mut flags = 132;
+        if size > 4294967295 {
+            flags = 196;
+        }
+        this.write(flags, 8);
+        this.write(56, 8);
+        this.write(size, 32);
+        if size > 4294967295 {
+            this.write(size >> 32, 32);
+        }
+    }
+
+    /// Emit a raw literal section, followed by the sequence count. The
+    /// five-byte minimum match bounds the count below the three-byte case.
+    public fn literals(mut this, data: Array[byte], size: int, count: int) {
+        if size < 32 {
+            this.write(size << 3, 8);
+        } else {
+            if size < 4096 {
+                this.write((size << 4) | 4, 16);
+            } else {
+                this.write((size << 4) | 12, 24);
+            }
+        }
+        codecCopy(this.data, this.used, data, 0, size);
+        this.used += size;
+        if count < 128 {
+            this.write(count, 8);
+        } else {
+            this.write(128 + (count >> 8), 8);
+            this.write(count, 8);
+        }
+        this.write(0, 8);
+    }
+}
+
+/// For each symbol and successor state, cache the unique predecessor
+/// whose decoding interval contains that successor. This lets both
+/// directions share the same normalized distributions and table builder.
+internal class ZstdInverse {
+    public table: ZstdFse;
+    public states: Array[int];
+
+    /// Invert a predefined alphabet once for all blocks of the frame.
+    public fn create(ctx: Context, maximum: int): Self {
+        let mut table = ZstdFse::create(ctx, 64);
+        table.predefined(maximum);
+        let size = 1 << table.log;
+        let mut states = Array[int]::ofSize(ctx, (maximum + 1) * size);
+        let mut state = 0;
+        while state < size {
+            let start = table.symbol[state] * size + table.baseline[state];
+            let mut i = 0;
+            while i < (1 << table.width[state]) {
+                states[start + i] = state;
+                i += 1;
+            }
+            state += 1;
+        }
+        return Self { table: table, states: states };
+    }
+
+    /// A last symbol has no state transition, so any successor will do.
+    public fn previous(this, code: int, successor: int): int {
+        return this.states[(code << this.table.log) + successor];
+    }
+}
+
+/// A reusable 128 KiB block workspace. Offsets always refer to explicit
+/// matches within this block, independent of the decoder's repeat history.
+internal class ZstdEncoder {
+    public ll: ZstdLengths;
+    public ml: ZstdLengths;
+    public literalTable: ZstdInverse;
+    public matchTable: ZstdInverse;
+    public offsetTable: ZstdInverse;
+    public latest: Array[int];
+    public literals: Array[byte];
+    public runs: Array[int];
+    public lengths: Array[int];
+    public offsets: Array[int];
+    public scratch: ZstdWriter;
+    public out: ZstdWriter;
+
+    /// Allocate the sequence workspace only on the first match. Each
+    /// sequence replaces at least five bytes and consumes at most 66 bits,
+    /// so twice the block size covers even an expanding trial encoding.
+    public fn prepare(mut this, capacity: int) {
+        let count = capacity / 5;
+        this.ll = ZstdLengths::create(__object, false);
+        this.ml = ZstdLengths::create(__object, true);
+        this.literalTable = ZstdInverse::create(__object, 35);
+        this.matchTable = ZstdInverse::create(__object, 52);
+        this.offsetTable = ZstdInverse::create(__object, 28);
+        this.literals = Array[byte]::ofSize(__object, capacity);
+        this.runs = Array[int]::ofSize(__object, count);
+        this.lengths = Array[int]::ofSize(__object, count);
+        this.offsets = Array[int]::ofSize(__object, count);
+        this.scratch.data = Array[byte]::ofSize(__object, 2 * capacity + 32);
+    }
+
+    /// Walk sequences backwards, interleaving state changes with raw
+    /// length and offset bits. The final set bit marks the stream boundary.
+    public fn sequences(mut this, count: int) {
+        let mut ls = 0;
+        let mut ms = 0;
+        let mut os = 0;
+        let mut i = count;
+        while i > 0 {
+            i -= 1;
+            let lc = this.ll.code(this.runs[i]);
+            let mc = this.ml.code(this.lengths[i]);
+            let oc = zstdLog(this.offsets[i]);
+            let lp = this.literalTable.previous(lc, ls);
+            let mp = this.matchTable.previous(mc, ms);
+            let op = this.offsetTable.previous(oc, os);
+            if i < count - 1 {
+                this.scratch.write(
+                    os - this.offsetTable.table.baseline[op],
+                    this.offsetTable.table.width[op]
+                );
+                this.scratch.write(
+                    ms - this.matchTable.table.baseline[mp],
+                    this.matchTable.table.width[mp]
+                );
+                this.scratch.write(
+                    ls - this.literalTable.table.baseline[lp],
+                    this.literalTable.table.width[lp]
+                );
+            }
+            this.scratch.write(this.runs[i] - this.ll.baseline[lc], this.ll.width[lc]);
+            this.scratch.write(this.lengths[i] - this.ml.baseline[mc], this.ml.width[mc]);
+            this.scratch.write(this.offsets[i], oc);
+            ls = lp;
+            ms = mp;
+            os = op;
+        }
+        this.scratch.write(ms, 6);
+        this.scratch.write(os, 5);
+        this.scratch.write(ls, 6);
+        this.scratch.write(1, 8 - this.scratch.pending);
+    }
+
+    /// Greedy LZ77 search. Positions are stored plus one so zero means
+    /// absent. Absolute positions avoid clearing the hash between blocks.
+    public fn compress(mut this, data: Array[byte], start: int, end: int): boolean {
+        if this.latest.size() == 0 {
+            let mut slots = 256;
+            while slots < end - start && slots < 65536 {
+                slots *= 2;
+            }
+            this.latest = Array[int]::ofSize(__object, slots);
+        }
+        let mut count = 0;
+        let mut size = 0;
+        let mut anchor = start;
+        let mut pos = start;
+        while pos <= end - 5 {
+            let key = (data[pos] as int) | ((data[pos + 1] as int) << 8) | ((data[pos + 2] as int) << 16) | ((data[pos + 3] as int) << 24);
+            let slot = ((key * 1327217885) >> 16) & (this.latest.size() - 1);
+            let previous = this.latest[slot] - 1;
+            this.latest[slot] = pos + 1;
+            let mut length = 0;
+            if previous >= start {
+                while pos + length < end && data[previous + length] == data[pos + length] {
+                    length += 1;
+                }
+            }
+            if length < 5 {
+                pos += 1;
+            } else {
+                if this.runs.size() == 0 {
+                    this.prepare(end - start);
+                }
+                let run = pos - anchor;
+                codecCopy(this.literals, size, data, anchor, run);
+                size += run;
+                this.runs[count] = run;
+                this.lengths[count] = length;
+                this.offsets[count] = pos - previous + 3;
+                count += 1;
+                pos += length;
+                anchor = pos;
+            }
+        }
+        if count == 0 {
+            return false;
+        }
+        codecCopy(this.literals, size, data, anchor, end - anchor);
+        this.scratch.used = 0;
+        this.scratch.literals(this.literals, size + (end - anchor), count);
+        this.sequences(count);
+        return this.scratch.used < end - start;
+    }
+
+    /// Pick a one-byte run, a compressed block, or a raw fallback. Only
+    /// the winning representation is copied to the final frame.
+    public fn block(mut this, data: Array[byte], start: int, end: int) {
+        let mut last = 0;
+        if end == data.size() {
+            last = 1;
+        }
+        let mut i = start + 1;
+        while i < end && data[i] == data[start] {
+            i += 1;
+        }
+        if i == end && end - start > 1 {
+            this.out.write(((end - start) << 3) | 2 | last, 24);
+            this.out.write(data[start] as int, 8);
+            return;
+        }
+        if end - start > 8 && this.compress(data, start, end) {
+            this.out.write((this.scratch.used << 3) | 4 | last, 24);
+            codecCopy(
+                this.out.data,
+                this.out.used,
+                this.scratch.data,
+                0,
+                this.scratch.used
+            );
+            this.out.used += this.scratch.used;
+            return;
+        }
+        this.out.write(((end - start) << 3) | last, 24);
+        codecCopy(this.out.data, this.out.used, data, start, end - start);
+        this.out.used += end - start;
+    }
+}
+
+/// Produce a single dictionary-free frame with a bounded block workspace.
+__library__ fn zstdEncode(ctx: Context, data: Array[byte]): Array[byte] {
+    let out = ZstdWriter {
+        data: Array[byte]::ofSize(__local, data.size() + (data.size() / 131072) * 3 + 32)
+    };
+
+    let mut capacity = data.size();
+    if capacity > 131072 {
+        capacity = 131072;
+    }
+    let mut encoder = ZstdEncoder { out: out };
+    encoder.out.header(data.size());
+    let mut start = 0;
+    while true {
+        let mut end = start + capacity;
+        if end > data.size() {
+            end = data.size();
+        }
+        encoder.block(data, start, end);
+        if end == data.size() {
+            break;
+        }
+        start = end;
+    }
+    encoder.out.write(zstdChecksum(data, 0, data.size()), 32);
+    return codecBytes(ctx, encoder.out.data, encoder.out.used);
+}
