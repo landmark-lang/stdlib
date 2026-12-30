@@ -1,13 +1,472 @@
-import "std:lmk/core";
-import "std:lmk/context";
 import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/integer";
+import "std:lmk/result";
+import "std:crypto/words";
 
-/// Compute SHA-256 over all bytes, including embedded zeroes.
-/// @returns A 32-byte digest in `ctx`.
-#native("lm_crypto_sha256")
-fn sha256(ctx: Context, data: Array[byte]): Array[byte];
+/// SHA-256 digest of a binary message, including embedded zero bytes.
+fn sha256(ctx: Context, data: Array[byte]): Array[byte] {
+    return sha2(ctx, data, false);
+}
 
-/// Authenticate every byte of `data` with HMAC-SHA-256.
-/// @returns A 32-byte tag in `ctx`.
-#native("lm_crypto_hmac256")
-fn hmacSha256(ctx: Context, key: Array[byte], data: Array[byte]): Array[byte];
+/// SHA-512 core shared by Ed25519 and HMAC.
+__library__ fn hash512(ctx: Context, data: Array[byte]): Array[byte] {
+    return sha2(ctx, data, true);
+}
+
+/// Incremental SHA-2. Handles share the same state, including completion.
+/// Call finish exactly once or destroy to discard a partial digest.
+final class Sha2 {
+    exclusive state: Array[uint];
+    exclusive constants: Array[uint];
+    exclusive schedule: Array[uint];
+    exclusive position: Array[int];
+    exclusive width: int;
+
+    /// Start a SHA-256 digest.
+    public fn start256(ctx: Context): Self {
+        return Sha2::start(ctx, false);
+    }
+
+    /// Start a SHA-512 digest.
+    public fn start512(ctx: Context): Self {
+        return Sha2::start(ctx, true);
+    }
+
+    /// The upper halves of the SHA-512 constants give the SHA-256 values.
+    internal fn start(ctx: Context, wide: boolean): Self {
+        let mut state: Array[uint] = [
+            7640891576956012808 as uint,
+            13503953896175478587 as uint,
+            4354685564936845355 as uint,
+            11912009170470909681 as uint,
+            5840696475078001361 as uint,
+            11170449401992604703 as uint,
+            2270897969802886507 as uint,
+            6620516959819538809 as uint
+        ];
+        let mut constants: Array[uint] = [
+            4794697086780616226 as uint,
+            8158064640168781261 as uint,
+            13096744586834688815 as uint,
+            16840607885511220156 as uint,
+            4131703408338449720 as uint,
+            6480981068601479193 as uint,
+            10538285296894168987 as uint,
+            12329834152419229976 as uint,
+            15566598209576043074 as uint,
+            1334009975649890238 as uint,
+            2608012711638119052 as uint,
+            6128411473006802146 as uint,
+            8268148722764581231 as uint,
+            9286055187155687089 as uint,
+            11230858885718282805 as uint,
+            13951009754708518548 as uint,
+            16472876342353939154 as uint,
+            17275323862435702243 as uint,
+            1135362057144423861 as uint,
+            2597628984639134821 as uint,
+            3308224258029322869 as uint,
+            5365058923640841347 as uint,
+            6679025012923562964 as uint,
+            8573033837759648693 as uint,
+            10970295158949994411 as uint,
+            12119686244451234320 as uint,
+            12683024718118986047 as uint,
+            13788192230050041572 as uint,
+            14330467153632333762 as uint,
+            15395433587784984357 as uint,
+            489312712824947311 as uint,
+            1452737877330783856 as uint,
+            2861767655752347644 as uint,
+            3322285676063803686 as uint,
+            5560940570517711597 as uint,
+            5996557281743188959 as uint,
+            7280758554555802590 as uint,
+            8532644243296465576 as uint,
+            9350256976987008742 as uint,
+            10552545826968843579 as uint,
+            11727347734174303076 as uint,
+            12113106623233404929 as uint,
+            14000437183269869457 as uint,
+            14369950271660146224 as uint,
+            15101387698204529176 as uint,
+            15463397548674623760 as uint,
+            17586052441742319658 as uint,
+            1182934255886127544 as uint,
+            1847814050463011016 as uint,
+            2177327727835720531 as uint,
+            2830643537854262169 as uint,
+            3796741975233480872 as uint,
+            4115178125766777443 as uint,
+            5681478168544905931 as uint,
+            6601373596472566643 as uint,
+            7507060721942968483 as uint,
+            8399075790359081724 as uint,
+            8693463985226723168 as uint,
+            9568029438360202098 as uint,
+            10144078919501101548 as uint,
+            10430055236837252648 as uint,
+            11840083180663258601 as uint,
+            13761210420658862357 as uint,
+            14299343276471374635 as uint,
+            14566680578165727644 as uint,
+            15097957966210449927 as uint,
+            16922976911328602910 as uint,
+            17689382322260857208 as uint,
+            500013540394364858 as uint,
+            748580250866718886 as uint,
+            1242879168328830382 as uint,
+            1977374033974150939 as uint,
+            2944078676154940804 as uint,
+            3659926193048069267 as uint,
+            4368137639120453308 as uint,
+            4836135668995329356 as uint,
+            5532061633213252278 as uint,
+            6448918945643986474 as uint,
+            6902733635092675308 as uint,
+            7801388544844847127 as uint
+        ];
+        let mut width = 64;
+        let mut rounds = 80;
+
+        let mut i = 0;
+        if !wide {
+            width = 32;
+            rounds = 64;
+
+            while i < rounds {
+                if i < 8 {
+                    state[i] = state[i] >> 32;
+                }
+                constants[i] = constants[i] >> 32;
+                i += 1;
+            }
+        }
+
+        let mut h = Array[uint]::ofSize(ctx, 8);
+        let mut k = Array[uint]::ofSize(ctx, rounds);
+        i = 0;
+        while i < rounds {
+            if i < 8 {
+                h[i] = state[i];
+            }
+            k[i] = constants[i];
+            i += 1;
+        }
+        return Self {
+            state: h,
+            constants: k,
+            schedule: Array[uint]::ofSize(ctx, rounds),
+            position: Array[int]::ofSize(ctx, 1),
+            width: width
+        };
+    }
+
+    /// FIPS 180-4 compression of the first sixteen words of the schedule.
+    exclusive fn compress(this) {
+        let mut state = this.state;
+        let constants = this.constants;
+        let mut w = this.schedule;
+        let width = this.width;
+        let wide = width == 64;
+        let rounds = constants.size();
+        let mut mask = uint::max();
+        if !wide {
+            mask = 4294967295 as uint;
+        }
+        let mut i = 16;
+        while i < rounds {
+            let x = w[i - 15];
+            let y = w[i - 2];
+            let mut p = 0 as uint;
+            let mut q = 0 as uint;
+            if wide {
+                p = right64(x, 1) ^ right64(x, 8) ^ (x >> 7);
+                q = right64(y, 19) ^ right64(y, 61) ^ (y >> 6);
+                w[i] = add64(add64(p, q), add64(w[i - 16], w[i - 7]));
+            } else {
+                // These sums fit in 64 bits. Keep the low half after addition.
+                p = ((x >> 7) | (x << 25)) ^ ((x >> 18) | (x << 14)) ^ (x >> 3);
+                q = ((y >> 17) | (y << 15)) ^ ((y >> 19) | (y << 13)) ^ (y >> 10);
+                w[i] = ((p & mask) + (q & mask) + w[i - 16] + w[i - 7]) & mask;
+            }
+            i += 1;
+        }
+        let mut a = state[0];
+        let mut b = state[1];
+        let mut c = state[2];
+        let mut d = state[3];
+        let mut e = state[4];
+        let mut f = state[5];
+        let mut g = state[6];
+        let mut h = state[7];
+
+        i = 0;
+        while i < rounds {
+            let mut p = 0 as uint;
+            let mut q = 0 as uint;
+            if wide {
+                p = right64(a, 28) ^ right64(a, 34) ^ right64(a, 39);
+                q = right64(e, 14) ^ right64(e, 18) ^ right64(e, 41);
+            } else {
+                p = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
+                q = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+            }
+            let choose = g ^ (e & (f ^ g));
+            let majority = (a & b) ^ ((a ^ b) & c);
+            let mut nextE = 0 as uint;
+            let mut nextA = 0 as uint;
+            if wide {
+                let t = add64(add64(h, q), add64(choose, add64(constants[i], w[i])));
+                nextE = add64(d, t);
+                nextA = add64(t, add64(p, majority));
+            } else {
+                let t = h + (q & mask) + choose + constants[i] + w[i];
+                nextE = (d + t) & mask;
+                nextA = (t + (p & mask) + majority) & mask;
+            }
+            h = g;
+            g = f;
+            f = e;
+            e = nextE;
+            d = c;
+            c = b;
+            b = a;
+            a = nextA;
+            i += 1;
+        }
+        state[0] = add64(state[0], a) & mask;
+        state[1] = add64(state[1], b) & mask;
+        state[2] = add64(state[2], c) & mask;
+        state[3] = add64(state[3], d) & mask;
+        state[4] = add64(state[4], e) & mask;
+        state[5] = add64(state[5], f) & mask;
+        state[6] = add64(state[6], g) & mask;
+        state[7] = add64(state[7], h) & mask;
+    }
+
+    /// Absorb a byte without retaining any caller-owned input buffers.
+    exclusive fn put(this, pos: int, x: uint) {
+        let mut w = this.schedule;
+        let bytes = this.width / 8;
+        let index = (pos / bytes) % 16;
+        if pos % bytes == 0 {
+            w[index] = x;
+        } else {
+            w[index] = (w[index] << 8) | x;
+        }
+        if (pos + 1) % (bytes * 16) == 0 {
+            this.compress();
+        }
+    }
+
+    /// Add another message segment. Segments need no block alignment.
+    public fn update(this, data: Array[byte]) {
+        let mut pos = this.position;
+        if pos.size() == 0 || pos[0] < 0 {
+            raise(Error::new("Inactive SHA-2 digest", "EBADF"));
+        }
+        if data.size() > 2305843009213693951 - pos[0] {
+            raise(Error::new("SHA-2 message too long", "EOVERFLOW"));
+        }
+        let mut i = 0;
+        while i < data.size() {
+            this.put(pos[0] + i, data[i] as uint);
+            i += 1;
+        }
+        pos[0] += data.size();
+    }
+
+    /// Append SHA-2 padding, return the digest and clear the shared state.
+    public fn finish(this, ctx: Context): Array[byte] {
+        if this.position.size() == 0 || this.position[0] < 0 {
+            raise(Error::new("Inactive SHA-2 digest", "EBADF"));
+        }
+        defer this.destroy();
+        let size = this.width * 2;
+        let bytes = this.width / 8;
+        let length = this.position[0];
+        let bits = (length as uint) << 3;
+        let total = ((length + 2 * bytes + size) / size) * size;
+        this.put(length, 128 as uint);
+        let mut i = length + 1;
+        while i < total - 8 {
+            this.put(i, 0 as uint);
+            i += 1;
+        }
+        while i < total {
+            this.put(i, (bits >> (((total - 1 - i) * 8) as uint)) & 255);
+            i += 1;
+        }
+        let mut out = Array[byte]::ofSize(ctx, this.width);
+        i = 0;
+        while i < this.width {
+            out[i] = ((this.state[i / bytes] >> (((bytes - 1 - i % bytes) * 8) as uint)) & 255) as byte;
+            i += 1;
+        }
+        return out;
+    }
+
+    /// Reuse the compression schedule for SLH-DSA's one-block suffixes.
+    /// The prefix is one complete SHA-256 block and the suffix includes
+    /// its final padding. All arguments are private to the tree operation.
+    __library__ fn suffix256(this, prefix: Sha2, block: Array[byte], output: Array[byte]) {
+        let mut w = this.schedule;
+        let mut state = this.state;
+        let mut out = output;
+        let mut i = 0;
+        while i < 16 {
+            if i < 8 {
+                state[i] = prefix.state[i];
+            }
+            let p = i * 4;
+            w[i] = ((block[p] as uint) << 24) | ((block[p + 1] as uint) << 16) | ((block[p + 2] as uint) << 8) | (block[p + 3] as uint);
+            i += 1;
+        }
+        this.compress();
+        i = 0;
+        while i < 16 {
+            out[i] = ((state[i / 4] >> (((3 - i % 4) * 8) as uint)) & 255) as byte;
+            i += 1;
+        }
+    }
+
+    /// Invalidate all aliases and erase the message schedule.
+    public fn destroy(this) {
+        if this.position.size() != 0 {
+            let mut pos = this.position;
+            pos[0] = -1;
+            erase(this.state);
+            erase(this.schedule);
+        }
+    }
+}
+
+/// Share compression and padding between single- and multipart callers.
+internal fn sha2(ctx: Context, data: Array[byte], wide: boolean): Array[byte] {
+    if wide {
+        let hash = Sha2::start512(__local);
+        hash.update(data);
+        return hash.finish(ctx);
+    }
+    let hash = Sha2::start256(__local);
+    hash.update(data);
+    return hash.finish(ctx);
+}
+
+/// Authenticate an arbitrary binary message with a full HMAC-SHA-256 tag.
+fn hmacSha256(ctx: Context, key: Array[byte], data: Array[byte]): Array[byte] {
+    return hmac(ctx, key, data, false);
+}
+
+/// Return the full 64-byte HMAC-SHA-512 tag.
+fn hmacSha512(ctx: Context, key: Array[byte], data: Array[byte]): Array[byte] {
+    return hmac(ctx, key, data, true);
+}
+
+/// Return the first 32 bytes of HMAC-SHA-512, the crypto_auth format.
+fn hmacSha512256(ctx: Context, key: Array[byte], data: Array[byte]): Array[byte] {
+    let full = hmacSha512(__local, key, data);
+    defer erase(full);
+    let tag = Array[byte]::ofSize(ctx, 32);
+    transfer(tag, 0, full, 0, 32);
+    return tag;
+}
+
+/// RFC 2104 authentication with a bounded working set. Finish or destroy
+/// once. All handle copies share the inner and outer digest states.
+final class Hmac {
+    exclusive inner: Sha2;
+    exclusive outer: Sha2;
+    exclusive truncate: boolean;
+
+    /// Initialize HMAC-SHA-256 with a binary key.
+    public fn start256(ctx: Context, key: Array[byte]): Self {
+        return Hmac::start(ctx, key, false, false);
+    }
+
+    /// Initialize HMAC-SHA-512 with a binary key.
+    public fn start512(ctx: Context, key: Array[byte]): Self {
+        return Hmac::start(ctx, key, true, false);
+    }
+
+    /// Initialize the truncated 32-byte HMAC-SHA-512 variant.
+    public fn start512256(ctx: Context, key: Array[byte]): Self {
+        return Hmac::start(ctx, key, true, true);
+    }
+
+    /// Hash oversized keys once, then absorb both full padded key blocks.
+    internal fn start(ctx: Context, key: Array[byte], wide: boolean, truncate: boolean): Self {
+        let mut size = 64;
+        if wide {
+            size = 128;
+        }
+        let mut material = key;
+        if key.size() > size {
+            material = sha2(__local, key, wide);
+        }
+        let mut pad = Array[byte]::ofSize(__local, size);
+        defer erase(pad);
+        transfer(pad, 0, material, 0, material.size());
+        if key.size() > size {
+            erase(material);
+        }
+        let inner = Sha2::start(ctx, wide);
+        let outer = Sha2::start(ctx, wide);
+        let mut i = 0;
+        while i < size {
+            pad[i] = pad[i] ^ (54 as byte);
+            i += 1;
+        }
+        inner.update(pad);
+        i = 0;
+        while i < size {
+            pad[i] = pad[i] ^ (106 as byte);
+            i += 1;
+        }
+        outer.update(pad);
+        return Self { inner: inner, outer: outer, truncate: truncate };
+    }
+
+    /// Authenticate another segment, including an empty segment.
+    public fn update(this, data: Array[byte]) {
+        this.inner.update(data);
+    }
+
+    /// Return the tag and invalidate all aliases.
+    public fn finish(this, ctx: Context): Array[byte] {
+        defer this.destroy();
+        let digest = this.inner.finish(__local);
+        defer erase(digest);
+        this.outer.update(digest);
+        if this.truncate {
+            let full = this.outer.finish(__local);
+            defer erase(full);
+            return portion(ctx, full, 0, 32);
+        }
+        return this.outer.finish(ctx);
+    }
+
+    /// Finalize and compare an entire tag, rejecting length mismatches.
+    public fn verify(this, tag: Array[byte]): boolean {
+        let expected = this.finish(__local);
+        defer erase(expected);
+        return equalBytes(expected, tag);
+    }
+
+    /// Clear both digest states after an interrupted operation.
+    public fn destroy(this) {
+        this.inner.destroy();
+        this.outer.destroy();
+    }
+}
+
+/// Authenticate a single message with the same multipart implementation.
+internal fn hmac(ctx: Context, key: Array[byte], data: Array[byte], wide: boolean): Array[byte] {
+    let state = Hmac::start(__local, key, wide, false);
+    defer state.destroy();
+    state.update(data);
+    return state.finish(ctx);
+}

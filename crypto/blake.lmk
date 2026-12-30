@@ -1,0 +1,398 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/integer";
+import "std:lmk/result";
+import "std:crypto/words";
+
+/// Mix a column or diagonal of the BLAKE2b state with two message words.
+internal fn mix(state: Array[uint], a: int, b: int, c: int, d: int, x: uint, y: uint) {
+    let mut v = state;
+    v[a] = add64(add64(v[a], v[b]), x);
+    v[d] = right64(v[d] ^ v[a], 32);
+    v[c] = add64(v[c], v[d]);
+    v[b] = right64(v[b] ^ v[c], 24);
+    v[a] = add64(add64(v[a], v[b]), y);
+    v[d] = right64(v[d] ^ v[a], 16);
+    v[c] = add64(v[c], v[d]);
+    v[b] = right64(v[b] ^ v[c], 63);
+}
+
+/// Sequential BLAKE2b (RFC 7693). Keyed hashing starts with a complete
+/// zero-padded key block. Only the last block receives the finalization flag.
+__library__ fn blake(ctx: Context, data: Array[byte], key: Array[byte], length: int): Array[byte] {
+    return configuredBlake(ctx, data, key, length, 0 as uint, 0 as uint);
+}
+
+/// For crypto_kdf the little-endian identifier and eight-byte application
+/// context occupy the low halves of the salt and personalization fields.
+__library__ fn configuredBlake(
+    ctx: Context,
+    data: Array[byte],
+    key: Array[byte],
+    length: int,
+    salt: uint,
+    personal: uint
+): Array[byte] {
+    let hash = Blake2b::initialize(__local, key, length, salt, 0 as uint, personal, 0 as uint);
+    defer hash.destroy();
+    hash.update(data);
+    return hash.finish(ctx);
+}
+
+/// Sequential BLAKE2b. A complete block remains pending until the next
+/// byte arrives so the last block always receives the finalization flag.
+final class Blake2b {
+    exclusive hash: Array[uint];
+    exclusive iv: Array[uint];
+    exclusive sigma: Array[int];
+    exclusive scratch: Array[uint];
+    exclusive words: Array[uint];
+    exclusive block: Array[byte];
+    exclusive counts: Array[int];
+    exclusive length: int;
+
+    /// Start with a 16..64-byte output and an empty or 16..64-byte key.
+    public fn start(ctx: Context, key: Array[byte], length: int): Self {
+        let zero = Array[byte]::ofSize(__local, 16);
+        return Blake2b::personalized(ctx, key, length, zero, zero);
+    }
+
+    /// Set the complete 16-byte salt and 16-byte personalization string.
+    public fn personalized(
+        ctx: Context,
+        key: Array[byte],
+        length: int,
+        salt: Array[byte],
+        personal: Array[byte]
+    ): Self {
+        if length < 16 || (key.size() != 0 && key.size() < 16) || salt.size() != 16 || personal.size() != 16 {
+            raise(Error::new("Invalid BLAKE2b parameters", "EINVAL"));
+        }
+        return Blake2b::initialize(
+            ctx,
+            key,
+            length,
+            loadLE(salt, 0, 8),
+            loadLE(salt, 8, 8),
+            loadLE(personal, 0, 8),
+            loadLE(personal, 8, 8)
+        );
+    }
+
+    /// Initialize the sequential parameter block, including both halves
+    /// of the salt and personalization fields.
+    internal fn initialize(
+        ctx: Context,
+        key: Array[byte],
+        length: int,
+        salt: uint,
+        saltHi: uint,
+        personal: uint,
+        personalHi: uint
+    ): Self {
+        if length < 1 || length > 64 || key.size() > 64 {
+            raise(Error::new("Invalid BLAKE2b size", "EINVAL"));
+        }
+        let iv: Array[uint] = [
+            7640891576956012808 as uint,
+            13503953896175478587 as uint,
+            4354685564936845355 as uint,
+            11912009170470909681 as uint,
+            5840696475078001361 as uint,
+            11170449401992604703 as uint,
+            2270897969802886507 as uint,
+            6620516959819538809 as uint
+        ];
+        let sigma: Array[int] = [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            14,
+            10,
+            4,
+            8,
+            9,
+            15,
+            13,
+            6,
+            1,
+            12,
+            0,
+            2,
+            11,
+            7,
+            5,
+            3,
+            11,
+            8,
+            12,
+            0,
+            5,
+            2,
+            15,
+            13,
+            10,
+            14,
+            3,
+            6,
+            7,
+            1,
+            9,
+            4,
+            7,
+            9,
+            3,
+            1,
+            13,
+            12,
+            11,
+            14,
+            2,
+            6,
+            5,
+            10,
+            4,
+            0,
+            15,
+            8,
+            9,
+            0,
+            5,
+            7,
+            2,
+            4,
+            10,
+            15,
+            14,
+            1,
+            11,
+            12,
+            6,
+            8,
+            3,
+            13,
+            2,
+            12,
+            6,
+            10,
+            0,
+            11,
+            8,
+            3,
+            4,
+            13,
+            7,
+            5,
+            15,
+            14,
+            1,
+            9,
+            12,
+            5,
+            1,
+            15,
+            14,
+            13,
+            4,
+            10,
+            0,
+            7,
+            6,
+            3,
+            9,
+            2,
+            8,
+            11,
+            13,
+            11,
+            7,
+            14,
+            12,
+            1,
+            3,
+            9,
+            5,
+            0,
+            15,
+            4,
+            8,
+            6,
+            2,
+            10,
+            6,
+            15,
+            14,
+            9,
+            11,
+            3,
+            0,
+            8,
+            12,
+            2,
+            13,
+            7,
+            1,
+            4,
+            10,
+            5,
+            10,
+            2,
+            8,
+            4,
+            7,
+            6,
+            1,
+            5,
+            15,
+            11,
+            9,
+            14,
+            3,
+            12,
+            13,
+            0
+        ];
+
+        let mut h = Array[uint]::ofSize(ctx, 8);
+        let mut initial = Array[uint]::ofSize(ctx, 8);
+        let mut order = Array[int]::ofSize(ctx, 160);
+        let mut i = 0;
+        while i < 160 {
+            order[i] = sigma[i];
+            if i < 8 {
+                h[i] = iv[i];
+                initial[i] = iv[i];
+            }
+            i += 1;
+        }
+        h[4] = h[4] ^ salt;
+        h[5] = h[5] ^ saltHi;
+        h[6] = h[6] ^ personal;
+        h[7] = h[7] ^ personalHi;
+        h[0] = h[0] ^ 16842752 ^ ((key.size() as uint) << 8) ^ (length as uint);
+        let block = Array[byte]::ofSize(ctx, 128);
+        let mut counts = Array[int]::ofSize(ctx, 2);
+        if key.size() > 0 {
+            transfer(block, 0, key, 0, key.size());
+            counts[0] = 128;
+        }
+        return Self {
+            hash: h,
+            iv: initial,
+            sigma: order,
+            block: block,
+            counts: counts,
+            length: length,
+            scratch: Array[uint]::ofSize(ctx, 16),
+            words: Array[uint]::ofSize(ctx, 16)
+        };
+    }
+
+    /// Process a block with an exact byte counter, excluding final padding.
+    exclusive fn compress(this, last: boolean) {
+        let mut h = this.hash;
+        let mut v = this.scratch;
+        let mut m = this.words;
+        let sigma = this.sigma;
+        let mut counts = this.counts;
+        counts[1] += counts[0];
+        let mut i = 0;
+        while i < 16 {
+            m[i] = loadLE(this.block, 8 * i, 8);
+            if i < 8 {
+                v[i] = h[i];
+                v[i + 8] = this.iv[i];
+            }
+            i += 1;
+        }
+        v[12] = v[12] ^ (counts[1] as uint);
+        if last {
+            v[14] = v[14] ^ uint::max();
+        }
+        let mut round = 0;
+        while round < 12 {
+            let k = 16 * (round % 10);
+            mix(v, 0, 4, 8, 12, m[sigma[k + 0]], m[sigma[k + 1]]);
+            mix(v, 1, 5, 9, 13, m[sigma[k + 2]], m[sigma[k + 3]]);
+            mix(v, 2, 6, 10, 14, m[sigma[k + 4]], m[sigma[k + 5]]);
+            mix(v, 3, 7, 11, 15, m[sigma[k + 6]], m[sigma[k + 7]]);
+            mix(v, 0, 5, 10, 15, m[sigma[k + 8]], m[sigma[k + 9]]);
+            mix(v, 1, 6, 11, 12, m[sigma[k + 10]], m[sigma[k + 11]]);
+            mix(v, 2, 7, 8, 13, m[sigma[k + 12]], m[sigma[k + 13]]);
+            mix(v, 3, 4, 9, 14, m[sigma[k + 14]], m[sigma[k + 15]]);
+
+            round += 1;
+        }
+        i = 0;
+        while i < 8 {
+            h[i] = h[i] ^ v[i] ^ v[8 + i];
+            i += 1;
+        }
+
+        erase(this.block);
+        counts[0] = 0;
+    }
+
+    /// Add another segment while retaining at most 128 pending bytes.
+    public fn update(this, data: Array[byte]) {
+        let mut counts = this.counts;
+        if counts.size() == 0 || counts[0] < 0 {
+            raise(Error::new("Inactive BLAKE2b digest", "EBADF"));
+        }
+        let mut i = 0;
+        while i < data.size() {
+            if counts[0] == 128 {
+                this.compress(false);
+            }
+            let mut n = 128 - counts[0];
+            if n > data.size() - i {
+                n = data.size() - i;
+            }
+            transfer(this.block, counts[0], data, i, n);
+            counts[0] += n;
+            i += n;
+        }
+    }
+
+    /// Return the configured digest and invalidate every alias.
+    public fn finish(this, ctx: Context): Array[byte] {
+        if this.counts.size() == 0 || this.counts[0] < 0 {
+            raise(Error::new("Inactive BLAKE2b digest", "EBADF"));
+        }
+        defer this.destroy();
+        this.compress(true);
+        let mut out = Array[byte]::ofSize(ctx, this.length);
+        let mut i = 0;
+        while i < this.length {
+            out[i] = ((this.hash[i / 8] >> (((i % 8) * 8) as uint)) & 255) as byte;
+            i += 1;
+        }
+        return out;
+    }
+
+    /// Discard the buffered key, message and working state.
+    public fn destroy(this) {
+        let mut counts = this.counts;
+        if counts.size() != 0 {
+            counts[0] = -1;
+            erase(this.hash);
+            erase(this.block);
+            erase(this.scratch);
+            erase(this.words);
+        }
+    }
+}

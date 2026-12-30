@@ -1,0 +1,377 @@
+import "std:lmk/core";
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:crypto/words";
+
+/// Keccak-p[1600] in x + 5*y order. TurboSHAKE uses the last twelve
+/// rounds. SHA-3 and SHAKE use all twenty-four.
+internal fn permute(
+    state: Array[uint],
+    start: int,
+    rotation: Array[int],
+    constants: Array[uint],
+    scratch: Array[uint]
+) {
+    let mut a = state;
+    let mut b = scratch;
+    let mut round = start;
+    while round < 24 {
+        // Theta forms the parity of each column before modifying the state.
+        let mut x = 0;
+        while x < 5 {
+            b[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+            x += 1;
+        }
+        x = 0;
+        while x < 5 {
+            let d = b[(x + 4) % 5] ^ right64(b[(x + 1) % 5], 63);
+            let mut i = x;
+            while i < 25 {
+                a[i] = a[i] ^ d;
+                i += 5;
+            }
+            x += 1;
+        }
+        // Rho rotates each lane and pi places it in the new row.
+        b[0] = a[0];
+        let mut i = 1;
+        while i < 25 {
+            let y = i / 5;
+            x = i % 5;
+            b[y + 5 * ((2 * x + 3 * y) % 5)] = right64(a[i], 64 - rotation[i]);
+            i += 1;
+        }
+        // Chi must read each original row. Iota breaks round symmetry.
+        i = 0;
+        while i < 25 {
+            x = 0;
+            while x < 5 {
+                a[i + x] = b[i + x] ^ ((uint::max() ^ b[i + (x + 1) % 5]) & b[i + (x + 2) % 5]);
+                x += 1;
+            }
+            i += 5;
+        }
+        a[0] = a[0] ^ constants[round];
+        round += 1;
+    }
+}
+
+/// Incremental SHA-3, SHAKE and TurboSHAKE. All aliases share one
+/// absorb/squeeze position. After the first squeeze no input is accepted.
+final class Keccak {
+    exclusive state: Array[uint];
+    exclusive scratch: Array[uint];
+    exclusive rotation: Array[int];
+    exclusive constants: Array[uint];
+    exclusive control: Array[int];
+    exclusive rate: int;
+    exclusive suffix: int;
+    exclusive first: int;
+    exclusive fixed: boolean;
+
+    /// Start SHA3-256, finalized with finish().
+    public fn sha256(ctx: Context): Self {
+        return Keccak::start(ctx, 136, 6, 0);
+    }
+
+    /// Start SHA3-512, finalized with finish().
+    public fn sha512(ctx: Context): Self {
+        return Keccak::start(ctx, 72, 6, 0);
+    }
+
+    /// Start SHAKE128 with a 168-byte rate.
+    public fn shake128(ctx: Context): Self {
+        return Keccak::start(ctx, 168, 31, 0);
+    }
+
+    /// Start SHAKE256 with a 136-byte rate.
+    public fn shake256(ctx: Context): Self {
+        return Keccak::start(ctx, 136, 31, 0);
+    }
+
+    /// Use the SHAKE128 rate with a protocol-defined domain byte.
+    public fn shake128(ctx: Context, domain: byte): Self {
+        return Keccak::start(ctx, 168, domain as int, 0, false);
+    }
+
+    /// Use the SHAKE256 rate with a protocol-defined domain byte.
+    public fn shake256(ctx: Context, domain: byte): Self {
+        return Keccak::start(ctx, 136, domain as int, 0, false);
+    }
+
+    /// Start TurboSHAKE128 with a domain byte in 1..127 inclusive.
+    public fn turbo128(ctx: Context, domain: int): Self {
+        return Keccak::start(ctx, 168, domain, 12);
+    }
+
+    /// Start TurboSHAKE256 with a domain byte in 1..127 inclusive.
+    public fn turbo256(ctx: Context, domain: int): Self {
+        return Keccak::start(ctx, 136, domain, 12);
+    }
+
+    /// Store fixed rotation offsets, iota constants and reusable scratch.
+    internal fn start(ctx: Context, rate: int, suffix: int, first: int): Self {
+        return Keccak::start(ctx, rate, suffix, first, suffix == 6 && first == 0);
+    }
+
+    /// Track fixed-output mode independently of the chosen domain.
+    exclusive fn start(ctx: Context, rate: int, suffix: int, first: int, fixed: boolean): Self {
+        if first == 12 && (suffix < 1 || suffix > 127) {
+            raise(Error::new("Invalid Keccak domain", "EINVAL"));
+        }
+        let rotations: Array[int] = [
+            0,
+            1,
+            62,
+            28,
+            27,
+            36,
+            44,
+            6,
+            55,
+            20,
+            3,
+            10,
+            43,
+            25,
+            39,
+            41,
+            45,
+            15,
+            21,
+            8,
+            18,
+            2,
+            61,
+            56,
+            14
+        ];
+        let constants: Array[uint] = [
+            1 as uint,
+            32898 as uint,
+            9223372036854808714 as uint,
+            9223372039002292224 as uint,
+            32907 as uint,
+            2147483649 as uint,
+            9223372039002292353 as uint,
+            9223372036854808585 as uint,
+            138 as uint,
+            136 as uint,
+            2147516425 as uint,
+            2147483658 as uint,
+            2147516555 as uint,
+            9223372036854775947 as uint,
+            9223372036854808713 as uint,
+            9223372036854808579 as uint,
+            9223372036854808578 as uint,
+            9223372036854775936 as uint,
+            32778 as uint,
+            9223372039002259466 as uint,
+            9223372039002292353 as uint,
+            9223372036854808704 as uint,
+            2147483649 as uint,
+            9223372039002292232 as uint
+        ];
+
+        let mut r = Array[int]::ofSize(ctx, 25);
+        let mut k = Array[uint]::ofSize(ctx, 24);
+        let mut i = 0;
+        while i < 25 {
+            r[i] = rotations[i];
+            if i < 24 {
+                k[i] = constants[i];
+            }
+            i += 1;
+        }
+        return Self {
+            state: Array[uint]::ofSize(ctx, 25),
+            scratch: Array[uint]::ofSize(ctx, 25),
+            rotation: r,
+            constants: k,
+            control: Array[int]::ofSize(ctx, 2),
+            rate: rate,
+            suffix: suffix,
+            fixed: fixed,
+            first: first
+        };
+    }
+
+    /// Apply the selected round count without allocating another state.
+    exclusive fn step(this) {
+        permute(this.state, this.first, this.rotation, this.constants, this.scratch);
+    }
+
+    /// Absorb arbitrary binary segments, including unaligned tails.
+    public fn update(this, data: Array[byte]) {
+        let mut ctl = this.control;
+        if ctl.size() == 0 || ctl[1] != 0 {
+            raise(Error::new("Keccak is not absorbing", "EBADF"));
+        }
+        let mut a = this.state;
+        let mut p = 0;
+        let mut n = ctl[0];
+        while p < data.size() {
+            if n % 8 == 0 && data.size() - p >= 8 {
+                a[n / 8] = a[n / 8] ^ loadLE(data, p, 8);
+                p += 8;
+                n += 8;
+            } else {
+                a[n / 8] = a[n / 8] ^ ((data[p] as uint) << (((n % 8) * 8) as uint));
+                p += 1;
+                n += 1;
+            }
+            if n == this.rate {
+                this.step();
+                n = 0;
+            }
+        }
+        ctl[0] = n;
+    }
+
+    /// Insert the delimited suffix exactly once and resume output at
+    /// the previous call's byte position, including at block boundaries.
+    exclusive fn read(this, ctx: Context, length: int): Array[byte] {
+        let mut ctl = this.control;
+        if ctl.size() == 0 || ctl[1] < 0 {
+            raise(Error::new("Inactive Keccak state", "EBADF"));
+        }
+        if length < 0 {
+            raise(Error::new("Invalid Keccak output length", "EINVAL"));
+        }
+        let mut a = this.state;
+        let mut n = ctl[0];
+        if ctl[1] == 0 {
+            a[n / 8] = a[n / 8] ^ ((this.suffix as uint) << (((n % 8) * 8) as uint));
+            a[this.rate / 8 - 1] = a[this.rate / 8 - 1] ^ ((1 as uint) << 63);
+            ctl[1] = 1;
+            n = this.rate;
+        }
+        let mut out = Array[byte]::ofSize(ctx, length);
+        let mut i = 0;
+        while i < length {
+            if n == this.rate {
+                this.step();
+                n = 0;
+            }
+            out[i] = ((a[n / 8] >> (((n % 8) * 8) as uint)) & 255) as byte;
+            n += 1;
+            i += 1;
+        }
+        ctl[0] = n;
+        return out;
+    }
+
+    /// Extract another segment from SHAKE or TurboSHAKE.
+    public fn squeeze(this, ctx: Context, length: int): Array[byte] {
+        if this.fixed {
+            raise(Error::new("Use finish for SHA-3", "EINVAL"));
+        }
+        return this.read(ctx, length);
+    }
+
+    /// Return the fixed-length SHA-3 digest and erase the state.
+    public fn finish(this, ctx: Context): Array[byte] {
+        if !this.fixed {
+            raise(Error::new("Use squeeze for XOFs", "EINVAL"));
+        }
+        defer this.destroy();
+        return this.read(ctx, (200 - this.rate) / 2);
+    }
+
+    /// Erase the state and invalidate all aliases.
+    public fn destroy(this) {
+        let mut ctl = this.control;
+        if ctl.size() != 0 {
+            ctl[1] = -1;
+            erase(this.state);
+            erase(this.scratch);
+        }
+    }
+
+    /// XOR a range into a caller-owned raw 200-byte Keccak state.
+    public fn xorBytes(state: Array[byte], offset: int, input: Array[byte]) {
+        if state.size() != 200 || offset < 0 || offset > 200 || input.size() > 200 - offset {
+            raise(Error::new("Invalid Keccak state range", "EINVAL"));
+        }
+        let mut out = state;
+        let mut i = 0;
+        while i < input.size() {
+            out[offset + i] = out[offset + i] ^ input[i];
+            i += 1;
+        }
+    }
+
+    /// Copy a range from a raw state without advancing a sponge.
+    public fn extract(ctx: Context, state: Array[byte], offset: int, length: int): Array[byte] {
+        if state.size() != 200 || offset < 0 || offset > 200 || length < 0 || length > 200 - offset {
+            raise(Error::new("Invalid Keccak state range", "EINVAL"));
+        }
+        return portion(ctx, state, offset, length);
+    }
+
+    /// Apply Keccak-p[1600,12] or Keccak-f[1600] to 200 little-endian bytes.
+    /// This permutation alone provides no hashing or authentication.
+    public fn permutation(ctx: Context, input: Array[byte], rounds: int): Array[byte] {
+        if input.size() != 200 || (rounds != 12 && rounds != 24) {
+            raise(Error::new("Invalid Keccak permutation", "EINVAL"));
+        }
+        let h = Keccak::start(__local, 136, 31, 24 - rounds);
+        defer h.destroy();
+        let mut a = h.state;
+        let mut i = 0;
+        while i < 25 {
+            a[i] = loadLE(input, i * 8, 8);
+            i += 1;
+        }
+        h.step();
+        let out = Array[byte]::ofSize(ctx, 200);
+        i = 0;
+        while i < 25 {
+            storeLE(out, i * 8, a[i], 8);
+            i += 1;
+        }
+        return out;
+    }
+}
+
+/// Single-call wrapper for all standardized rates.
+internal fn sponge(ctx: Context, data: Array[byte], rate: int, suffix: int, first: int, length: int): Array[byte] {
+    let h = Keccak::start(__local, rate, suffix, first);
+    defer h.destroy();
+    h.update(data);
+    if suffix == 6 && first == 0 {
+        return h.finish(ctx);
+    }
+    return h.squeeze(ctx, length);
+}
+
+/// SHA3-256, with FIPS 202 domain separation.
+fn sha3_256(ctx: Context, data: Array[byte]): Array[byte] {
+    return sponge(ctx, data, 136, 6, 0, 32);
+}
+
+/// SHA3-512, with 1024 bits of capacity.
+fn sha3_512(ctx: Context, data: Array[byte]): Array[byte] {
+    return sponge(ctx, data, 72, 6, 0, 64);
+}
+
+/// Squeeze length bytes from SHAKE128.
+fn shake128(ctx: Context, data: Array[byte], length: int): Array[byte] {
+    return sponge(ctx, data, 168, 31, 0, length);
+}
+
+/// Squeeze length bytes from SHAKE256.
+fn shake256(ctx: Context, data: Array[byte], length: int): Array[byte] {
+    return sponge(ctx, data, 136, 31, 0, length);
+}
+
+/// TurboSHAKE128 with explicit domain separator from 1 to 127 (RFC 9861).
+fn turboShake128(ctx: Context, data: Array[byte], length: int, domain: int): Array[byte] {
+    return sponge(ctx, data, 168, domain, 12, length);
+}
+
+/// TurboSHAKE256 with explicit domain separator from 1 to 127 (RFC 9861).
+fn turboShake256(ctx: Context, data: Array[byte], length: int, domain: int): Array[byte] {
+    return sponge(ctx, data, 136, domain, 12, length);
+}

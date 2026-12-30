@@ -1,0 +1,114 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/array";
+import "std:crypto/words";
+
+/// Full-width operations on little-endian byte arrays. Arithmetic wraps
+/// at the buffer width. The caller must prevent nonce reuse on overflow.
+final class LittleEndian {
+    /// Scan every byte. Empty inputs represent zero.
+    public fn isZero(data: Array[byte]): boolean {
+        let mut acc = 0 as byte;
+        let mut i = 0;
+        while i < data.size() {
+            acc = acc | data[i];
+            i += 1;
+        }
+        return acc == (0 as byte);
+    }
+
+    /// Compare equal-width unsigned integers. Return -1, 0 or 1.
+    public fn compare(a: Array[byte], b: Array[byte]): int {
+        if a.size() != b.size() {
+            raise(Error::new("Unequal integer widths", "EINVAL"));
+        }
+        let mut result = 0;
+        let mut i = 0;
+        while i < a.size() {
+            let d = (a[i] as int) - (b[i] as int);
+            let nonzero = (d | (0 - d)) >> 8;
+            let sign = (d >> 8) | 1;
+            result = result ^ ((result ^ sign) & nonzero);
+            i += 1;
+        }
+        return result;
+    }
+
+    /// Increment in place and report a carry out of the last byte.
+    public fn increment(data: Array[byte]): boolean {
+        let mut out = data;
+        let mut carry = 1;
+        let mut i = 0;
+        while i < out.size() {
+            carry += out[i] as int;
+            out[i] = (carry & 255) as byte;
+            carry = carry >> 8;
+            i += 1;
+        }
+        return carry != 0;
+    }
+
+    /// Add b to a in place. Return the final carry.
+    public fn add(a: Array[byte], b: Array[byte]): boolean {
+        return LittleEndian::combine(a, b, 1);
+    }
+
+    /// Subtract b from a in place. Return the final borrow.
+    public fn subtract(a: Array[byte], b: Array[byte]): boolean {
+        return LittleEndian::combine(a, b, -1);
+    }
+
+    /// Use signed carry propagation in both directions.
+    exclusive fn combine(a: Array[byte], b: Array[byte], sign: int): boolean {
+        if a.size() != b.size() {
+            raise(Error::new("Unequal integer widths", "EINVAL"));
+        }
+        let mut out = a;
+        let mut carry = 0;
+        let mut i = 0;
+        while i < out.size() {
+            carry += (out[i] as int) + sign * (b[i] as int);
+            out[i] = (carry & 255) as byte;
+            carry = carry >> 8;
+            i += 1;
+        }
+        return carry != 0;
+    }
+}
+
+/// ISO/IEC 7816-4 padding. Aligned messages receive a full extra block.
+/// Authenticate the padded data before attempting to remove the padding.
+fn pad(ctx: Context, data: Array[byte], blockSize: int): Array[byte] {
+    if blockSize <= 0 {
+        raise(Error::new("Invalid padding width", "EINVAL"));
+    }
+    let mut out = Array[byte]::ofSize(ctx, data.size() + (blockSize - data.size() % blockSize));
+    transfer(out, 0, data, 0, data.size());
+    out[data.size()] = 128 as byte;
+    return out;
+}
+
+/// Validate an entire final block, returning an independent unpadded copy.
+fn unpad(ctx: Context, data: Array[byte], blockSize: int): Option[Array[byte]] {
+    if blockSize <= 0 || data.size() < blockSize || data.size() % blockSize != 0 {
+        return None;
+    }
+    let mut found = 0;
+    let mut bad = 0;
+    let mut length = 0;
+    let mut i = data.size();
+    while i > data.size() - blockSize {
+        i -= 1;
+        let x = data[i] as int;
+        let nonzero = (x + 255) >> 8;
+        let pick = nonzero & (1 - found);
+        bad = bad | (pick * (x ^ 128));
+        length += pick * i;
+        found = found | nonzero;
+    }
+    if found == 0 || bad != 0 {
+        return None;
+    }
+    return Some(portion(ctx, data, 0, length));
+}

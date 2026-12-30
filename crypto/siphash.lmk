@@ -1,0 +1,132 @@
+import "std:lmk/core";
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/string";
+import "std:crypto/words";
+
+/// Four-word SipHash-2-4 state. A map caches the keyed initial state and
+/// hashes each key on a local copy without allocating a temporary array.
+__library__ final class SipState {
+    exclusive a: uint;
+    exclusive b: uint;
+    exclusive c: uint;
+    exclusive d: uint;
+
+    /// Mix the two halves of a random 128-bit seed into the IV.
+    __library__ public fn new(key: Array[byte]): Self {
+        if key.size() != 16 {
+            raise(Error::new("Expected a 16-byte SipHash key", "EINVAL"));
+        }
+        let x = loadLE(key, 0, 8);
+        let y = loadLE(key, 8, 8);
+        return Self {
+            a: x ^ 8317987319222330741,
+            b: y ^ 7237128888997146477,
+            c: x ^ 7816392313619706465,
+            d: y ^ 8387220255154660723
+        };
+    }
+
+    /// Execute two compression rounds or four final rounds.
+    exclusive fn rounds(mut this, n: int) {
+        let mut i = 0;
+        while i < n {
+            this.a = add64(this.a, this.b);
+            this.b = right64(this.b, 51) ^ this.a;
+            this.a = right64(this.a, 32);
+            this.c = add64(this.c, this.d);
+            this.d = right64(this.d, 48) ^ this.c;
+            this.a = add64(this.a, this.d);
+            this.d = right64(this.d, 43) ^ this.a;
+            this.c = add64(this.c, this.b);
+            this.b = right64(this.b, 47) ^ this.c;
+            this.c = right64(this.c, 32);
+            i += 1;
+        }
+    }
+
+    /// Absorb one little-endian word, including the final length word.
+    exclusive fn absorb(mut this, x: uint) {
+        this.d = this.d ^ x;
+        this.rounds(2);
+        this.a = this.a ^ x;
+    }
+
+    /// Apply the final domain separator and combine all words.
+    exclusive fn finish(mut this, last: uint): uint {
+        this.absorb(last);
+        this.c = this.c ^ 255;
+        this.rounds(4);
+        return this.a ^ this.b ^ this.c ^ this.d;
+    }
+
+    /// Hash the two's-complement representation without a signed cast overflow.
+    __library__ public fn number(this, value: int): int {
+        let mut state = this;
+        let bits = ((value & 9223372036854775807) as uint) | ((((value >> 63) & 1) as uint) << 63);
+        state.absorb(bits);
+        return (state.finish((8 as uint) << 56) & 9223372036854775807) as int;
+    }
+
+    /// Hash the exact UTF-8 bytes, including embedded zeros.
+    __library__ public fn text(this, key: string): int {
+        let mut state = this;
+        let mut word = 0 as uint;
+        let mut i = 0;
+        while i < key.byteLength() {
+            word = word | ((key.byteAt(i) as uint) << (((i % 8) * 8) as uint));
+            i += 1;
+            if i % 8 == 0 {
+                state.absorb(word);
+                word = 0 as uint;
+            }
+        }
+        return (state.finish(word | ((i as uint) << 56)) & 9223372036854775807) as int;
+    }
+
+    /// Absorb complete words and return the length-tagged tail.
+    exclusive fn blocks(mut this, data: Array[byte]): uint {
+        let mut i = 0;
+        while i + 8 <= data.size() {
+            this.absorb(loadLE(data, i, 8));
+            i += 8;
+        }
+        return loadLE(data, i, data.size() - i) | ((data.size() as uint) << 56);
+    }
+
+    /// Return a full 64-bit digest for binary input.
+    __library__ public fn bytes(this, data: Array[byte]): uint {
+        let mut state = this;
+        let last = state.blocks(data);
+        return state.finish(last);
+    }
+
+    /// Produce the two domain-separated words of SipHash-x-2-4.
+    __library__ public fn extended(this, ctx: Context, data: Array[byte]): Array[byte] {
+        let mut state = this;
+        state.b = state.b ^ 238;
+        let last = state.blocks(data);
+        state.absorb(last);
+        state.c = state.c ^ 238;
+        state.rounds(4);
+        let out = Array[byte]::ofSize(ctx, 16);
+        storeLE(out, 0, state.a ^ state.b ^ state.c ^ state.d, 8);
+        state.b = state.b ^ 221;
+        state.rounds(4);
+        storeLE(out, 8, state.a ^ state.b ^ state.c ^ state.d, 8);
+        return out;
+    }
+}
+
+/// Keyed short hash for indexing. Use a full authentication tag for messages.
+fn sipHash24(ctx: Context, key: Array[byte], data: Array[byte]): Array[byte] {
+    let out = Array[byte]::ofSize(ctx, 8);
+    storeLE(out, 0, SipState::new(key).bytes(data), 8);
+    return out;
+}
+
+/// Return the sixteen-byte extended short hash for the same 16-byte key format.
+fn sipHashX24(ctx: Context, key: Array[byte], data: Array[byte]): Array[byte] {
+    return SipState::new(key).extended(ctx, data);
+}

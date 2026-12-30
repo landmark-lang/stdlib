@@ -1,0 +1,449 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/memory";
+import "std:lmk/result";
+import "std:crypto/words";
+import "std:crypto/random";
+import "std:crypto/digest";
+
+/// Write a bounded, nonnegative field of a compressed SHA-2 address.
+internal fn writeField(bytes: Array[byte], start: int, count: int, value: int) {
+    let mut out = bytes;
+    let mut i = count;
+    let mut x = value;
+    while i > 0 {
+        i -= 1;
+        out[start + i] = (x & 255) as byte;
+        x = x >> 8;
+    }
+}
+
+/// Select the 54-bit bottom tree and nine-bit XMSS key pair.
+internal fn readField(data: Array[byte], start: int, count: int): int {
+    let mut x = 0;
+    let mut i = 0;
+    while i < count {
+        x = (x << 8) | (data[start + i] as int);
+        i += 1;
+    }
+    return x;
+}
+
+/// Base-16 Winternitz digits, followed by the three checksum digits.
+internal fn digits(ctx: Context, msg: Array[byte]): Array[int] {
+    let mut out = Array[int]::ofSize(ctx, 35);
+    let mut sum = 480;
+    let mut i = 0;
+    while i < 32 {
+        let d = ((msg[i / 2] as int) >> (4 - (i % 2) * 4)) & 15;
+        out[i] = d;
+        sum -= d;
+        i += 1;
+    }
+    out[32] = sum >> 8;
+    out[33] = (sum >> 4) & 15;
+    out[34] = sum & 15;
+    return out;
+}
+
+/// Encode the pure FIPS 205 message domain, context and payload.
+internal fn frame(ctx: Context, msg: Array[byte], domain: Array[byte]): Array[byte] {
+    let mut data = Array[byte]::ofSize(ctx, 2 + domain.size() + msg.size());
+    data[1] = domain.size() as byte;
+    transfer(data, 2, domain, 0, domain.size());
+    transfer(data, 2 + domain.size(), msg, 0, msg.size());
+    return data;
+}
+
+/// H_msg uses only the first MGF1 block for this parameter set.
+internal fn selection(ctx: Context, sig: Array[byte], pk: Array[byte], data: Array[byte]): Array[byte] {
+    let r = portion(__local, sig, 0, 16);
+    let digest = Sha2::start256(__local);
+    digest.update(r);
+    digest.update(pk);
+    digest.update(data);
+    let input = Array[byte]::ofSize(__local, 68);
+    transfer(input, 0, r, 0, 16);
+    transfer(input, 16, pk, 0, 16);
+    transfer(input, 32, digest.finish(__local), 0, 32);
+    return sha256(ctx, input);
+}
+
+/// Operation-local SHA-256 state. Reuse the seeded first block, address,
+/// schedule and scratch space throughout all fourteen FORS and seven XMSS trees.
+internal final class TreeHash {
+    internal prefix: Sha2;
+    internal work: Sha2;
+    internal head: Array[byte];
+    internal block: Array[byte];
+    internal node: Array[byte];
+    internal nodes: Array[byte];
+    internal secret: Array[byte];
+
+    /// Only signing and key generation supply a secret seed.
+    internal fn start(ctx: Context, pk: Array[byte], secret: Array[byte]): Self {
+        let head = Array[byte]::ofSize(ctx, 64);
+        transfer(head, 0, pk, 0, 16);
+        let prefix = Sha2::start256(ctx);
+        prefix.update(head);
+        return Self {
+            prefix: prefix,
+            work: Sha2::start256(ctx),
+            head: head,
+            block: Array[byte]::ofSize(ctx, 64),
+            node: Array[byte]::ofSize(ctx, 16),
+            nodes: Array[byte]::ofSize(ctx, 560),
+            secret: secret
+        };
+    }
+
+    /// Select a layer and subtree. Each hash fills all remaining address fields.
+    internal fn select(this, layer: int, tree: int) {
+        let mut b = this.block;
+        b[0] = layer as byte;
+        writeField(b, 1, 8, tree);
+    }
+
+    /// Types separate PRFs, Winternitz chains, their public keys, FORS
+    /// secrets, forest roots and ordinary tree nodes.
+    internal fn address(this, kind: int, pair: int, first: int, second: int) {
+        let mut b = this.block;
+        b[9] = kind as byte;
+        writeField(b, 10, 4, pair);
+        writeField(b, 14, 4, first);
+        writeField(b, 18, 4, second);
+    }
+
+    /// PRF, F and H each fit in a single suffix block. Copy the input
+    /// before writing the result so chains can advance in place.
+    internal fn shortHash(
+        this,
+        kind: int,
+        pair: int,
+        first: int,
+        second: int,
+        data: Array[byte],
+        offset: int,
+        count: int
+    ) {
+        this.address(kind, pair, first, second);
+        let mut b = this.block;
+        let mut i = 0;
+        while i < count {
+            b[22 + i] = data[offset + i];
+            i += 1;
+        }
+        b[22 + count] = 128 as byte;
+        i = 23 + count;
+        while i < 62 {
+            b[i] = 0 as byte;
+            i += 1;
+        }
+        writeField(b, 62, 2, (86 + count) * 8);
+        this.work.suffix256(this.prefix, b, this.node);
+    }
+
+    /// Compress a list of FORS roots or completed Winternitz chains.
+    internal fn longHash(this, kind: int, pair: int, data: Array[byte]) {
+        this.address(kind, pair, 0, 0);
+        let digest = Sha2::start256(__local);
+        digest.update(this.head);
+        digest.update(portion(__local, this.block, 0, 22));
+        digest.update(data);
+        transfer(this.node, 0, digest.finish(__local), 0, 16);
+    }
+
+    /// Derive or recover one WOTS+ public key. During generation only the
+    /// selected leaf copies intermediate chain values into the signature.
+    internal fn wots(
+        this,
+        leaf: int,
+        steps: Array[int],
+        sig: Array[byte],
+        pos: int,
+        signing: boolean,
+        selected: boolean
+    ) {
+        let mut i = 0;
+        while i < 35 {
+            let mut step = 0;
+            if signing {
+                this.shortHash(5, leaf, i, 0, this.secret, 0, 16);
+            } else {
+                transfer(this.node, 0, sig, pos + 16 * i, 16);
+                step = steps[i];
+            }
+            while step < 15 {
+                if signing && selected && step == steps[i] {
+                    transfer(sig, pos + 16 * i, this.node, 0, 16);
+                }
+                this.shortHash(0, leaf, i, step, this.node, 0, 16);
+                step += 1;
+            }
+            if signing && selected && steps[i] == 15 {
+                transfer(sig, pos + 16 * i, this.node, 0, 16);
+            }
+            transfer(this.nodes, 16 * i, this.node, 0, 16);
+            i += 1;
+        }
+        this.longHash(1, leaf, this.nodes);
+    }
+
+    /// Generate a subtree, reducing adjacent nodes in place. The forest
+    /// uses absolute leaf indices. XMSS starts each layer at index zero.
+    /// A negative position requests the public root only.
+    internal fn build(
+        this,
+        forest: boolean,
+        pair: int,
+        selected: int,
+        steps: Array[int],
+        sig: Array[byte],
+        pos: int
+    ) {
+        let mut count = 512;
+        let mut start = 0;
+        let mut kind = 2;
+        let mut owner = 0;
+        let mut offset = pos + 560;
+        if forest {
+            count = 4096;
+            start = (selected / 4096) * 4096;
+            kind = 3;
+            owner = pair;
+            offset = pos + 16;
+        }
+        let level = Array[byte]::ofSize(__local, count * 16);
+        let mut i = 0;
+        while i < count {
+            if forest {
+                this.shortHash(6, pair, 0, start + i, this.secret, 0, 16);
+                if start + i == selected {
+                    transfer(sig, pos, this.node, 0, 16);
+                }
+                this.shortHash(3, pair, 0, start + i, this.node, 0, 16);
+            } else {
+                this.wots(i, steps, sig, pos, true, pos >= 0 && i == selected);
+            }
+            transfer(level, i * 16, this.node, 0, 16);
+            i += 1;
+        }
+        let mut index = selected - start;
+        let mut height = 0;
+        while count > 1 {
+            if pos >= 0 {
+                transfer(sig, offset + height * 16, level, (index ^ 1) * 16, 16);
+            }
+            count /= 2;
+            start /= 2;
+            index /= 2;
+            height += 1;
+            i = 0;
+            while i < count {
+                this.shortHash(kind, owner, height, start + i, level, 32 * i, 32);
+                transfer(level, 16 * i, this.node, 0, 16);
+                i += 1;
+            }
+        }
+    }
+
+    /// Reconstruct a root, using the selected leaf bit to order siblings.
+    internal fn recover(
+        this,
+        forest: boolean,
+        pair: int,
+        selected: int,
+        steps: Array[int],
+        sig: Array[byte],
+        pos: int
+    ) {
+        let mut levels = 9;
+        let mut kind = 2;
+        let mut owner = 0;
+        let mut offset = pos + 560;
+        if forest {
+            levels = 12;
+            kind = 3;
+            owner = pair;
+            offset = pos + 16;
+            this.shortHash(3, pair, 0, selected, sig, pos, 16);
+        } else {
+            this.wots(selected, steps, sig, pos, false, true);
+        }
+        let mut index = selected;
+        let mut height = 0;
+        let both = Array[byte]::ofSize(__local, 32);
+        while height < levels {
+            let side = (index & 1) * 16;
+            transfer(both, side, this.node, 0, 16);
+            transfer(both, 16 - side, sig, offset + 16 * height, 16);
+            index /= 2;
+            height += 1;
+            this.shortHash(kind, owner, height, index, both, 0, 32);
+        }
+    }
+
+    /// Process fourteen FORS paths, then sign or recover their compressed
+    /// root through seven nine-level XMSS trees. Finish at the public root.
+    internal fn process(
+        this,
+        sig: Array[byte],
+        pk: Array[byte],
+        data: Array[byte],
+        signing: boolean
+    ): boolean {
+        let d = selection(__local, sig, pk, data);
+        let mut tree = readField(d, 21, 7) & 18014398509481983;
+        let mut pair = readField(d, 28, 2) & 511;
+        this.select(0, tree);
+        let roots = Array[byte]::ofSize(__local, 224);
+        let empty: Array[int];
+        let mut i = 0;
+        while i < 14 {
+            let value = readField(d, i * 3 / 2, 2);
+            let leaf = i * 4096 + ((value >> (4 - 4 * (i % 2))) & 4095);
+            let offset = 16 + i * 208;
+            if signing {
+                this.build(true, pair, leaf, empty, sig, offset);
+            } else {
+                this.recover(true, pair, leaf, empty, sig, offset);
+            }
+            transfer(roots, 16 * i, this.node, 0, 16);
+            i += 1;
+        }
+        this.longHash(4, pair, roots);
+        i = 0;
+        while i < 7 {
+            this.select(i, tree);
+            let steps = digits(__local, this.node);
+            let offset = 2928 + i * 704;
+            if signing {
+                this.build(false, pair, pair, steps, sig, offset);
+            } else {
+                this.recover(false, pair, pair, steps, sig, offset);
+            }
+            pair = tree & 511;
+            tree = tree >> 9;
+            i += 1;
+        }
+        return equalBytes(this.node, portion(__local, pk, 16, 16));
+    }
+
+    /// Erase the working state independently of the owner's secret.
+    internal fn destroy(this) {
+        this.work.destroy();
+        this.prefix.destroy();
+        erase(this.block);
+        erase(this.node);
+        erase(this.nodes);
+    }
+}
+
+/// FIPS 205 SLH-DSA-SHA2-128s. This small-signature parameter set trades
+/// significant signing time for compact public keys and stateless operation.
+final class SlhDsaSha2128s {
+    exclusive pk: Array[byte];
+    exclusive secret: Array[byte];
+    exclusive prf: Array[byte];
+    exclusive live: Ref[boolean];
+
+    /// Expand SK.seed, SK.prf and PK.seed from 48 independent secret bytes.
+    public fn fromSeed(ctx: Context, seed: Array[byte]): Self {
+        if seed.size() != 48 {
+            raise(Error::new("Expected 48 SLH-DSA seed bytes", "EINVAL"));
+        }
+        let sk = portion(ctx, seed, 0, 16);
+        let pk = Array[byte]::ofSize(ctx, 32);
+        transfer(pk, 0, seed, 32, 16);
+        let h = TreeHash::start(__local, pk, sk);
+        defer h.destroy();
+        h.select(6, 0);
+        let steps: Array[int];
+        let sig: Array[byte];
+        h.build(false, 0, 0, steps, sig, -1);
+        transfer(pk, 16, h.node, 0, 16);
+        return Self {
+            pk: pk,
+            secret: sk,
+            prf: portion(ctx, seed, 16, 16),
+            live: copy(ctx, true)
+        };
+    }
+
+    /// Generate a new signing key using OS randomness.
+    public fn generate(ctx: Context): Self {
+        let seed = randomBytes(__local, 48);
+        defer erase(seed);
+        return SlhDsaSha2128s::fromSeed(ctx, seed);
+    }
+
+    /// Return a separate copy of the 32-byte verification key.
+    public fn publicKey(this, ctx: Context): Array[byte] {
+        if !this.live.deref().unwrapOr(false) {
+            raise(Error::new("Inactive SLH-DSA key", "EBADF"));
+        }
+        return portion(ctx, this.pk, 0, 32);
+    }
+
+    /// Create a detached 7856-byte signature using fresh randomness.
+    public fn sign(this, ctx: Context, msg: Array[byte], domain: Array[byte]): Array[byte] {
+        let entropy = randomBytes(__local, 16);
+        defer erase(entropy);
+        return this.signWithRandomness(ctx, msg, domain, entropy);
+    }
+
+    /// Supply 16 explicit random bytes. For deterministic FIPS 205 test
+    /// vectors, use the first 16 bytes of the public key.
+    public fn signWithRandomness(
+        this,
+        ctx: Context,
+        msg: Array[byte],
+        domain: Array[byte],
+        entropy: Array[byte]
+    ): Array[byte] {
+        if !this.live.deref().unwrapOr(false) {
+            raise(Error::new("Inactive SLH-DSA key", "EBADF"));
+        }
+        if domain.size() > 255 || entropy.size() != 16 {
+            raise(Error::new("Invalid SLH-DSA signing input", "EINVAL"));
+        }
+        let data = frame(__local, msg, domain);
+        defer erase(data);
+        let input = pairBytes(__local, entropy, data);
+        defer erase(input);
+        let r = hmacSha256(__local, this.prf, input);
+        defer erase(r);
+        let sig = Array[byte]::ofSize(ctx, 7856);
+        transfer(sig, 0, r, 0, 16);
+        let h = TreeHash::start(__local, this.pk, this.secret);
+        defer h.destroy();
+        if !h.process(sig, this.pk, data, true) || !SlhDsaSha2128s::verify(this.pk, msg, domain, sig) {
+            erase(sig);
+            raise(Error::new("SLH-DSA self-verification failed", "EIO"));
+        }
+        return sig;
+    }
+
+    /// Verify the full signature and context against the published root.
+    public fn verify(pk: Array[byte], msg: Array[byte], domain: Array[byte], sig: Array[byte]): boolean {
+        if pk.size() != 32 || sig.size() != 7856 || domain.size() > 255 {
+            return false;
+        }
+        let empty: Array[byte];
+        let h = TreeHash::start(__local, pk, empty);
+        defer h.destroy();
+        let data = frame(__local, msg, domain);
+        defer erase(data);
+        return h.process(sig, pk, data, false);
+    }
+
+    /// Wipe both secret seeds and invalidate every copy of this handle.
+    public fn destroy(this) {
+        if this.live.deref().unwrapOr(false) {
+            this.live.set(false);
+            erase(this.secret);
+            erase(this.prf);
+        }
+    }
+}

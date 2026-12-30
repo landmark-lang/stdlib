@@ -1,0 +1,384 @@
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/array";
+import "std:lmk/result";
+import "std:lmk/memory";
+import "std:lmk/string";
+import "std:lmk/ext/string";
+import "std:crypto/random";
+import "std:crypto/digest";
+
+import "std:crypto/words";
+import "std:crypto/chacha";
+import "std:crypto/ed25519";
+import "std:crypto/blake";
+import "std:crypto/argon";
+import "std:encoding/base64";
+
+/// Erase bytes through all aliases. Copies in separate arrays must be erased separately.
+fn wipe(data: Array[byte]) {
+    erase(data);
+}
+
+/// Visit every byte for equal-length inputs. Lengths are public.
+fn secureEqual(left: Array[byte], right: Array[byte]): boolean {
+    return equalBytes(left, right);
+}
+
+/// Authenticate an entire 32-byte HMAC-SHA-256 tag. Reject truncated tags.
+fn verifyHmacSha256(key: Array[byte], message: Array[byte], tag: Array[byte]): boolean {
+    if tag.size() != 32 {
+        return false;
+    }
+    let expected = hmacSha256(__local, key, message);
+    defer wipe(expected);
+    return secureEqual(expected, tag);
+}
+
+/// Hash all bytes using SHA-512, including embedded zeroes.
+fn sha512(ctx: Context, message: Array[byte]): Array[byte] {
+    return hash512(ctx, message);
+}
+
+/// Compute an unkeyed 32-byte BLAKE2b digest.
+fn blake2b(ctx: Context, message: Array[byte]): Array[byte] {
+    let key: Array[byte];
+    return blake2b(ctx, message, key, 32);
+}
+
+/// Compute BLAKE2b with a 16 to 64 byte output. Pass an empty key for
+/// hashing or 16 to 64 secret bytes for keyed authentication.
+fn blake2b(ctx: Context, message: Array[byte], key: Array[byte], length: int): Array[byte] {
+    if length < 16 || length > 64 || (key.size() != 0 && (key.size() < 16 || key.size() > 64)) {
+        raise(Error::new("Invalid BLAKE2b size", "EINVAL"));
+    }
+    return blake(ctx, message, key, length);
+}
+
+/// Argon2id password records with a 16-byte salt and 32-byte tag. These
+/// synchronous operations belong on a bounded pool away from the I/O loop.
+final class Password {
+    /// Derive a binary Argon2id key with one lane and caller-selected
+    /// memory in KiB. Only use trusted cost parameters.
+    public fn derive(
+        ctx: Context,
+        password: Array[byte],
+        salt: Array[byte],
+        memoryKiB: int,
+        passes: int
+    ): Array[byte] {
+        return argon2id(ctx, password, salt, memoryKiB, passes, 32);
+    }
+
+    /// Generate a salted version 19 record with the interactive profile.
+    public fn hash(ctx: Context, password: Array[byte]): string {
+        return Password::hashProfile(ctx, password, 65536, 2, false);
+    }
+
+    /// Accept only the interactive Argon2id profile, irrespective of the
+    /// cost parameters requested by an untrusted record.
+    public fn verify(record: string, password: Array[byte]): boolean {
+        return Password::verifyProfile(record, password, 65536, 2, false);
+    }
+
+    /// Encode the exact trusted profile. Argon2i is provided for legacy
+    /// records and requires at least three passes.
+    exclusive fn prefix(ctx: Context, memoryKiB: int, passes: int, legacy: boolean): string {
+        let mut name = "argon2id";
+        if legacy {
+            name = "argon2i";
+        }
+        return "${0}$v=19$m={1},t={2},p=1$".format(ctx, [name, memoryKiB, passes]);
+    }
+
+    /// After successful verification under a trusted old profile, check
+    /// whether the record should be replaced under the new policy.
+    /// This comparison alone never authenticates a password.
+    public fn needsRehash(record: string, memoryKiB: int, passes: int, legacy: boolean): boolean {
+        let prefix = Password::prefix(__local, memoryKiB, passes, legacy);
+        return record.byteLength() != prefix.byteLength() + 66 || !record.startsWith(prefix);
+    }
+
+    /// Generate a PHC record with a fresh 16-byte salt and 32-byte tag.
+    public fn hashProfile(
+        ctx: Context,
+        password: Array[byte],
+        memoryKiB: int,
+        passes: int,
+        legacy: boolean
+    ): string {
+        let salt = randomBytes(__local, 16);
+        let mut tag: Array[byte];
+        if legacy {
+            tag = argon2i(__local, password, salt, memoryKiB, passes, 32);
+        } else {
+            tag = argon2id(__local, password, salt, memoryKiB, passes, 32);
+        }
+        defer wipe(tag);
+        return "{0}{1}${2}".format(
+            ctx,
+            [
+                Password::prefix(__local, memoryKiB, passes, legacy),
+                encodeBase64(__local, salt).copyBytes(__local, 0, 22),
+                encodeBase64(__local, tag).copyBytes(__local, 0, 43)
+            ]
+        );
+    }
+
+    /// Validate ASCII, exact field widths and Base64 before any costly
+    /// operation. The verifier always chooses the work factor itself.
+    public fn verifyProfile(
+        record: string,
+        password: Array[byte],
+        memoryKiB: int,
+        passes: int,
+        legacy: boolean
+    ): boolean {
+        let prefix = Password::prefix(__local, memoryKiB, passes, legacy);
+        let start = prefix.byteLength();
+        if record.byteLength() != start + 66 || !record.startsWith(prefix) || (record.byteAt(start + 22) as int) != 36 {
+            return false;
+        }
+        let mut i = start;
+        while i < record.byteLength() {
+            if (record.byteAt(i) as int) > 127 {
+                return false;
+            }
+            i += 1;
+        }
+        let salt = decodeBase64(
+            __local,
+            "{0}==".format(__local, [record.copyBytes(__local, start, start + 22)])
+        );
+        let expected = decodeBase64(
+            __local,
+            "{0}=".format(__local, [record.copyBytes(__local, start + 23, start + 66)])
+        );
+        if salt.isNone() || expected.isNone() || salt.unwrap().size() != 16 || expected.unwrap().size() != 32 {
+            return false;
+        }
+        let mut actual: Array[byte];
+        if legacy {
+            actual = argon2i(__local, password, salt.unwrap(), memoryKiB, passes, 32);
+        } else {
+            actual = argon2id(__local, password, salt.unwrap(), memoryKiB, passes, 32);
+        }
+        defer wipe(actual);
+        return secureEqual(actual, expected.unwrap());
+    }
+}
+
+/// Private 32-byte storage. Keys imported from caller arrays always have
+/// independent storage. Copies of a key handle share the destruction flag.
+internal final class SecretBytes {
+    exclusive bytes: Array[byte];
+    exclusive live: Ref[boolean];
+
+    /// Generate a fresh independent key with the OS entropy source.
+    internal fn generate(ctx: Context): Self {
+        return Self { bytes: randomBytes(ctx, 32), live: copy(ctx, true) };
+    }
+
+    /// Import exactly 32 bytes, keeping caller-owned storage separate.
+    internal fn load(ctx: Context, data: Array[byte]): Self {
+        if data.size() != 32 {
+            raise(Error::new("Expected 32 secret bytes", "EINVAL"));
+        }
+        let mut bytes = Array[byte]::ofSize(ctx, 32);
+        let mut i = 0;
+        while i < 32 {
+            bytes[i] = data[i];
+            i += 1;
+        }
+        return Self { bytes: bytes, live: copy(ctx, true) };
+    }
+
+    /// Reject zero-initialized and already erased handles.
+    internal fn borrow(this): Array[byte] {
+        if !this.live.deref().unwrapOr(false) {
+            raise(Error::new("Inactive cryptographic key", "EBADF"));
+        }
+        return this.bytes;
+    }
+
+    /// Erase once, even when several aliases register cleanup.
+    internal fn destroy(this) {
+        if this.live.deref().unwrapOr(false) {
+            this.live.set(false);
+            wipe(this.bytes);
+        }
+    }
+}
+
+/// XChaCha20-Poly1305 authenticated encryption. Keep the key private and
+/// defer destroy() after construction. Additional data is authenticated
+/// but remains external to the packet.
+final class SecretKey {
+    exclusive secret: SecretBytes;
+
+    /// Create a random session key.
+    public fn generate(ctx: Context): Self {
+        return Self { secret: SecretBytes::generate(ctx) };
+    }
+
+    /// Import a 32-byte symmetric key. The input remains caller-owned.
+    public fn fromBytes(ctx: Context, key: Array[byte]): Self {
+        return Self { secret: SecretBytes::load(ctx, key) };
+    }
+
+    /// Generate a fresh 24-byte nonce for each call. The packet contains
+    /// the nonce, ciphertext and 16-byte authentication tag in that order.
+    public fn seal(this, ctx: Context, message: Array[byte], associated: Array[byte]): Array[byte] {
+        let nonce = randomBytes(__local, 24);
+        let sealed = sealChaCha(__local, this.secret.borrow(), nonce, message, associated);
+        let packet = Array[byte]::ofSize(ctx, sealed.size() + 24);
+        transfer(packet, 0, nonce, 0, 24);
+        transfer(packet, 24, sealed, 0, sealed.size());
+        return packet;
+    }
+
+    /// Reject incomplete or unauthenticated input before exposing plaintext.
+    public fn open(this, ctx: Context, packet: Array[byte], associated: Array[byte]): Option[Array[byte]] {
+        let key = this.secret.borrow();
+        if packet.size() < 40 {
+            return None;
+        }
+        let nonce = Array[byte]::ofSize(__local, 24);
+        transfer(nonce, 0, packet, 0, 24);
+        let sealed = Array[byte]::ofSize(__local, packet.size() - 24);
+        transfer(sealed, 0, packet, 24, sealed.size());
+        return openChaCha(ctx, key, nonce, sealed, associated);
+    }
+
+    /// Wipe the key and disable every copy of this handle.
+    public fn destroy(this) {
+        this.secret.destroy();
+    }
+}
+
+/// Ed25519 signing key. Only a seed is accepted as private input. The
+/// corresponding public key is always derived from that seed.
+final class SigningKey {
+    exclusive secret: SecretBytes;
+
+    /// Create a fresh signing key. Defer destroy() to erase the seed.
+    public fn generate(ctx: Context): Self {
+        return Self { secret: SecretBytes::generate(ctx) };
+    }
+
+    /// Import an existing 32-byte Ed25519 seed.
+    public fn fromSeed(ctx: Context, seed: Array[byte]): Self {
+        return Self { secret: SecretBytes::load(ctx, seed) };
+    }
+
+    /// Derive the 32-byte verification key for distribution to peers.
+    public fn publicKey(this, ctx: Context): Array[byte] {
+        return edPublic(ctx, this.secret.borrow());
+    }
+
+    /// Export the pruned X25519 scalar for conversion of existing signing
+    /// identities. Wipe the result separately from the signing handle.
+    public fn montgomerySecret(this, ctx: Context): Array[byte] {
+        let hash = hash512(__local, this.secret.borrow());
+        defer erase(hash);
+        let mut key = portion(ctx, hash, 0, 32);
+        key[0] = key[0] & (248 as byte);
+        key[31] = (key[31] & (63 as byte)) | (64 as byte);
+        return key;
+    }
+
+    /// Return a deterministic detached 64-byte signature.
+    public fn sign(this, ctx: Context, message: Array[byte]): Array[byte] {
+        return edSign(ctx, this.secret.borrow(), message, false);
+    }
+
+    /// Verify a detached signature against a trusted public key.
+    public fn verify(publicKey: Array[byte], message: Array[byte], signature: Array[byte]): boolean {
+        return edVerify(publicKey, message, signature, false);
+    }
+
+    /// Serialize the detached signature followed by the original bytes.
+    public fn signedMessage(this, ctx: Context, message: Array[byte]): Array[byte] {
+        return pairBytes(ctx, this.sign(__local, message), message);
+    }
+
+    /// Verify the signature prefix before returning the message.
+    public fn openSigned(ctx: Context, pk: Array[byte], packet: Array[byte]): Option[Array[byte]] {
+        if packet.size() < 64 {
+            return None;
+        }
+        let sig = portion(__local, packet, 0, 64);
+        let msg = portion(__local, packet, 64, packet.size() - 64);
+        if !SigningKey::verify(pk, msg, sig) {
+            return None;
+        }
+        return Some(portion(ctx, msg, 0, msg.size()));
+    }
+
+    /// Sign a SHA-512 digest using the separate Ed25519ph domain.
+    public fn signPrehashed(this, ctx: Context, digest: Array[byte]): Array[byte] {
+        if digest.size() != 64 {
+            raise(Error::new("Ed25519ph requires a SHA-512 digest", "EINVAL"));
+        }
+        return edSign(ctx, this.secret.borrow(), digest, true);
+    }
+
+    /// Verify a detached Ed25519ph signature over a SHA-512 digest.
+    public fn verifyPrehashed(publicKey: Array[byte], digest: Array[byte], signature: Array[byte]): boolean {
+        return digest.size() == 64 && edVerify(publicKey, digest, signature, true);
+    }
+
+    /// Erase the private seed and invalidate every alias.
+    public fn destroy(this) {
+        this.secret.destroy();
+    }
+}
+
+/// Separate authentication data from ciphertext for protocols carrying
+/// them in different fields. A detached packet has no nonce or key.
+final class Detached {
+    /// Public encrypted body.
+    public ciphertext: Array[byte];
+    /// Complete authentication tag. Never truncate a received tag.
+    public tag: Array[byte];
+
+    /// Split an AEAD ciphertext carrying a trailing 16- or 32-byte tag.
+    public fn fromAead(ctx: Context, packet: Array[byte], width: int): Option[Self] {
+        if (width != 16 && width != 32) || packet.size() < width {
+            return None;
+        }
+        let n = packet.size() - width;
+        return Some(Detached {
+            ciphertext: portion(ctx, packet, 0, n),
+            tag: portion(ctx, packet, n, width)
+        });
+    }
+
+    /// Split a public or secret box carrying its 16-byte tag first.
+    public fn fromBox(ctx: Context, packet: Array[byte]): Option[Self] {
+        if packet.size() < 16 {
+            return None;
+        }
+        return Some(Detached {
+            ciphertext: portion(ctx, packet, 16, packet.size() - 16),
+            tag: portion(ctx, packet, 0, 16)
+        });
+    }
+
+    /// Restore an AEAD packet for verification. Use 32 for AEGIS and 16
+    /// for AES-GCM and ChaCha20-Poly1305.
+    public fn aeadPacket(this, ctx: Context, width: int): Array[byte] {
+        if (width != 16 && width != 32) || this.tag.size() != width {
+            raise(Error::new("Invalid detached AEAD tag size", "EINVAL"));
+        }
+        return pairBytes(ctx, this.ciphertext, this.tag);
+    }
+
+    /// Restore a box for authentication by its corresponding opener.
+    public fn boxPacket(this, ctx: Context): Array[byte] {
+        if this.tag.size() != 16 {
+            raise(Error::new("Invalid detached box tag size", "EINVAL"));
+        }
+        return pairBytes(ctx, this.tag, this.ciphertext);
+    }
+}

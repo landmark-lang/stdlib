@@ -1,0 +1,225 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:lmk/result";
+import "std:lmk/string";
+import "std:lmk/ext/string";
+import "std:crypto/random";
+import "std:crypto/words";
+import "std:crypto/digest";
+import "std:crypto/salsa";
+
+/// Both PBKDF2 stages of RFC 7914 use one HMAC iteration per output block.
+internal fn expand(ctx: Context, password: Array[byte], salt: Array[byte], length: int): Array[byte] {
+    let output = Array[byte]::ofSize(ctx, length);
+    let mut input = Array[byte]::ofSize(__local, salt.size() + 4);
+    defer erase(input);
+    transfer(input, 0, salt, 0, salt.size());
+    let mut pos = 0;
+    while pos < length {
+        lifetime block;
+        let counter = pos / 32 + 1;
+        let mut i = 0;
+        while i < 4 {
+            input[salt.size() + i] = ((counter >> (24 - 8 * i)) & 255) as byte;
+            i += 1;
+        }
+        let tag = hmacSha256(block, password, input);
+        let mut n = length - pos;
+        if n > 32 {
+            n = 32;
+        }
+        transfer(output, pos, tag, 0, n);
+        erase(tag);
+        pos += n;
+    }
+    return output;
+}
+
+/// BlockMix writes the even Salsa20/8 results first and odd results
+/// second. Reuse all scratch buffers throughout the ROMix loops.
+internal fn mix(
+    words: Array[uint],
+    r: int,
+    scratch: Array[uint],
+    state: Array[uint],
+    previous: Array[uint]
+) {
+    let mut data = words;
+    let mut out = scratch;
+    let mut x = state;
+    let mut y = previous;
+    let mut j = 0;
+    while j < 16 {
+        x[j] = data[data.size() - 16 + j];
+        j += 1;
+    }
+    let mut i = 0;
+    while i < 2 * r {
+        j = 0;
+        while j < 16 {
+            x[j] = x[j] ^ data[i * 16 + j];
+            y[j] = x[j];
+            j += 1;
+        }
+        salsaRounds(x, 8);
+        let start = (i / 2 + (i % 2) * r) * 16;
+        j = 0;
+        while j < 16 {
+            x[j] = (x[j] + y[j]) & 4294967295;
+            out[start + j] = x[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    j = 0;
+    while j < data.size() {
+        data[j] = out[j];
+        j += 1;
+    }
+}
+
+/// RFC 7914 scrypt low-level derivation. Choose costs from trusted policy.
+/// N is a power of two. Storage grows with 128*N*r plus 128*r*p bytes.
+/// The implementation processes the p independent chunks sequentially.
+fn scrypt(
+    ctx: Context,
+    password: Array[byte],
+    salt: Array[byte],
+    n: int,
+    r: int,
+    p: int,
+    length: int
+): Array[byte] {
+    if n < 2 || (n & (n - 1)) != 0 || r < 1 || p < 1 || r > 1073741823 / p || n > int::max() / 256 / r || (r < 4 && n >= (1 << (16 * r))) || length < 1 || length > 137438953440 {
+        raise(Error::new("Invalid scrypt parameters", "EINVAL"));
+    }
+    let stride = 32 * r;
+    let bytes = expand(__local, password, salt, p * stride * 4);
+    let mut memory = Array[uint]::ofSize(__local, n * stride);
+    let mut chunk = Array[uint]::ofSize(__local, stride);
+    let scratch = Array[uint]::ofSize(__local, stride);
+    let x = Array[uint]::ofSize(__local, 16);
+    let y = Array[uint]::ofSize(__local, 16);
+    defer erase(bytes);
+    defer erase(memory);
+    defer erase(chunk);
+    defer erase(scratch);
+    defer erase(x);
+    defer erase(y);
+    let mut lane = 0;
+    while lane < p {
+        let mut j = 0;
+        while j < stride {
+            chunk[j] = loadLE(bytes, (lane * stride + j) * 4, 4);
+            j += 1;
+        }
+        let mut i = 0;
+        while i < n {
+            j = 0;
+            while j < stride {
+                memory[i * stride + j] = chunk[j];
+                j += 1;
+            }
+            mix(chunk, r, scratch, x, y);
+            i += 1;
+        }
+        i = 0;
+        while i < n {
+            let word = chunk[stride - 16] | (chunk[stride - 15] << 32);
+            let index = (word & ((n - 1) as uint)) as int;
+            j = 0;
+            while j < stride {
+                chunk[j] = chunk[j] ^ memory[index * stride + j];
+                j += 1;
+            }
+            mix(chunk, r, scratch, x, y);
+            i += 1;
+        }
+        j = 0;
+        while j < stride {
+            storeLE(bytes, (lane * stride + j) * 4, chunk[j], 4);
+            j += 1;
+        }
+        lane += 1;
+    }
+    return expand(ctx, password, bytes, length);
+}
+
+/// Legacy $7$ password records. Both creation and verification use
+/// caller-supplied trusted parameters. Select Argon2id for new credentials.
+final class ScryptRecord {
+    /// Encode the log2 cost and the two 30-bit little-endian parameters.
+    exclusive fn prefix(ctx: Context, logN: int, r: int, p: int): string {
+        if logN < 1 || logN > 53 || r < 1 || p < 1 || r > 1073741823 / p || (r < 4 && logN >= 16 * r) || (1 << logN) > int::max() / 256 / r {
+            raise(Error::new("Invalid scrypt costs", "EINVAL"));
+        }
+        let alphabet = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        let mut buf = Array[byte]::ofSize(__local, 11);
+        buf[0] = alphabet.byteAt(logN);
+        let mut i = 0;
+        while i < 5 {
+            buf[i + 1] = alphabet.byteAt((r >> (6 * i)) & 63);
+            buf[i + 6] = alphabet.byteAt((p >> (6 * i)) & 63);
+            i += 1;
+        }
+        return "$7${0}".format(ctx, [string::fromUtf8(__local, buf).unwrap()]);
+    }
+
+    /// Map 32 salt or hash bytes to 43 little-endian crypt symbols.
+    exclusive fn encode(ctx: Context, data: Array[byte]): string {
+        let alphabet = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        let mut out = Array[byte]::ofSize(__local, 43);
+        let mut i = 0;
+        while i < 43 {
+            let offset = 6 * i;
+            let mut x = data[offset / 8] as int;
+            if offset / 8 < 31 {
+                x = x | ((data[offset / 8 + 1] as int) << 8);
+            }
+            out[i] = alphabet.byteAt((x >> (offset % 8)) & 63);
+            i += 1;
+        }
+        return string::fromUtf8(ctx, out).unwrap();
+    }
+
+    /// Generate a fresh 32-byte salt. The encoded salt is the KDF input.
+    public fn hash(ctx: Context, password: Array[byte], logN: int, r: int, p: int): string {
+        let prefix = ScryptRecord::prefix(__local, logN, r, p);
+        let salt = ScryptRecord::encode(__local, randomBytes(__local, 32));
+        let tag = scrypt(__local, password, salt.bytes(__local), 1 << logN, r, p, 32);
+        defer erase(tag);
+        return "{0}{1}${2}".format(ctx, [prefix, salt, ScryptRecord::encode(__local, tag)]);
+    }
+
+    /// Compare an already verified record to a new trusted cost policy.
+    /// Perform password verification separately before replacing a record.
+    public fn needsRehash(record: string, logN: int, r: int, p: int): boolean {
+        return record.byteLength() != 101 || !record.startsWith(ScryptRecord::prefix(__local, logN, r, p));
+    }
+
+    /// Verify only the requested cost profile. Reject malformed encodings
+    /// before allocating the memory-hard work area.
+    public fn verify(record: string, password: Array[byte], logN: int, r: int, p: int): boolean {
+        let prefix = ScryptRecord::prefix(__local, logN, r, p);
+        if record.byteLength() != 101 || !record.startsWith(prefix) || record.byteAt(57) != (36 as byte) {
+            return false;
+        }
+        let mut i = 14;
+        while i < 101 {
+            let c = record.byteAt(i) as int;
+            if i != 57 && !((c >= 46 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+                return false;
+            }
+            if (i == 56 || i == 100) && c > 68 {
+                return false;
+            }
+            i += 1;
+        }
+        let salt = record.copyBytes(__local, 14, 57).bytes(__local);
+        let tag = scrypt(__local, password, salt, 1 << logN, r, p, 32);
+        defer erase(tag);
+        let actual = ScryptRecord::encode(__local, tag).bytes(__local);
+        return equalBytes(actual, record.copyBytes(__local, 58, 101).bytes(__local));
+    }
+}

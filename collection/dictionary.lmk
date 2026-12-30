@@ -10,22 +10,22 @@ import "std:crypto/random";
 
 import "std:lmk/compare";
 
-/// Hash the eight little-endian bytes specified by HashKey for int.
-#native("lm_bucket_int")
-internal fn bucketCode(seed: Array[byte], key: int): int;
+import "std:crypto/siphash";
 
-/// Hash the exact string bytes, including embedded zeroes.
-#native("lm_bucket_string")
-internal fn bucketCode(seed: Array[byte], key: string): int;
-
-/// Use a custom key encoding only until the provider returns.
-internal fn bucketCode[type K == HashKey](seed: Array[byte], key: K): int {
-    return bucketBytes(seed, key.hashBytes(__local));
+/// Use allocation-free encodings for the two common key types.
+internal fn bucketCode(seed: SipState, key: int): int {
+    return seed.number(key);
 }
 
-/// Reduce a custom byte encoding through the same provider as built-in keys.
-#native("lm_bucket_bytes")
-internal fn bucketBytes(seed: Array[byte], data: Array[byte]): int;
+/// Hash string bytes directly without constructing a byte array.
+internal fn bucketCode(seed: SipState, key: string): int {
+    return seed.text(key);
+}
+
+/// A custom key controls its byte encoding, never the table's secret seed.
+internal fn bucketCode[type K == HashKey](seed: SipState, key: K): int {
+    return (seed.bytes(key.hashBytes(__local)) & 9223372036854775807) as int;
+}
 
 /// One key-value pair in a bucket chain, or a reusable empty slot.
 internal class HashSlot[type K, type V] {
@@ -46,7 +46,7 @@ internal class HashTable[type K, type V] {
     /// Lifetime used for the initial arrays and every resize.
     public ctx: Context;
     /// Per-table random key used to compute hashes.
-    public seed: Array[byte];
+    public seed: SipState;
     /// One-based head indices for each collision chain.
     public buckets: Array[int];
     /// Storage for active entries and reusable slots.
@@ -85,7 +85,7 @@ class HashMap[type K == HashKey, type V] {
     public fn new(ctx: Context): Self {
         let table = HashTable[K, V] {
             ctx: ctx,
-            seed: randomBytes(ctx, 32),
+            seed: SipState::new(randomBytes(__local, 16)),
             buckets: Array[int]::ofSize(ctx, 8),
             slots: Array[HashSlot[K, V]]::ofSize(ctx, 8),
         };

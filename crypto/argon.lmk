@@ -1,0 +1,326 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/integer";
+import "std:lmk/result";
+import "std:crypto/words";
+import "std:crypto/blake";
+
+/// BlaMka adds the doubled product of the low halves to BLAKE2's sum.
+internal fn blamka(a: uint, b: uint): uint {
+    return add64(add64(a, b), ((a & 4294967295) * (b & 4294967295)) << 1);
+}
+
+/// One Argon2 permutation on eight pairs of words. Stride two selects
+/// a row, stride sixteen selects a column. Keep the sixteen working words
+/// local across the column and diagonal half-rounds.
+internal fn permute(block: Array[uint], start: int, stride: int) {
+    let mut target = block;
+    let mut v0 = block[start + 0 * stride + 0];
+    let mut v1 = block[start + 0 * stride + 1];
+    let mut v2 = block[start + 1 * stride + 0];
+    let mut v3 = block[start + 1 * stride + 1];
+    let mut v4 = block[start + 2 * stride + 0];
+    let mut v5 = block[start + 2 * stride + 1];
+    let mut v6 = block[start + 3 * stride + 0];
+    let mut v7 = block[start + 3 * stride + 1];
+    let mut v8 = block[start + 4 * stride + 0];
+    let mut v9 = block[start + 4 * stride + 1];
+    let mut v10 = block[start + 5 * stride + 0];
+    let mut v11 = block[start + 5 * stride + 1];
+    let mut v12 = block[start + 6 * stride + 0];
+    let mut v13 = block[start + 6 * stride + 1];
+    let mut v14 = block[start + 7 * stride + 0];
+    let mut v15 = block[start + 7 * stride + 1];
+    // Columns of the four-by-four state.
+    v0 = blamka(v0, v4);
+    v12 = right64(v12 ^ v0, 32);
+    v8 = blamka(v8, v12);
+    v4 = right64(v4 ^ v8, 24);
+    v0 = blamka(v0, v4);
+    v12 = right64(v12 ^ v0, 16);
+    v8 = blamka(v8, v12);
+    v4 = right64(v4 ^ v8, 63);
+    v1 = blamka(v1, v5);
+    v13 = right64(v13 ^ v1, 32);
+    v9 = blamka(v9, v13);
+    v5 = right64(v5 ^ v9, 24);
+    v1 = blamka(v1, v5);
+    v13 = right64(v13 ^ v1, 16);
+    v9 = blamka(v9, v13);
+    v5 = right64(v5 ^ v9, 63);
+    v2 = blamka(v2, v6);
+    v14 = right64(v14 ^ v2, 32);
+    v10 = blamka(v10, v14);
+    v6 = right64(v6 ^ v10, 24);
+    v2 = blamka(v2, v6);
+    v14 = right64(v14 ^ v2, 16);
+    v10 = blamka(v10, v14);
+    v6 = right64(v6 ^ v10, 63);
+    v3 = blamka(v3, v7);
+    v15 = right64(v15 ^ v3, 32);
+    v11 = blamka(v11, v15);
+    v7 = right64(v7 ^ v11, 24);
+    v3 = blamka(v3, v7);
+    v15 = right64(v15 ^ v3, 16);
+    v11 = blamka(v11, v15);
+    v7 = right64(v7 ^ v11, 63);
+    // Diagonals of the four-by-four state.
+    v0 = blamka(v0, v5);
+    v15 = right64(v15 ^ v0, 32);
+    v10 = blamka(v10, v15);
+    v5 = right64(v5 ^ v10, 24);
+    v0 = blamka(v0, v5);
+    v15 = right64(v15 ^ v0, 16);
+    v10 = blamka(v10, v15);
+    v5 = right64(v5 ^ v10, 63);
+    v1 = blamka(v1, v6);
+    v12 = right64(v12 ^ v1, 32);
+    v11 = blamka(v11, v12);
+    v6 = right64(v6 ^ v11, 24);
+    v1 = blamka(v1, v6);
+    v12 = right64(v12 ^ v1, 16);
+    v11 = blamka(v11, v12);
+    v6 = right64(v6 ^ v11, 63);
+    v2 = blamka(v2, v7);
+    v13 = right64(v13 ^ v2, 32);
+    v8 = blamka(v8, v13);
+    v7 = right64(v7 ^ v8, 24);
+    v2 = blamka(v2, v7);
+    v13 = right64(v13 ^ v2, 16);
+    v8 = blamka(v8, v13);
+    v7 = right64(v7 ^ v8, 63);
+    v3 = blamka(v3, v4);
+    v14 = right64(v14 ^ v3, 32);
+    v9 = blamka(v9, v14);
+    v4 = right64(v4 ^ v9, 24);
+    v3 = blamka(v3, v4);
+    v14 = right64(v14 ^ v3, 16);
+    v9 = blamka(v9, v14);
+    v4 = right64(v4 ^ v9, 63);
+    target[start + 0 * stride + 0] = v0;
+    target[start + 0 * stride + 1] = v1;
+    target[start + 1 * stride + 0] = v2;
+    target[start + 1 * stride + 1] = v3;
+    target[start + 2 * stride + 0] = v4;
+    target[start + 2 * stride + 1] = v5;
+    target[start + 3 * stride + 0] = v6;
+    target[start + 3 * stride + 1] = v7;
+    target[start + 4 * stride + 0] = v8;
+    target[start + 4 * stride + 1] = v9;
+    target[start + 5 * stride + 0] = v10;
+    target[start + 5 * stride + 1] = v11;
+    target[start + 6 * stride + 0] = v12;
+    target[start + 6 * stride + 1] = v13;
+    target[start + 7 * stride + 0] = v14;
+    target[start + 7 * stride + 1] = v15;
+}
+
+/// RFC 9106 compression. The unpermuted XOR block and any previous
+/// destination are folded in only after both permutation passes.
+internal fn compress(
+    memory: Array[uint],
+    a: int,
+    b: int,
+    out: int,
+    again: boolean,
+    work: Array[uint]
+) {
+    let mut temp = work;
+    let mut blocks = memory;
+    let mut i = 0;
+    while i < 128 {
+        temp[i] = blocks[a + i] ^ blocks[b + i];
+        i += 1;
+    }
+    i = 0;
+    while i < 8 {
+        permute(temp, i * 16, 2);
+        i += 1;
+    }
+    i = 0;
+    while i < 8 {
+        permute(temp, i * 2, 16);
+        i += 1;
+    }
+    i = 0;
+    while i < 128 {
+        let mut value = temp[i] ^ blocks[a + i] ^ blocks[b + i];
+        if again {
+            value = value ^ blocks[out + i];
+        }
+        blocks[out + i] = value;
+        i += 1;
+    }
+}
+
+/// Expand the initial digest into one full block using H' with a
+/// 1024-byte output. The final digest contributes all 64 bytes.
+internal fn initial(memory: Array[uint], seed: Array[byte], block: int) {
+    let empty: Array[byte];
+    let mut words = memory;
+    let input = Array[byte]::ofSize(__local, 76);
+    defer erase(input);
+    storeLE(input, 0, 1024 as uint, 4);
+    transfer(input, 4, seed, 0, 64);
+    storeLE(input, 68, block as uint, 4);
+    let mut part = blake(__local, input, empty, 64);
+    let mut i = 0;
+    while i < 128 {
+        let mut j = 0;
+        while j < 4 {
+            words[block * 128 + i + j] = loadLE(part, j * 8, 8);
+            j += 1;
+        }
+        i += 4;
+        if i == 124 {
+            while j < 8 {
+                words[block * 128 + 120 + j] = loadLE(part, j * 8, 8);
+                j += 1;
+            }
+            break;
+        }
+        let next = blake(__local, part, empty, 64);
+        erase(part);
+        part = next;
+    }
+    erase(part);
+}
+
+/// RFC 9106 version 19, one lane. Blocks and pass count are selected
+/// by the caller's policy. Never allocate from unchecked record fields.
+__library__ fn argon(
+    ctx: Context,
+    password: Array[byte],
+    salt: Array[byte],
+    memoryKiB: int,
+    passes: int,
+    variant: int,
+    length: int
+): Array[byte] {
+    if memoryKiB < 8 || memoryKiB > 4294967295 || password.size() > 4294967295 || passes > 4294967295 || passes < 1 || length < 16 || length > 4294967295 || salt.size() != 16 || (variant != 1 && variant != 2) {
+        raise(Error::new("Invalid Argon2 parameters", "EINVAL"));
+    }
+    let empty: Array[byte];
+    let blocks = memoryKiB - memoryKiB % 4;
+    let input = Array[byte]::ofSize(__local, 56 + password.size());
+    defer erase(input);
+    let params: Array[int] = [1, length, memoryKiB, passes, 19, variant, password.size()];
+    let mut i = 0;
+    while i < 7 {
+        storeLE(input, i * 4, params[i] as uint, 4);
+        i += 1;
+    }
+    transfer(input, 28, password, 0, password.size());
+    let after = 28 + password.size();
+    storeLE(input, after, 16 as uint, 4);
+    transfer(input, after + 4, salt, 0, 16);
+    let seed = blake(__local, input, empty, 64);
+    defer erase(seed);
+    let memory = Array[uint]::ofSize(__local, blocks * 128);
+    defer erase(memory);
+    let work = Array[uint]::ofSize(__local, 128);
+    defer erase(work);
+    let mut address = Array[uint]::ofSize(__local, 384);
+    defer erase(address);
+    initial(memory, seed, 0);
+    initial(memory, seed, 1);
+    let segment = blocks / 4;
+    let mut pass = 0;
+    while pass < passes {
+        let mut slice = 0;
+        while slice < 4 {
+            let independent = variant == 1 || (pass == 0 && slice < 2);
+            address[128] = pass as uint;
+            address[130] = slice as uint;
+            address[131] = blocks as uint;
+            address[132] = passes as uint;
+            address[133] = variant as uint;
+            let mut j = 0;
+            while j < segment {
+                if independent && j % 128 == 0 {
+                    address[134] = (j / 128 + 1) as uint;
+                    compress(address, 0, 128, 256, false, work);
+                    compress(address, 0, 256, 256, false, work);
+                }
+                let current = slice * segment + j;
+                if pass > 0 || current >= 2 {
+                    let prev = ((current + blocks - 1) % blocks) * 128;
+                    let mut random = memory[prev];
+                    if independent {
+                        random = address[256 + j % 128];
+                    }
+                    let low = random & 4294967295;
+                    let mut area = current - 1;
+                    let mut start = 0;
+                    if pass > 0 {
+                        area = blocks - segment + j - 1;
+                        start = (slice + 1) * segment;
+                    }
+                    let relative = area - 1 - ((((area as uint) * ((low * low) >> 32)) >> 32) as int);
+                    let refIndex = (start + relative) % blocks;
+                    compress(memory, prev, refIndex * 128, current * 128, pass > 0, work);
+                }
+                j += 1;
+            }
+            slice += 1;
+        }
+        pass += 1;
+    }
+    let last = Array[byte]::ofSize(__local, 1028);
+    defer erase(last);
+    storeLE(last, 0, length as uint, 4);
+    i = 0;
+    while i < 128 {
+        storeLE(last, 4 + i * 8, memory[(blocks - 1) * 128 + i], 8);
+        i += 1;
+    }
+    if length <= 64 {
+        return blake(ctx, last, empty, length);
+    }
+    // H' emits half a digest per step, then one final 33..64 byte digest.
+    let output = Array[byte]::ofSize(ctx, length);
+    let mut previous = last;
+    let mut pos = 0;
+    while length - pos > 64 {
+        let part = blake(__local, previous, empty, 64);
+        erase(previous);
+        transfer(output, pos, part, 0, 32);
+        previous = part;
+        pos += 32;
+    }
+    let tail = blake(__local, previous, empty, length - pos);
+    transfer(output, pos, tail, 0, length - pos);
+    erase(previous);
+    erase(tail);
+    return output;
+}
+
+/// Argon2id v1.3 raw derivation, one lane and a 16-byte salt.
+/// Use trusted work parameters. The memory argument counts KiB.
+fn argon2id(
+    ctx: Context,
+    password: Array[byte],
+    salt: Array[byte],
+    memoryKiB: int,
+    passes: int,
+    length: int
+): Array[byte] {
+    return argon(ctx, password, salt, memoryKiB, passes, 2, length);
+}
+
+/// Argon2i v1.3 with data-independent addressing throughout all passes.
+/// Require at least three passes for the libsodium-compatible profile.
+fn argon2i(
+    ctx: Context,
+    password: Array[byte],
+    salt: Array[byte],
+    memoryKiB: int,
+    passes: int,
+    length: int
+): Array[byte] {
+    if passes < 3 {
+        raise(Error::new("Expected three or more passes", "EINVAL"));
+    }
+    return argon(ctx, password, salt, memoryKiB, passes, 1, length);
+}

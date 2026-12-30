@@ -1,0 +1,129 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:lmk/result";
+import "std:lmk/string";
+import "std:lmk/ext/string";
+
+/// Encode with the RFC 4648 alphabet and required equals padding.
+fn encodeBase64(ctx: Context, data: Array[byte]): string {
+    return encode64(ctx, data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", true);
+}
+
+/// Encode with the URL-safe alphabet, omitting padding for path and query use.
+fn encodeBase64Url(ctx: Context, data: Array[byte]): string {
+    return encode64(ctx, data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", false);
+}
+
+/// Keep only residual bits after emitting each six-bit symbol. The scratch
+/// accumulator never needs to hold more than thirteen bits.
+internal fn encode64(ctx: Context, data: Array[byte], alphabet: string, padded: boolean): string {
+    let mut size = (data.size() * 8 + 5) / 6;
+    if padded {
+        size = ((size + 3) / 4) * 4;
+    }
+    let mut out = Array[byte]::ofSize(__local, size);
+    let mut i = 0;
+    let mut n = 0;
+    let mut bits = 0;
+    let mut pending = 0;
+    while i < data.size() {
+        pending = (pending << 8) | (data[i] as int);
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            out[n] = alphabet.byteAt(pending >> bits);
+            n += 1;
+            pending = pending & ((1 << bits) - 1);
+        }
+        i += 1;
+    }
+    if bits > 0 {
+        out[n] = alphabet.byteAt(pending << (6 - bits));
+        n += 1;
+    }
+    while n < size {
+        out[n] = 61 as byte;
+        n += 1;
+    }
+    return string::fromUtf8(ctx, out).unwrap();
+}
+
+/// Decode canonical padded Base64. Reject whitespace, invalid padding and
+/// nonzero unused bits. Invalid input yields None.
+fn decodeBase64(ctx: Context, text: string): Option[Array[byte]] {
+    return decode64(ctx, text, false);
+}
+
+/// Decode canonical unpadded Base64url. Reject equals signs and mixed alphabets.
+fn decodeBase64Url(ctx: Context, text: string): Option[Array[byte]] {
+    return decode64(ctx, text, true);
+}
+
+/// Map a single alphabet byte, reserving -1 for invalid input.
+internal fn digit64(c: int, url: boolean): int {
+    if c >= 65 && c <= 90 {
+        return c - 65;
+    }
+    if c >= 97 && c <= 122 {
+        return c - 71;
+    }
+    if c >= 48 && c <= 57 {
+        return c + 4;
+    }
+    if (url && c == 45) || (!url && c == 43) {
+        return 62;
+    }
+    if (url && c == 95) || (!url && c == 47) {
+        return 63;
+    }
+    return -1;
+}
+
+/// Check the final partial group before allocating any destination bytes.
+internal fn decode64(ctx: Context, text: string, url: boolean): Option[Array[byte]] {
+    let mut n = text.byteLength();
+    if !url {
+        if n % 4 != 0 {
+            return None;
+        }
+        if n > 0 && (text.byteAt(n - 1) as int) == 61 {
+            n -= 1;
+        }
+        if n > 0 && (text.byteAt(n - 1) as int) == 61 {
+            n -= 1;
+        }
+    }
+    if n % 4 == 1 {
+        return None;
+    }
+    let mut i = 0;
+    let mut last = 0;
+    while i < n {
+        last = digit64(text.byteAt(i) as int, url);
+        if last < 0 {
+            return None;
+        }
+        i += 1;
+    }
+    if (n % 4 == 2 && (last & 15) != 0) || (n % 4 == 3 && (last & 3) != 0) {
+        return None;
+    }
+    let mut out = Array[byte]::ofSize(ctx, n * 6 / 8);
+    let mut bits = 0;
+    let mut pending = 0;
+    let mut pos = 0;
+    i = 0;
+    while i < n {
+        pending = (pending << 6) | digit64(text.byteAt(i) as int, url);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out[pos] = (pending >> bits) as byte;
+            pos += 1;
+            pending = pending & ((1 << bits) - 1);
+        }
+        i += 1;
+    }
+    return Some(out);
+}

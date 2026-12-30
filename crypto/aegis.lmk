@@ -1,0 +1,249 @@
+import "std:lmk/core";
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:crypto/aes";
+import "std:crypto/words";
+
+/// XOR one 16-byte block into another.
+internal fn inject(dest: Array[byte], src: Array[byte], offset: int) {
+    let mut target = dest;
+    let mut i = 0;
+    while i < 16 {
+        target[i] = target[i] ^ src[offset + i];
+        i += 1;
+    }
+}
+
+/// AEGIS update. Traverse registers in reverse order so each AES round
+/// sees the previous register value. Save the last one for the wrap.
+internal fn update(state: Array[Array[byte]], block: Array[byte]) {
+    let x = Array[byte]::ofSize(__local, 16);
+    let last = Array[byte]::ofSize(__local, 16);
+    defer erase(x);
+    defer erase(last);
+    let mut i = state.size() - 1;
+    transfer(last, 0, state[i], 0, 16);
+    while i > 0 {
+        aesRound(state[i - 1], x, false);
+        inject(state[i], x, 0);
+        i -= 1;
+    }
+    aesRound(last, x, false);
+    inject(state[0], x, 0);
+    inject(state[0], block, 0);
+    if state.size() == 8 {
+        inject(state[4], block, 16);
+    }
+}
+
+/// Initialize eight registers for AEGIS-128L or six for AEGIS-256.
+/// Both constructions use the two fixed Fibonacci byte sequences.
+internal fn initialize(ctx: Context, key: Array[byte], nonce: Array[byte]): Array[Array[byte]] {
+    let c0: Array[int] = [0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 121, 98];
+    let c1: Array[int] = [219, 61, 24, 85, 109, 194, 47, 241, 32, 17, 49, 66, 115, 181, 40, 221];
+    let mut count = 6;
+    if key.size() == 16 {
+        count = 8;
+    }
+    let mut state = Array[Array[byte]]::ofSize(ctx, count);
+    let mut i = 0;
+    while i < count {
+        state[i] = Array[byte]::ofSize(ctx, 16);
+        i += 1;
+    }
+    let mut a = Array[byte]::ofSize(__local, 16);
+    let mut b = Array[byte]::ofSize(__local, 16);
+    i = 0;
+    while i < 16 {
+        a[i] = c0[i] as byte;
+        b[i] = c1[i] as byte;
+        i += 1;
+    }
+    inject(state[0], key, 0);
+    inject(state[0], nonce, 0);
+    let input = Array[byte]::ofSize(__local, 32);
+    defer erase(input);
+    if count == 8 {
+        inject(state[1], b, 0);
+        inject(state[2], a, 0);
+        inject(state[3], b, 0);
+        inject(state[4], state[0], 0);
+        inject(state[5], key, 0);
+        inject(state[5], a, 0);
+        inject(state[6], key, 0);
+        inject(state[6], b, 0);
+        inject(state[7], state[5], 0);
+        transfer(input, 0, nonce, 0, 16);
+        transfer(input, 16, key, 0, 16);
+        i = 0;
+        while i < 10 {
+            update(state, input);
+            i += 1;
+        }
+    } else {
+        inject(state[1], key, 16);
+        inject(state[1], nonce, 16);
+        inject(state[2], b, 0);
+        inject(state[3], a, 0);
+        inject(state[4], key, 0);
+        inject(state[4], a, 0);
+        inject(state[5], key, 16);
+        inject(state[5], b, 0);
+        i = 0;
+        while i < 16 {
+            let offset = 16 * (i % 2);
+            transfer(input, 0, key, offset, 16);
+            if i % 4 >= 2 {
+                inject(input, nonce, offset);
+            }
+            update(state, input);
+            i += 1;
+        }
+    }
+    return state;
+}
+
+/// Recover the keystream byte for the current rate position.
+internal fn mask(s: Array[Array[byte]], i: int): byte {
+    if s.size() == 6 {
+        return s[5][i] ^ s[4][i] ^ s[1][i] ^ (s[2][i] & s[3][i]);
+    }
+    if i < 16 {
+        return s[6][i] ^ s[1][i] ^ (s[2][i] & s[3][i]);
+    }
+    let j = i - 16;
+    return s[5][j] ^ s[2][j] ^ (s[6][j] & s[7][j]);
+}
+
+/// Absorb padded associated data and plaintext. Decryption keeps the
+/// tentative plaintext local until the full 32-byte tag has verified.
+internal fn transform(
+    key: Array[byte],
+    nonce: Array[byte],
+    data: Array[byte],
+    ad: Array[byte],
+    out: Array[byte],
+    decrypt: boolean
+): Array[byte] {
+    let state = initialize(__local, key, nonce);
+    defer clear(state);
+    let mut rate = 16;
+    let mut index = 3;
+    if state.size() == 8 {
+        rate = 32;
+        index = 2;
+    }
+    let mut block = Array[byte]::ofSize(__local, rate);
+    defer erase(block);
+    let mut pos = 0;
+    while pos < ad.size() {
+        let mut i = 0;
+        while i < rate {
+            block[i] = 0 as byte;
+            if pos < ad.size() {
+                block[i] = ad[pos];
+                pos += 1;
+            }
+            i += 1;
+        }
+        update(state, block);
+    }
+    let mut result = out;
+    let mut n = data.size();
+    if decrypt {
+        n -= 32;
+    }
+    pos = 0;
+    while pos < n {
+        let mut i = 0;
+        while i < rate {
+            block[i] = 0 as byte;
+            if pos < n {
+                result[pos] = data[pos] ^ mask(state, i);
+                block[i] = data[pos];
+                if decrypt {
+                    block[i] = result[pos];
+                }
+                pos += 1;
+            }
+            i += 1;
+        }
+        update(state, block);
+    }
+    storeLE(block, 0, (ad.size() as uint) << 3, 8);
+    storeLE(block, 8, (n as uint) << 3, 8);
+    inject(block, state[index], 0);
+    if rate == 32 {
+        transfer(block, 16, block, 0, 16);
+    }
+    let mut i = 0;
+    while i < 7 {
+        update(state, block);
+        i += 1;
+    }
+    let tag = Array[byte]::ofSize(__local, 32);
+    let mut j = 0;
+    while j < 2 {
+        let half = Array[byte]::ofSize(__local, 16);
+        i = 0;
+        while i < state.size() / 2 {
+            inject(half, state[j * state.size() / 2 + i], 0);
+            i += 1;
+        }
+        transfer(tag, j * 16, half, 0, 16);
+        j += 1;
+    }
+    return tag;
+}
+
+/// Wipe every working register on exit.
+internal fn clear(state: Array[Array[byte]]) {
+    let mut i = 0;
+    while i < state.size() {
+        erase(state[i]);
+        i += 1;
+    }
+}
+
+/// AEGIS-128L takes a 16-byte key and nonce. AEGIS-256 takes 32 bytes
+/// each. Use a fresh nonce per message. Both append a 32-byte tag.
+fn sealAegis(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    message: Array[byte],
+    ad: Array[byte]
+): Array[byte] {
+    if (key.size() != 16 && key.size() != 32) || nonce.size() != key.size() || message.size() > 2305843009213693951 || ad.size() > 2305843009213693951 {
+        raise(Error::new("Invalid AEGIS parameters", "EINVAL"));
+    }
+    let packet = Array[byte]::ofSize(ctx, message.size() + 32);
+    let tag = transform(key, nonce, message, ad, packet, false);
+    transfer(packet, message.size(), tag, 0, 32);
+    return packet;
+}
+
+/// Authenticate a complete AEGIS packet and release only verified bytes.
+fn openAegis(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    packet: Array[byte],
+    ad: Array[byte]
+): Option[Array[byte]] {
+    if (key.size() != 16 && key.size() != 32) || nonce.size() != key.size() || packet.size() < 32 || packet.size() > 2305843009213693983 || ad.size() > 2305843009213693951 {
+        return None;
+    }
+    let plain = Array[byte]::ofSize(__local, packet.size() - 32);
+    defer erase(plain);
+    let tag = transform(key, nonce, packet, ad, plain, true);
+    let supplied = Array[byte]::ofSize(__local, 32);
+    transfer(supplied, 0, packet, plain.size(), 32);
+    if !equalBytes(supplied, tag) {
+        return None;
+    }
+    let result = Array[byte]::ofSize(ctx, plain.size());
+    transfer(result, 0, plain, 0, plain.size());
+    return Some(result);
+}

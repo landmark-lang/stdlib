@@ -1,4 +1,8 @@
 import "std:async/task";
+import "std:crypto/chacha";
+import "std:lmk/result";
+import "std:lmk/string";
+import "std:encoding/base64";
 import "std:lmk/core";
 import "std:lmk/context";
 import "std:lmk/array";
@@ -14,3 +18,60 @@ fn randomBytes(ctx: Context, count: int): Array[byte];
 /// A cancellation waits for the outstanding request before releasing storage.
 #native("lm_entropy")
 fn randomBytesAsync(ctx: Context, count: int): Task[Array[byte]];
+
+/// Draw uniformly from [0, upper). Reject nonpositive bounds. Mask off
+/// unnecessary high bits and retry out-of-range samples to avoid modulo bias.
+fn randomBelow(upper: int): int {
+    if upper < 1 {
+        raise(Error::new("Expected a positive random bound", "EINVAL"));
+    }
+    if upper == 1 {
+        return 0;
+    }
+    let mut top = upper - 1;
+    let mut bytes = 1;
+    while top > 255 {
+        bytes += 1;
+        top = top >> 8;
+    }
+    let mut mask = 1;
+    while mask < top {
+        mask = (mask << 1) | 1;
+    }
+    let mut value = upper;
+    while value >= upper {
+        lifetime attempt;
+        let data = randomBytes(attempt, bytes);
+        value = (data[0] as int) & mask;
+        let mut i = 1;
+        while i < bytes {
+            value = (value << 8) | (data[i] as int);
+            i += 1;
+        }
+    }
+    return value;
+}
+
+/// Generate an unpadded URL-safe token from the requested number of
+/// random bytes. Use at least 16 and at most 1,048,576 bytes.
+fn randomToken(ctx: Context, count: int): string {
+    if count < 16 {
+        raise(Error::new("Expected at least 16 random bytes", "EINVAL"));
+    }
+    return encodeBase64Url(ctx, randomBytes(__local, count));
+}
+
+/// Reproducible bytes compatible with randombytes_buf_deterministic.
+/// Repeating a seed replays the stream. Use fresh OS entropy for keys.
+fn deterministicBytes(ctx: Context, seed: Array[byte], count: int): Array[byte] {
+    if seed.size() != 32 || count < 0 || count > 274877906944 {
+        raise(Error::new("Invalid deterministic stream parameters", "EINVAL"));
+    }
+    return chaCha20(
+        ctx,
+        seed,
+        "LibsodiumDRG".bytes(__local),
+        0 as uint,
+        Array[byte]::ofSize(__local, count)
+    );
+}

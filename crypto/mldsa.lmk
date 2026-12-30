@@ -1,0 +1,478 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/memory";
+import "std:lmk/result";
+import "std:crypto/words";
+import "std:crypto/keccak";
+import "std:crypto/random";
+import "std:crypto/polynomial";
+
+/// Representatives in [0,q) and [-4190208,4190208] respectively.
+/// Inputs are bounded by a sum of three field elements.
+internal fn residue(x: int): int {
+    return (x + 25141251) % 8380417;
+}
+
+/// The centered representative is used for norm checks.
+internal fn centered(x: int): int {
+    return residue(x + 4190208) - 4190208;
+}
+
+/// Decompose with alpha = 2*gamma2 and the special q-1 wrap.
+internal fn high(x: int): int {
+    return ((residue(x) + 95231) / 190464) % 44;
+}
+
+/// Expand a row-major 4 by 4 matrix of public NTT polynomials.
+internal fn expandMatrix(ctx: Context, pk: Array[byte]): Array[Array[int]] {
+    let mut mat = Array[Array[int]]::ofSize(ctx, 16);
+    let mut seed = Array[byte]::ofSize(__local, 34);
+    transfer(seed, 0, pk, 0, 32);
+    let mut i = 0;
+    while i < 16 {
+        lifetime part;
+        seed[32] = (i % 4) as byte;
+        seed[33] = (i / 4) as byte;
+        let mut poly = Array[int]::ofSize(ctx, 256);
+        let mut size = 840;
+        let mut n = 0;
+        let mut p = 0;
+        while n < 256 {
+            let bytes = shake128(part, seed, size);
+            while p < size && n < 256 {
+                let x = (loadLE(bytes, p, 3) as int) & 8388607;
+                if x < 8380417 {
+                    poly[n] = x;
+                    n += 1;
+                }
+                p += 3;
+            }
+            size *= 2;
+        }
+        mat[i] = poly;
+        i += 1;
+    }
+    return mat;
+}
+
+/// Sample one eta=2 secret polynomial from low then high nibbles.
+/// The last two input bytes hold a little-endian polynomial index.
+internal fn smallPoly(ctx: Context, seed: Array[byte], counter: int): Array[int] {
+    let input = Array[byte]::ofSize(__local, 66);
+    defer erase(input);
+    transfer(input, 0, seed, 32, 64);
+    storeLE(input, 64, counter as uint, 2);
+    let mut out = Array[int]::ofSize(ctx, 256);
+    let mut n = 0;
+    let mut size = 272;
+    let mut p = 0;
+    while n < 256 {
+        let buf = shake256(__local, input, size);
+        while p < size * 2 && n < 256 {
+            let t = ((buf[p / 2] as int) >> (4 * (p % 2))) & 15;
+            if t < 15 {
+                out[n] = residue(2 - t % 5);
+                n += 1;
+            }
+            p += 1;
+        }
+        erase(buf);
+        size *= 2;
+    }
+    return out;
+}
+
+/// Matrix row times a transformed vector, returned in coefficient order.
+internal fn dot(
+    ctx: Context,
+    mat: Array[Array[int]],
+    row: int,
+    vec: Array[Array[int]],
+    z: Array[int]
+): Array[int] {
+    let mut out = Array[int]::ofSize(ctx, 256);
+    let mut j = 0;
+    while j < 4 {
+        let a = mat[4 * row + j];
+        let b = vec[j];
+        let mut k = 0;
+        while k < 256 {
+            out[k] = (out[k] + a[k] * b[k]) % 8380417;
+            k += 1;
+        }
+        j += 1;
+    }
+    ntt(out, true, z, 8380417, 8347681);
+    return out;
+}
+
+/// Calculate the sparse challenge in the transform domain. Exactly 39
+/// coefficients have magnitude one. Signs occupy the first eight bytes.
+internal fn challenge(ctx: Context, hash: Array[byte], z: Array[int]): Array[int] {
+    let mut buf = shake256(__local, hash, 136);
+    let mut signs = loadLE(buf, 0, 8);
+    let mut out = Array[int]::ofSize(ctx, 256);
+    let mut i = 217;
+    let mut p = 8;
+    while i < 256 {
+        if p == buf.size() {
+            buf = shake256(__local, hash, p * 2);
+        }
+        let index = buf[p] as int;
+        p += 1;
+        if index <= i {
+            out[i] = out[index];
+            out[index] = residue(1 - 2 * ((signs & 1) as int));
+            signs = signs >> 1;
+            i += 1;
+        }
+    }
+    ntt(out, false, z, 8380417, 8347681);
+    return out;
+}
+
+/// Pointwise multiplication followed by inversion.
+internal fn product(ctx: Context, a: Array[int], b: Array[int], z: Array[int]): Array[int] {
+    let mut out = Array[int]::ofSize(ctx, 256);
+    let mut i = 0;
+    while i < 256 {
+        out[i] = (a[i] * b[i]) % 8380417;
+        i += 1;
+    }
+    ntt(out, true, z, 8380417, 8347681);
+    return out;
+}
+
+/// Expand the four masking polynomials from a per-signature secret.
+/// Consecutive attempts have disjoint 16-bit counters.
+internal fn masks(ctx: Context, seed: Array[byte], counter: int): Array[Array[int]] {
+    let input = Array[byte]::ofSize(__local, 66);
+    defer erase(input);
+    transfer(input, 0, seed, 0, 64);
+    let mut out = Array[Array[int]]::ofSize(ctx, 4);
+    let mut i = 0;
+    while i < 4 {
+        storeLE(input, 64, (counter + i) as uint, 2);
+        let stream = shake256(__local, input, 576);
+        let mut a = unpackBits(ctx, stream, 0, 18);
+        erase(stream);
+        let mut j = 0;
+        while j < 256 {
+            a[j] = residue(131072 - a[j]);
+            j += 1;
+        }
+        out[i] = a;
+        i += 1;
+    }
+    return out;
+}
+
+/// Authenticate the context and message using the public-key digest.
+internal fn representative(ctx: Context, pk: Array[byte], msg: Array[byte], domain: Array[byte]): Array[byte] {
+    let mut input = Array[byte]::ofSize(__local, 66 + msg.size() + domain.size());
+    defer erase(input);
+    transfer(input, 0, shake256(__local, pk, 64), 0, 64);
+    input[65] = domain.size() as byte;
+    transfer(input, 66, domain, 0, domain.size());
+    transfer(input, 66 + domain.size(), msg, 0, msg.size());
+    return shake256(ctx, input, 64);
+}
+
+/// One rejection-sampling attempt. Discard the whole candidate if a
+/// response exceeds its norm bound or more than 80 hints are needed.
+internal fn attempt(
+    sig: Array[byte],
+    mu: Array[byte],
+    mat: Array[Array[int]],
+    secret: Array[Array[int]],
+    seed: Array[byte],
+    counter: int,
+    z: Array[int]
+): boolean {
+    let y = masks(__local, seed, counter);
+    defer clearPolys(y);
+    let mut transformed = Array[Array[int]]::ofSize(__local, 4);
+    defer clearPolys(transformed);
+    let mut w = Array[Array[int]]::ofSize(__local, 4);
+    defer clearPolys(w);
+    let mut i = 0;
+    while i < 4 {
+        let mut a = Array[int]::ofSize(__local, 256);
+        let mut j = 0;
+        while j < 256 {
+            a[j] = y[i][j];
+            j += 1;
+        }
+        ntt(a, false, z, 8380417, 8347681);
+        transformed[i] = a;
+        i += 1;
+    }
+    let transcript = Array[byte]::ofSize(__local, 832);
+    defer erase(transcript);
+    transfer(transcript, 0, mu, 0, 64);
+    let mut packed = Array[int]::ofSize(__local, 256);
+    defer erase(packed);
+    i = 0;
+    while i < 4 {
+        let row = dot(__local, mat, i, transformed, z);
+        w[i] = row;
+        let mut j = 0;
+        while j < 256 {
+            packed[j] = high(row[j]);
+            j += 1;
+        }
+        packBits(transcript, 64 + i * 192, packed, 6);
+        i += 1;
+    }
+    let hash = shake256(__local, transcript, 32);
+    defer erase(hash);
+    let cp = challenge(__local, hash, z);
+    defer erase(cp);
+    let mut out = sig;
+    erase(out);
+    transfer(out, 0, hash, 0, 32);
+    let mut count = 0;
+    let mut bad = 0;
+    i = 0;
+    while i < 4 {
+        let cs1 = product(__local, cp, secret[i], z);
+        let cs2 = product(__local, cp, secret[4 + i], z);
+        let ct0 = product(__local, cp, secret[8 + i], z);
+        let mut j = 0;
+        while j < 256 {
+            let response = centered(y[i][j] + cs1[j]);
+            let top = high(w[i][j]);
+            let low = centered(w[i][j] - top * 190464 - cs2[j]);
+            let adjustment = centered(ct0[j]);
+            bad = bad | (130993 + response) | (130993 - response);
+            bad = bad | (95153 + low) | (95153 - low);
+            bad = bad | (95231 + adjustment) | (95231 - adjustment);
+            packed[j] = (131072 - response) & 262143;
+            if high(w[i][j] - cs2[j] + adjustment) != top {
+                if count < 80 {
+                    out[2336 + count] = j as byte;
+                }
+                count += 1;
+            }
+            j += 1;
+        }
+        erase(cs1);
+        erase(cs2);
+        erase(ct0);
+        packBits(out, 32 + 576 * i, packed, 18);
+        out[2416 + i] = (count & 255) as byte;
+        i += 1;
+    }
+    return bad >= 0 && count <= 80;
+}
+
+/// FIPS 204 ML-DSA-44. Signatures are detached and contexts are byte
+/// strings up to 255 bytes. All copies of a key share its destruction flag.
+final class MlDsa44 {
+    exclusive pk: Array[byte];
+    exclusive key: Array[byte];
+    exclusive secret: Array[Array[int]];
+    exclusive live: Ref[boolean];
+
+    /// Expand 32 independent secret bytes. Retain transformed signing
+    /// polynomials and publish only the rounded high part of A*s1+s2.
+    public fn fromSeed(ctx: Context, seed: Array[byte]): Self {
+        if seed.size() != 32 {
+            raise(Error::new("Expected 32 ML-DSA seed bytes", "EINVAL"));
+        }
+        let rank: Array[byte] = [4, 4];
+        let input = pairBytes(__local, seed, rank);
+        defer erase(input);
+        let full = shake256(__local, input, 128);
+        defer erase(full);
+        let pk = Array[byte]::ofSize(ctx, 1312);
+        transfer(pk, 0, full, 0, 32);
+        let z = powers(__local, 1753, 8380417, 256);
+        let mat = expandMatrix(__local, pk);
+        let mut secret = Array[Array[int]]::ofSize(ctx, 12);
+        let mut i = 0;
+        while i < 4 {
+            let a = smallPoly(ctx, full, i);
+            ntt(a, false, z, 8380417, 8347681);
+            secret[i] = a;
+            i += 1;
+        }
+        i = 0;
+        while i < 4 {
+            let s2 = smallPoly(ctx, full, i + 4);
+            let mut t = dot(__local, mat, i, secret, z);
+            let mut low = Array[int]::ofSize(ctx, 256);
+            let mut j = 0;
+            while j < 256 {
+                let value = residue(t[j] + s2[j]);
+                t[j] = (value + 4095) >> 13;
+                low[j] = residue(value - t[j] * 8192);
+                j += 1;
+            }
+            packBits(pk, 32 + 320 * i, t, 10);
+            ntt(s2, false, z, 8380417, 8347681);
+            ntt(low, false, z, 8380417, 8347681);
+            secret[i + 4] = s2;
+            secret[i + 8] = low;
+            i += 1;
+        }
+        return Self {
+            pk: pk,
+            key: portion(ctx, full, 96, 32),
+            secret: secret,
+            live: copy(ctx, true)
+        };
+    }
+
+    /// Create a fresh key pair from OS entropy.
+    public fn generate(ctx: Context): Self {
+        let seed = randomBytes(__local, 32);
+        defer erase(seed);
+        return MlDsa44::fromSeed(ctx, seed);
+    }
+
+    /// Return an independent 1312-byte verification key.
+    public fn publicKey(this, ctx: Context): Array[byte] {
+        if !this.live.deref().unwrapOr(false) {
+            raise(Error::new("Inactive ML-DSA key", "EBADF"));
+        }
+        return portion(ctx, this.pk, 0, 1312);
+    }
+
+    /// Sign with fresh hedging randomness for every message.
+    public fn sign(this, ctx: Context, msg: Array[byte], domain: Array[byte]): Array[byte] {
+        let entropy = randomBytes(__local, 32);
+        defer erase(entropy);
+        return this.signWithRandomness(ctx, msg, domain, entropy);
+    }
+
+    /// Explicit FIPS 204 randomness input for reproducible test vectors.
+    /// All-zero randomness selects the deterministic variant.
+    public fn signWithRandomness(
+        this,
+        ctx: Context,
+        msg: Array[byte],
+        domain: Array[byte],
+        entropy: Array[byte]
+    ): Array[byte] {
+        if !this.live.deref().unwrapOr(false) {
+            raise(Error::new("Inactive ML-DSA key", "EBADF"));
+        }
+        if domain.size() > 255 || entropy.size() != 32 {
+            raise(Error::new("Invalid ML-DSA signing input", "EINVAL"));
+        }
+        let mu = representative(__local, this.pk, msg, domain);
+        defer erase(mu);
+        let input = Array[byte]::ofSize(__local, 128);
+        defer erase(input);
+        transfer(input, 0, this.key, 0, 32);
+        transfer(input, 32, entropy, 0, 32);
+        transfer(input, 64, mu, 0, 64);
+        let seed = shake256(__local, input, 64);
+        defer erase(seed);
+        let mat = expandMatrix(__local, this.pk);
+        let z = powers(__local, 1753, 8380417, 256);
+        let sig = Array[byte]::ofSize(__local, 2420);
+        defer erase(sig);
+        let mut counter = 0;
+        while counter < 65536 {
+            if attempt(sig, mu, mat, this.secret, seed, counter, z) {
+                return portion(ctx, sig, 0, 2420);
+            }
+            counter += 4;
+        }
+        raise(Error::new("ML-DSA sampling limit reached", "EIO"));
+    }
+
+    /// Check the response bounds, strictly increasing hint indices,
+    /// canonical zero padding and reconstructed challenge.
+    public fn verify(pk: Array[byte], msg: Array[byte], domain: Array[byte], sig: Array[byte]): boolean {
+        if pk.size() != 1312 || sig.size() != 2420 || domain.size() > 255 {
+            return false;
+        }
+        let z = powers(__local, 1753, 8380417, 256);
+        let mut vec = Array[Array[int]]::ofSize(__local, 4);
+        let mut i = 0;
+        while i < 4 {
+            let mut a = unpackBits(__local, sig, 32 + 576 * i, 18);
+            let mut j = 0;
+            while j < 256 {
+                let x = 131072 - a[j];
+                if x >= 130994 || x <= -130994 {
+                    return false;
+                }
+                a[j] = residue(x);
+                j += 1;
+            }
+            ntt(a, false, z, 8380417, 8347681);
+            vec[i] = a;
+            i += 1;
+        }
+        let hash = portion(__local, sig, 0, 32);
+        let cp = challenge(__local, hash, z);
+        let mat = expandMatrix(__local, pk);
+        let input = Array[byte]::ofSize(__local, 832);
+        transfer(input, 0, representative(__local, pk, msg, domain), 0, 64);
+        let mut count = 0;
+        i = 0;
+        while i < 4 {
+            let end = sig[2416 + i] as int;
+            if end < count || end > 80 {
+                return false;
+            }
+            let mut hint = Array[int]::ofSize(__local, 256);
+            let mut previous = -1;
+            while count < end {
+                let index = sig[2336 + count] as int;
+                if index <= previous {
+                    return false;
+                }
+                hint[index] = 1;
+                previous = index;
+                count += 1;
+            }
+            let mut t = unpackBits(__local, pk, 32 + 320 * i, 10);
+            let mut j = 0;
+            while j < 256 {
+                t[j] *= 8192;
+                j += 1;
+            }
+            ntt(t, false, z, 8380417, 8347681);
+            let correction = product(__local, cp, t, z);
+            let mut row = dot(__local, mat, i, vec, z);
+            j = 0;
+            while j < 256 {
+                let r = residue(row[j] - correction[j]);
+                let top = high(r);
+                row[j] = top;
+                if hint[j] != 0 {
+                    if centered(r - top * 190464) > 0 {
+                        row[j] = (top + 1) % 44;
+                    } else {
+                        row[j] = (top + 43) % 44;
+                    }
+                }
+                j += 1;
+            }
+            packBits(input, 64 + 192 * i, row, 6);
+            i += 1;
+        }
+        while count < 80 {
+            if sig[2336 + count] != (0 as byte) {
+                return false;
+            }
+            count += 1;
+        }
+        return equalBytes(hash, shake256(__local, input, 32));
+    }
+
+    /// Clear the signing key and transformed secret polynomials.
+    public fn destroy(this) {
+        if this.live.deref().unwrapOr(false) {
+            this.live.set(false);
+            erase(this.key);
+            clearPolys(this.secret);
+        }
+    }
+}

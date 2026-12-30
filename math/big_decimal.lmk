@@ -1,0 +1,339 @@
+import "std:math/big_integer";
+import "std:lmk/array";
+import "std:lmk/base";
+import "std:lmk/core";
+import "std:lmk/compare";
+import "std:lmk/context";
+import "std:lmk/ext/string";
+import "std:lmk/result";
+import "std:lmk/string";
+import "std:parse/number";
+
+/// Rounding policy used only when division discards nonzero digits.
+enum DecimalRounding {
+    /// Reject any inexact result with INEXACT.
+    Exact,
+    /// Discard the fractional remainder toward zero.
+    Truncate,
+    /// Increase the magnitude whenever a remainder exists.
+    AwayFromZero,
+    /// Round toward negative infinity.
+    Floor,
+    /// Round toward positive infinity.
+    Ceiling,
+    /// Choose the nearest value, with ties away from zero.
+    HalfUp,
+    /// Choose the nearest value, with ties toward zero.
+    HalfDown,
+    /// Choose the nearest value, with ties to an even final digit.
+    HalfEven,
+}
+
+/// Exact decimal coefficient times ten to the negative scale. A scale of
+/// two preserves the two places in 1.20. Equality compares numeric values.
+/// No operation passes through a binary floating-point representation.
+final class BigDecimal {
+    exclusive units: BigInteger;
+    exclusive places: int;
+
+    /// Interpret an integer as a count of units at the requested scale.
+    public fn fromParts(coefficient: BigInteger, scale: int): Self {
+        if scale < 0 || scale > int::max() - 3 {
+            raise(Error::new("Invalid decimal scale", "EINVAL"));
+        }
+        return Self { units: coefficient, places: scale };
+    }
+
+    /// Convert a machine integer exactly at scale zero.
+    public fn fromInt(ctx: Context, value: int): Self {
+        return Self { units: BigInteger::fromInt(ctx, value) };
+    }
+
+    /// Parse an optional sign, decimal digits, an optional point and an
+    /// optional signed e/E exponent. A compact exponent may expand at most
+    /// one million places. The number of input digits has no fixed precision.
+    public fn parse(ctx: Context, text: string): Option[Self] {
+        let n = text.byteLength();
+        if n == 0 {
+            return None;
+        }
+        let mut i = 0;
+        let first = text.byteAt(0) as int;
+        if first == 43 || first == 45 {
+            i = 1;
+        }
+        let mut point = -1;
+        let mut count = 0;
+        while i < n {
+            let c = text.byteAt(i) as int;
+            if c == 69 || c == 101 {
+                break;
+            }
+            if c == 46 && point == -1 {
+                point = i;
+            } else if c >= 48 && c <= 57 {
+                count += 1;
+            } else {
+                return None;
+            }
+            i += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        let mut power = 0;
+        if i < n {
+            let exp = parseInt(text.copyBytes(__local, i + 1, n));
+            if exp.isNone() {
+                return None;
+            }
+            power = exp.unwrap();
+            if power < -1000000 || power > 1000000 {
+                return None;
+            }
+        }
+        let mut scale = -power;
+        let mut digits = text.copyBytes(__local, 0, i);
+        if point >= 0 {
+            scale += i - point - 1;
+            digits = "{0}{1}".format(
+                __local,
+                [
+                    text.copyBytes(__local, 0, point),
+                    text.copyBytes(__local, point + 1, i)
+                ]
+            );
+        }
+        if scale < 0 {
+            let value = BigInteger::parse(__local, digits).unwrap();
+            return Some(BigDecimal::fromParts(value.scaleByTen(ctx, -scale), 0));
+        }
+        return Some(BigDecimal::fromParts(BigInteger::parse(ctx, digits).unwrap(), scale));
+    }
+
+    /// The exact signed integer underlying this value.
+    public fn coefficient(this): BigInteger {
+        return this.units;
+    }
+    /// Number of digits after the point in the plain representation.
+    public fn scale(this): int {
+        return this.places;
+    }
+    /// Decimal digit count of the coefficient, counting zero as one digit.
+    public fn precision(this): int {
+        return this.units.digits();
+    }
+    /// Test for zero at any scale.
+    public fn isZero(this): boolean {
+        return this.units.isZero();
+    }
+    /// Test whether this value is below zero.
+    public fn isNegative(this): boolean {
+        return this.units.isNegative();
+    }
+    /// Preserve the scale and remove the sign.
+    public fn abs(this): Self {
+        return BigDecimal::fromParts(this.units.abs(), this.places);
+    }
+
+    /// Print ordinary decimal notation, including trailing fractional zeros.
+    public fn toString(this, ctx: Context): string {
+        if this.places == 0 {
+            return this.units.toString(ctx);
+        }
+        let digits = this.units.abs().toString(__local);
+        let mut whole = digits.byteLength() - this.places;
+        if whole < 1 {
+            whole = 1;
+        }
+        let mut sign = 0;
+        if this.isNegative() {
+            sign = 1;
+        }
+        let mut bytes = Array[byte]::ofSize(__local, sign + whole + this.places + 1);
+        if sign == 1 {
+            bytes[0] = 45 as byte;
+        }
+        let mut i = sign;
+        let mut index = digits.byteLength() - whole - this.places;
+        while i < bytes.size() {
+            if i == sign + whole {
+                bytes[i] = 46 as byte;
+            } else {
+                if index < 0 {
+                    bytes[i] = 48 as byte;
+                } else {
+                    bytes[i] = digits.byteAt(index);
+                }
+                index += 1;
+            }
+            i += 1;
+        }
+        return string::fromUtf8(ctx, bytes).unwrap();
+    }
+
+    /// Align both operands at the more precise scale without discarding digits.
+    exclusive fn common(this, other: Self): int {
+        if this.places > other.places {
+            return this.places;
+        }
+        return other.places;
+    }
+
+    /// Raise the scale for exact arithmetic, reusing already aligned digits.
+    exclusive fn aligned(this, ctx: Context, scale: int): BigInteger {
+        if scale == this.places {
+            return this.units;
+        }
+        return this.units.scaleByTen(ctx, scale - this.places);
+    }
+
+    /// Add exactly, preserving the larger scale.
+    public fn plus(this, ctx: Context, other: Self): Self {
+        let scale = this.common(other);
+        let result = this.aligned(__local, scale).plus(ctx, other.aligned(__local, scale));
+        return BigDecimal::fromParts(result, scale);
+    }
+
+    /// Subtract exactly, preserving the larger scale.
+    public fn minus(this, ctx: Context, other: Self): Self {
+        return this.plus(ctx, other.negate());
+    }
+
+    /// Multiply exactly, adding the two scales.
+    public fn times(this, ctx: Context, other: Self): Self {
+        if this.places > int::max() - other.places {
+            raise(Error::new("Decimal scale overflow", "ERANGE"));
+        }
+        return BigDecimal::fromParts(this.units.times(ctx, other.units), this.places + other.places);
+    }
+
+    /// Decide whether to increase a truncated quotient's magnitude. Twice
+    /// the absolute remainder distinguishes ties without guard digits.
+    exclusive fn increment(parts: BigDivision, divisor: BigInteger, negative: boolean, mode: DecimalRounding): boolean {
+        if parts.remainder.isZero() {
+            return false;
+        }
+        let r = parts.remainder.abs();
+        let half = r.plus(__local, r).compare(divisor.abs());
+        return match mode {
+            Exact => raise(Error::new("Inexact decimal result", "INEXACT")),
+            Truncate => false,
+            AwayFromZero => true,
+            Floor => negative,
+            Ceiling => !negative,
+            HalfUp => half >= 0,
+            HalfDown => half > 0,
+            HalfEven => half > 0 || (half == 0 && parts.quotient.isOdd()),
+        };
+    }
+
+    /// Divide at an explicit result scale, rounding once. A zero divisor
+    /// raises EDOM. Negative scale and scale overflow raise EINVAL.
+    public fn divideTo(this, ctx: Context, other: Self, scale: int, mode: DecimalRounding): Self {
+        if scale < 0 || scale > int::max() - 3 - other.places {
+            raise(Error::new("Invalid decimal scale", "EINVAL"));
+        }
+        if other.isZero() {
+            raise(Error::new("Division by zero", "EDOM"));
+        }
+        let shift = scale + other.places - this.places;
+        let mut numerator = this.units;
+        let mut denominator = other.units;
+        if shift > 0 {
+            numerator = numerator.scaleByTen(__local, shift);
+        }
+        if shift < 0 {
+            denominator = denominator.scaleByTen(__local, -shift);
+        }
+        let negative = this.isNegative() != other.isNegative();
+        let parts = numerator.divRem(__local, denominator);
+        if BigDecimal::increment(parts, denominator, negative, mode) {
+            let mut step = 1;
+            if negative {
+                step = -1;
+            }
+            return BigDecimal::fromParts(parts.quotient.plus(ctx, BigInteger::fromInt(__local, step)), scale);
+        }
+        return BigDecimal::fromParts(parts.quotient.scaleByTen(ctx, 0), scale);
+    }
+
+    /// Round or pad to a chosen number of fractional places.
+    public fn round(this, ctx: Context, scale: int, mode: DecimalRounding): Self {
+        return this.divideTo(ctx, BigDecimal::fromInt(__local, 1), scale, mode);
+    }
+
+    /// Exact remainder after truncation toward zero.
+    public fn mod(this, ctx: Context, other: Self): Self {
+        let scale = this.common(other);
+        let result = this.aligned(__local, scale).divRem(ctx, other.aligned(__local, scale));
+        return BigDecimal::fromParts(result.remainder, scale);
+    }
+}
+
+impl Negatable for BigDecimal {
+    /// Reverse the coefficient sign without changing scale.
+    public fn negate(this): Self {
+        return BigDecimal::fromParts(this.units.negate(), this.places);
+    }
+}
+
+impl Ord for BigDecimal {
+    /// Compare exact values without rounding either operand.
+    public fn compare(this, other: Self): int {
+        let scale = this.common(other);
+        return this.aligned(__local, scale).compare(other.aligned(__local, scale));
+    }
+}
+
+impl Eq for BigDecimal {}
+
+impl Comparable for BigDecimal {
+    /// Test numeric equality regardless of trailing zeros.
+    public fn equals(this, other: Self): boolean {
+        return this.compare(other) == 0;
+    }
+    /// Test strict ascending order.
+    public fn lesser(this, other: Self): boolean {
+        return this.compare(other) < 0;
+    }
+    /// Test strict descending order.
+    public fn greater(this, other: Self): boolean {
+        return this.compare(other) > 0;
+    }
+}
+
+impl Into[string] for BigDecimal {
+    /// Supply plain decimal text to string formatting.
+    public fn into(this): string {
+        return this.toString(__local);
+    }
+}
+
+impl Evaluatable[BigDecimal] for BigDecimal {
+    /// Add two decimals exactly.
+    public fn add(this, other: Self): Self {
+        return this.plus(__local, other);
+    }
+    /// Subtract two decimals exactly.
+    public fn subtract(this, other: Self): Self {
+        return this.minus(__local, other);
+    }
+    /// Multiply two decimals exactly.
+    public fn multiply(this, other: Self): Self {
+        return this.times(__local, other);
+    }
+    /// Divide with at least 34 fractional places and ties to even.
+    /// Use divideTo for a specific rounding or precision policy.
+    public fn divide(this, other: Self): Self {
+        let mut scale = this.common(other);
+        if scale < 34 {
+            scale = 34;
+        }
+        return this.divideTo(__local, other, scale, DecimalRounding::HalfEven);
+    }
+    /// Return the exact remainder of truncating division.
+    public fn remainder(this, other: Self): Self {
+        return this.mod(__local, other);
+    }
+}

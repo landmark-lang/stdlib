@@ -8,6 +8,9 @@ import "std:async/task";
 /// The caller owns the stream and buffer exclusively until each call returns.
 /// Deadlines use absolute monotonic milliseconds.
 __library__ base TimedStream {
+    /// Discard queued input when abandoning a malformed message before close.
+    public fn discardPending(this);
+
     /// Fill the nonempty suffix at start. Zero means orderly EOF.
     public fn readUntil(this, bytes: Array[byte], start: int, deadline: int): int;
 
@@ -199,6 +202,10 @@ impl Writer for TcpConnection {
 }
 
 impl TimedStream for TcpConnection {
+    /// Best-effort nonblocking drain before rejecting a session. Never reuse it.
+    #native("lm_tcp_discard_pending")
+    __library__ public fn discardPending(this);
+
     /// Borrow the destination until libuv stops reading, including on cancellation.
     #native("lm_tcp_read_until")
     __library__ public fn readUntil(this, bytes: Array[byte], start: int, deadline: int): int;

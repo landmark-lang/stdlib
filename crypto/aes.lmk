@@ -1,0 +1,359 @@
+import "std:lmk/core";
+import "std:lmk/array";
+import "std:lmk/integer";
+import "std:lmk/context";
+import "std:lmk/memory";
+import "std:lmk/result";
+import "std:crypto/words";
+
+/// AES polynomial multiplication by x modulo x^8+x^4+x^3+x+1.
+internal fn twice(x: int): int {
+    return ((x << 1) & 255) ^ ((x >> 7) * 27);
+}
+
+/// Fixed eight-step multiplication in GF(256).
+internal fn multiply(x: int, y: int): int {
+    let mut a = x;
+    let mut b = y;
+    let mut z = 0;
+    let mut i = 0;
+    while i < 8 {
+        z = z ^ (a * (b & 1));
+        a = twice(a);
+        b = b >> 1;
+        i += 1;
+    }
+    return z;
+}
+
+/// FIPS 197 S-box without a secret-indexed lookup table. Raising to
+/// the power 254 also maps zero to zero before the affine transform.
+internal fn inverseByte(x: int): int {
+    let mut power = x;
+    let mut inverse = 1;
+    let mut i = 0;
+    while i < 7 {
+        power = multiply(power, power);
+        inverse = multiply(inverse, power);
+        i += 1;
+    }
+    return inverse;
+}
+
+/// Apply the affine transform of the AES substitution box.
+internal fn substitute(x: int): int {
+    let inverse = inverseByte(x);
+    let repeated = inverse | (inverse << 8);
+    return (99 ^ inverse ^ (repeated >> 7) ^ (repeated >> 6) ^ (repeated >> 5) ^ (repeated >> 4)) & 255;
+}
+
+/// Expand an AES-128 or AES-256 key for the corresponding round count.
+__library__ fn aesKeys(ctx: Context, key: Array[byte]): Array[byte] {
+    if key.size() != 16 && key.size() != 32 {
+        raise(Error::new("Invalid AES key length", "EINVAL"));
+    }
+    let width = key.size();
+    let mut keys = Array[byte]::ofSize(ctx, 112 + 4 * width);
+    transfer(keys, 0, key, 0, width);
+    let mut rcon = 1;
+    let mut i = width;
+    while i < keys.size() {
+        let mut j = 0;
+        while j < 4 {
+            let mut word = keys[i - 4 + j] as int;
+            if i % width == 0 {
+                word = substitute(keys[i - 4 + (j + 1) % 4] as int);
+                if j == 0 {
+                    word = word ^ rcon;
+                }
+            } else if width == 32 && i % 32 == 16 {
+                word = substitute(word);
+            }
+            keys[i + j] = keys[i - width + j] ^ (word as byte);
+            j += 1;
+        }
+        if i % width == 0 {
+            rcon = twice(rcon);
+        }
+        i += 4;
+    }
+    return keys;
+}
+
+/// SubBytes, ShiftRows and MixColumns in column-major order. The last
+/// AES round omits MixColumns. Input and output may alias.
+__library__ fn aesRound(input: Array[byte], out: Array[byte], last: boolean) {
+    let mut state = out;
+    let mut row = Array[int]::ofSize(__local, 16);
+    defer erase(row);
+    let mut i = 0;
+    while i < 16 {
+        row[i] = substitute(input[(i + 4 * (i % 4)) % 16] as int);
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        let col = i - i % 4;
+        let mut x = row[i];
+        if !last {
+            let sum = row[col] ^ row[col + 1] ^ row[col + 2] ^ row[col + 3];
+            x = x ^ sum ^ twice(x ^ row[col + (i + 1) % 4]);
+        }
+        state[i] = x as byte;
+        i += 1;
+    }
+}
+
+/// Forward block transformation with the expanded key schedule.
+__library__ fn aesForward(keys: Array[byte], block: Array[byte]) {
+    let mut state = block;
+    let mut offset = 0;
+    while offset < keys.size() {
+        if offset > 0 {
+            aesRound(state, state, offset == keys.size() - 16);
+        }
+        let mut i = 0;
+        while i < 16 {
+            state[i] = state[i] ^ keys[offset + i];
+            i += 1;
+        }
+        offset += 16;
+    }
+}
+
+/// GHASH product in SP 800-38D bit order, reducing by the fixed
+/// polynomial after each right shift.
+internal fn gmul(a: uint128, b: uint128): uint128 {
+    let mut x = a;
+    let mut y = b;
+    let mut z = 0 as uint128;
+    let mut i = 0;
+    while i < 128 {
+        z = z ^ ((x >> 127) * y);
+        x = x << 1;
+        y = (y >> 1) ^ ((y & 1) * ((225 as uint128) << 120));
+        i += 1;
+    }
+    return z;
+}
+
+/// Fold complete and zero-padded partial blocks into the running GHASH.
+internal fn absorb(initial: uint128, h: uint128, data: Array[byte]): uint128 {
+    let mut pos = 0;
+    let mut value = initial;
+    while pos < data.size() {
+        let mut word = 0 as uint128;
+        let mut i = 0;
+        while i < 16 {
+            word = word << 8;
+            if pos < data.size() {
+                word = word | (data[pos] as uint128);
+                pos += 1;
+            }
+            i += 1;
+        }
+        value = gmul(value ^ word, h);
+    }
+    return value;
+}
+
+/// Encrypt the 96-bit nonce followed by a 32-bit big-endian counter.
+internal fn counter(keys: Array[byte], nonce: Array[byte], value: int, block: Array[byte]) {
+    let mut out = block;
+    transfer(out, 0, nonce, 0, 12);
+    let mut i = 0;
+    while i < 4 {
+        out[15 - i] = ((value >> (i * 8)) & 255) as byte;
+        i += 1;
+    }
+    aesForward(keys, out);
+}
+
+/// Counter mode begins at two. Counter one masks the authentication tag.
+internal fn crypt(ctx: Context, keys: Array[byte], nonce: Array[byte], data: Array[byte]): Array[byte] {
+    let block = Array[byte]::ofSize(__local, 16);
+    defer erase(block);
+    let mut out = Array[byte]::ofSize(ctx, data.size());
+    let mut i = 0;
+    while i < data.size() {
+        if i % 16 == 0 {
+            counter(keys, nonce, 2 + i / 16, block);
+        }
+        out[i] = data[i] ^ block[i % 16];
+        i += 1;
+    }
+    return out;
+}
+
+/// Authenticate the separately padded AAD and ciphertext and their bit lengths.
+internal fn authenticate(
+    ctx: Context,
+    keys: Array[byte],
+    nonce: Array[byte],
+    data: Array[byte],
+    ad: Array[byte]
+): Array[byte] {
+    let mut block = Array[byte]::ofSize(ctx, 16);
+    aesForward(keys, block);
+    let mut h = 0 as uint128;
+    let mut i = 0;
+    while i < 16 {
+        h = (h << 8) | (block[i] as uint128);
+        i += 1;
+    }
+    let hash = absorb(absorb(0 as uint128, h, ad), h, data);
+    let bits = ((ad.size() as uint128) << 67) | ((data.size() as uint128) << 3);
+    let mut mac = gmul(hash ^ bits, h);
+    counter(keys, nonce, 1, block);
+    i = 0;
+    while i < 16 {
+        block[15 - i] = block[15 - i] ^ ((mac & 255) as byte);
+        mac = mac >> 8;
+        i += 1;
+    }
+    return block;
+}
+
+/// AES-256-GCM with a caller-managed 12-byte nonce and appended 16-byte tag.
+/// A nonce must be unique for every message encrypted under the same key.
+fn sealAes256Gcm(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    message: Array[byte],
+    ad: Array[byte]
+): Array[byte] {
+    let state = Aes256Gcm::fromKey(__local, key);
+    defer state.destroy();
+    return state.seal(ctx, nonce, message, ad);
+}
+
+/// Verify the full GCM tag before decrypting any part of the message.
+fn openAes256Gcm(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    packet: Array[byte],
+    ad: Array[byte]
+): Option[Array[byte]] {
+    if key.size() != 32 {
+        return None;
+    }
+    let state = Aes256Gcm::fromKey(__local, key);
+    defer state.destroy();
+    return state.open(ctx, nonce, packet, ad);
+}
+
+/// Reuse an expanded AES-256 key across packets. All copies share the
+/// same key schedule. Assign distinct 12-byte nonces across all senders.
+final class Aes256Gcm {
+    exclusive keys: Array[byte];
+    exclusive live: Ref[boolean];
+
+    /// Expand a 32-byte key once. The caller can erase its input immediately.
+    public fn fromKey(ctx: Context, key: Array[byte]): Self {
+        if key.size() != 32 {
+            raise(Error::new("Expected a 32-byte AES-256 key", "EINVAL"));
+        }
+        return Self { keys: aesKeys(ctx, key), live: copy(ctx, true) };
+    }
+
+    /// Reject a zero-initialized or destroyed handle.
+    exclusive fn borrow(this): Array[byte] {
+        if !this.live.deref().unwrapOr(false) {
+            raise(Error::new("Inactive AES key", "EBADF"));
+        }
+        return this.keys;
+    }
+
+    /// Encrypt and append the 16-byte tag.
+    public fn seal(
+        this,
+        ctx: Context,
+        nonce: Array[byte],
+        message: Array[byte],
+        ad: Array[byte]
+    ): Array[byte] {
+        if nonce.size() != 12 || message.size() > 68719476704 || ad.size() > 2305843009213693951 {
+            raise(Error::new("Invalid AES-GCM parameters", "EINVAL"));
+        }
+        let keys = this.borrow();
+        let cipher = crypt(__local, keys, nonce, message);
+        let out = Array[byte]::ofSize(ctx, message.size() + 16);
+        transfer(out, 0, cipher, 0, cipher.size());
+        transfer(
+            out,
+            cipher.size(),
+            authenticate(__local, keys, nonce, cipher, ad),
+            0,
+            16
+        );
+        return out;
+    }
+
+    /// Check the complete tag before producing any plaintext.
+    public fn open(
+        this,
+        ctx: Context,
+        nonce: Array[byte],
+        packet: Array[byte],
+        ad: Array[byte]
+    ): Option[Array[byte]] {
+        if nonce.size() != 12 || packet.size() < 16 || packet.size() > 68719476720 || ad.size() > 2305843009213693951 {
+            return None;
+        }
+        let keys = this.borrow();
+        let cipher = Array[byte]::ofSize(__local, packet.size() - 16);
+        transfer(cipher, 0, packet, 0, cipher.size());
+        let tag = Array[byte]::ofSize(__local, 16);
+        transfer(tag, 0, packet, cipher.size(), 16);
+        if !equalBytes(tag, authenticate(__local, keys, nonce, cipher, ad)) {
+            return None;
+        }
+        return Some(crypt(ctx, keys, nonce, cipher));
+    }
+
+    /// Wipe round keys for every alias.
+    public fn destroy(this) {
+        if this.live.deref().unwrapOr(false) {
+            this.live.set(false);
+            erase(this.keys);
+        }
+    }
+}
+
+/// Inverse block transform for IP address permutations. Reverse each
+/// column mix before undoing the row shift and affine substitution.
+__library__ fn aesInverse(keys: Array[byte], block: Array[byte]) {
+    let mut state = block;
+    let mut row = Array[int]::ofSize(__local, 16);
+    defer erase(row);
+    let mut offset = keys.size() - 16;
+    while offset >= 0 {
+        let mut i = 0;
+        while i < 16 {
+            state[i] = state[i] ^ keys[offset + i];
+            i += 1;
+        }
+        if offset == 0 {
+            break;
+        }
+        i = 0;
+        while i < 16 {
+            let start = i - i % 4;
+            let mut x = state[i] as int;
+            if offset != keys.size() - 16 {
+                x = multiply(x, 14) ^ multiply(state[start + (i + 1) % 4] as int, 11) ^ multiply(state[start + (i + 2) % 4] as int, 13) ^ multiply(state[start + (i + 3) % 4] as int, 9);
+            }
+            row[i] = x | (x << 8);
+            i += 1;
+        }
+        i = 0;
+        while i < 16 {
+            let x = row[(16 + i - 4 * (i % 4)) % 16];
+            state[i] = inverseByte(((x >> 7) ^ (x >> 5) ^ (x >> 2) ^ 5) & 255) as byte;
+            i += 1;
+        }
+        offset -= 16;
+    }
+}

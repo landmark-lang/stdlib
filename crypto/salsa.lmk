@@ -1,0 +1,192 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/array";
+import "std:crypto/words";
+
+/// Rotate a sum modulo 2^32 in a 64-bit holding word.
+internal fn roll(sum: uint, n: uint): uint {
+    let x = sum & 4294967295;
+    return ((x << n) | (x >> ((32 as uint) - n))) & 4294967295;
+}
+
+/// One Salsa20 quarter-round on four selected words.
+internal fn quarter(state: Array[uint], a: int, b: int, c: int, d: int) {
+    let mut x = state;
+    x[b] = x[b] ^ roll(x[a] + x[d], 7 as uint);
+    x[c] = x[c] ^ roll(x[b] + x[a], 9 as uint);
+    x[d] = x[d] ^ roll(x[c] + x[b], 13 as uint);
+    x[a] = x[a] ^ roll(x[d] + x[c], 18 as uint);
+}
+
+/// Permute a sixteen-word state in place. The same double round is
+/// used by Salsa20, HSalsa20 and the Salsa20/8 core of scrypt.
+__library__ fn salsaRounds(x: Array[uint], rounds: int) {
+    let mut i = 0;
+    while i < rounds {
+        quarter(x, 0, 4, 8, 12);
+        quarter(x, 5, 9, 13, 1);
+        quarter(x, 10, 14, 2, 6);
+        quarter(x, 15, 3, 7, 11);
+        quarter(x, 0, 1, 2, 3);
+        quarter(x, 5, 6, 7, 4);
+        quarter(x, 10, 11, 8, 9);
+        quarter(x, 15, 12, 13, 14);
+        i += 2;
+    }
+}
+
+/// Expand the 32-byte key between the diagonal constants.
+internal fn setup(state: Array[uint], key: Array[byte]) {
+    let mut x = state;
+    x[0] = 1634760805 as uint;
+    x[5] = 857760878 as uint;
+    x[10] = 2036477234 as uint;
+    x[15] = 1797285236 as uint;
+    let mut i = 0;
+    while i < 4 {
+        x[1 + i] = loadLE(key, i * 4, 4);
+        x[11 + i] = loadLE(key, 16 + i * 4, 4);
+        i += 1;
+    }
+}
+
+/// Derive the XSalsa20 subkey without the final feed-forward addition.
+fn hSalsa20(ctx: Context, key: Array[byte], input: Array[byte]): Array[byte] {
+    let standard: Array[byte];
+    return hSalsa20(ctx, key, input, standard);
+}
+
+/// Derive the HSalsa20 subkey with a 16-byte constant or the default
+/// sigma when empty. Custom constants are for protocol compatibility.
+fn hSalsa20(ctx: Context, key: Array[byte], input: Array[byte], constant: Array[byte]): Array[byte] {
+    if key.size() != 32 || input.size() != 16 || (constant.size() != 0 && constant.size() != 16) {
+        raise(Error::new("Invalid HSalsa20 sizes", "EINVAL"));
+    }
+    let mut x = Array[uint]::ofSize(__local, 16);
+    defer erase(x);
+    setup(x, key);
+    let mut i = 0;
+    while i < 4 {
+        if constant.size() != 0 {
+            x[5 * i] = loadLE(constant, 4 * i, 4);
+        }
+        x[6 + i] = loadLE(input, 4 * i, 4);
+        i += 1;
+    }
+    salsaRounds(x, 20);
+    let out = Array[byte]::ofSize(ctx, 32);
+    i = 0;
+    while i < 4 {
+        storeLE(out, 4 * i, x[5 * i], 4);
+        storeLE(out, 16 + 4 * i, x[6 + i], 4);
+        i += 1;
+    }
+    return out;
+}
+
+/// Salsa20 stream XOR with explicit block counter. The reduced round
+/// variants are exposed for compatibility. This does not authenticate.
+fn salsa20(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    counter: uint,
+    data: Array[byte],
+    rounds: int
+): Array[byte] {
+    if key.size() != 32 || nonce.size() != 8 || (rounds != 20 && rounds != 12 && rounds != 8) {
+        raise(Error::new("Invalid Salsa20 parameters", "EINVAL"));
+    }
+    if data.size() > 0 && (((data.size() - 1) / 64) as uint) > uint::max() - counter {
+        raise(Error::new("Salsa20 counter exhausted", "ERANGE"));
+    }
+    let mut init = Array[uint]::ofSize(__local, 16);
+    let mut x = Array[uint]::ofSize(__local, 16);
+    defer erase(init);
+    defer erase(x);
+    setup(init, key);
+    init[6] = loadLE(nonce, 0, 4);
+    init[7] = loadLE(nonce, 4, 4);
+    let mut out = Array[byte]::ofSize(ctx, data.size());
+    let mut pos = 0;
+    while pos < data.size() {
+        let index = counter + ((pos / 64) as uint);
+        init[8] = index & 4294967295;
+        init[9] = index >> 32;
+        let mut i = 0;
+        while i < 16 {
+            x[i] = init[i];
+            i += 1;
+        }
+        salsaRounds(x, rounds);
+        i = 0;
+        while i < 64 && pos < data.size() {
+            let word = init[i / 4] + x[i / 4];
+            out[pos] = ((data[pos] as uint) ^ ((word >> (((i % 4) * 8) as uint)) & 255)) as byte;
+            pos += 1;
+            i += 1;
+        }
+    }
+    return out;
+}
+
+/// Extended-nonce Salsa20. Use secretBox when integrity is required.
+fn xSalsa20(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    counter: uint,
+    data: Array[byte]
+): Array[byte] {
+    if nonce.size() != 24 {
+        raise(Error::new("Invalid XSalsa20 nonce", "EINVAL"));
+    }
+    let input = Array[byte]::ofSize(__local, 16);
+    transfer(input, 0, nonce, 0, 16);
+    let sub = hSalsa20(__local, key, input);
+    defer erase(sub);
+    let tail = Array[byte]::ofSize(__local, 8);
+    transfer(tail, 0, nonce, 16, 8);
+    return salsa20(ctx, sub, tail, counter, data, 20);
+}
+
+/// The feed-forward Salsa20 core for 8, 12 or 20 rounds. Input contains
+/// both nonce and counter bytes. An empty constant selects standard sigma.
+fn salsaCore(
+    ctx: Context,
+    key: Array[byte],
+    input: Array[byte],
+    constant: Array[byte],
+    rounds: int
+): Array[byte] {
+    if key.size() != 32 || input.size() != 16 || (constant.size() != 0 && constant.size() != 16) || (rounds != 8 && rounds != 12 && rounds != 20) {
+        raise(Error::new("Invalid Salsa core parameters", "EINVAL"));
+    }
+    let mut init = Array[uint]::ofSize(__local, 16);
+    let mut x = Array[uint]::ofSize(__local, 16);
+    defer erase(init);
+    defer erase(x);
+    setup(init, key);
+    let mut i = 0;
+    while i < 4 {
+        if constant.size() != 0 {
+            init[5 * i] = loadLE(constant, 4 * i, 4);
+        }
+        init[6 + i] = loadLE(input, 4 * i, 4);
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        x[i] = init[i];
+        i += 1;
+    }
+    salsaRounds(x, rounds);
+    let out = Array[byte]::ofSize(ctx, 64);
+    i = 0;
+    while i < 16 {
+        storeLE(out, 4 * i, x[i] + init[i], 4);
+        i += 1;
+    }
+    return out;
+}

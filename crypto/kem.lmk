@@ -1,0 +1,447 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/memory";
+import "std:lmk/result";
+import "std:crypto/words";
+import "std:crypto/keccak";
+import "std:crypto/random";
+import "std:crypto/curve25519";
+
+import "std:crypto/polynomial";
+
+/// Accumulate a product in the 128 quadratic factors of X^256 + 1.
+internal fn multiplyAdd(z: Array[int], dest: Array[int], a: Array[int], b: Array[int]) {
+    let mut d = dest;
+    let mut i = 0;
+    while i < 256 {
+        let mut gamma = z[64 + i / 4];
+        if (i & 2) != 0 {
+            gamma = 3329 - gamma;
+        }
+        d[i] = (d[i] + a[i] * b[i] + gamma * a[i + 1] * b[i + 1]) % 3329;
+        d[i + 1] = (d[i + 1] + a[i] * b[i + 1] + a[i + 1] * b[i]) % 3329;
+        i += 2;
+    }
+}
+
+/// Expand one public matrix element. Retry with a longer prefix if
+/// rejection sampling exhausts the first four SHAKE128 blocks.
+internal fn matrix(ctx: Context, rho: Array[byte], row: int, col: int): Array[int] {
+    let mut input = Array[byte]::ofSize(__local, 34);
+    transfer(input, 0, rho, 0, 32);
+    input[32] = col as byte;
+    input[33] = row as byte;
+    let mut a = Array[int]::ofSize(ctx, 256);
+    let mut n = 0;
+    let mut p = 0;
+    let mut length = 672;
+    while n < 256 {
+        lifetime batch;
+        let buf = shake128(batch, input, length);
+        while p < length && n < 256 {
+            let x = loadLE(buf, p, 3) as int;
+            if (x & 4095) < 3329 {
+                a[n] = x & 4095;
+                n += 1;
+            }
+            if (x >> 12) < 3329 && n < 256 {
+                a[n] = x >> 12;
+                n += 1;
+            }
+            p += 3;
+        }
+        length *= 2;
+    }
+    return a;
+}
+
+/// ML-KEM-768 uses eta = 2 for both secret and error polynomials.
+internal fn noise(ctx: Context, seed: Array[byte], counter: int): Array[int] {
+    let mut input = Array[byte]::ofSize(__local, 33);
+    defer erase(input);
+    transfer(input, 0, seed, 0, 32);
+    input[32] = counter as byte;
+    let buf = shake256(__local, input, 128);
+    defer erase(buf);
+    let mut a = Array[int]::ofSize(ctx, 256);
+    let mut i = 0;
+    while i < 256 {
+        let t = (buf[i / 2] as int) >> ((i & 1) * 4);
+        a[i] = (3329 + (t & 1) + ((t >> 1) & 1) - ((t >> 2) & 1) - ((t >> 3) & 1)) % 3329;
+        i += 1;
+    }
+    return a;
+}
+
+/// Recover approximate field elements from compressed coefficients.
+internal fn decompress(ctx: Context, data: Array[byte], start: int, width: int): Array[int] {
+    let mut a = unpackBits(ctx, data, start, width);
+    let mut i = 0;
+    while i < 256 {
+        a[i] = (a[i] * 3329 + (1 << (width - 1))) >> width;
+        i += 1;
+    }
+    return a;
+}
+
+/// Round to the nearest representable value and serialize in place.
+internal fn compress(data: Array[byte], start: int, poly: Array[int], width: int) {
+    let mut a = poly;
+    let mut i = 0;
+    while i < 256 {
+        a[i] = (((a[i] << width) + 1664) / 3329) & ((1 << width) - 1);
+        i += 1;
+    }
+    packBits(data, start, a, width);
+}
+
+/// Expand d into the serialized decryption vector and public key.
+/// The rank byte separates this parameter set from ML-KEM-512 and 1024.
+internal fn expand(privateBytes: Array[byte], pk: Array[byte], seed: Array[byte]) {
+    let z = powers(__local, 17, 3329, 128);
+    let mut input = portion(__local, seed, 0, 33);
+    defer erase(input);
+    input[32] = 3 as byte;
+    let hash = sha3_512(__local, input);
+    defer erase(hash);
+    let sigma = portion(__local, hash, 32, 32);
+    defer erase(sigma);
+    let mut i = 0;
+    while i < 3 {
+        let s = noise(__local, sigma, i);
+        ntt(s, false, z, 3329, 3303);
+        packBits(privateBytes, 384 * i, s, 12);
+        erase(s);
+        i += 1;
+    }
+    i = 0;
+    while i < 3 {
+        let t = noise(__local, sigma, i + 3);
+        ntt(t, false, z, 3329, 3303);
+        let mut j = 0;
+        while j < 3 {
+            let a = matrix(__local, hash, i, j);
+            let b = unpackBits(__local, privateBytes, j * 384, 12);
+            multiplyAdd(z, t, a, b);
+            erase(b);
+            j += 1;
+        }
+        packBits(pk, i * 384, t, 12);
+        i += 1;
+    }
+    transfer(pk, 1152, hash, 0, 32);
+    transfer(privateBytes, 1152, seed, 32, 32);
+}
+
+/// Internal K-PKE encryption. Only the encapsulation transform is public.
+internal fn encrypt(ctx: Context, pk: Array[byte], msg: Array[byte], coins: Array[byte]): Array[byte] {
+    let z = powers(__local, 17, 3329, 128);
+    let rho = portion(__local, pk, 1152, 32);
+    let ct = Array[byte]::ofSize(ctx, 1088);
+    let mut u = Array[int]::ofSize(__local, 256);
+    let mut v = Array[int]::ofSize(__local, 256);
+    defer erase(u);
+    defer erase(v);
+    let mut ys = Array[Array[int]]::ofSize(__local, 3);
+    defer clearPolys(ys);
+    let mut i = 0;
+    while i < 3 {
+        let t = unpackBits(__local, pk, i * 384, 12);
+        let mut j = 0;
+        while j < 256 {
+            if t[j] >= 3329 {
+                raise(Error::new("Noncanonical ML-KEM public key", "EINVAL"));
+            }
+            j += 1;
+        }
+        let y = noise(__local, coins, i);
+        ntt(y, false, z, 3329, 3303);
+        multiplyAdd(z, v, t, y);
+        ys[i] = y;
+        i += 1;
+    }
+    i = 0;
+    while i < 3 {
+        erase(u);
+        let mut j = 0;
+        while j < 3 {
+            multiplyAdd(z, u, matrix(__local, rho, j, i), ys[j]);
+            j += 1;
+        }
+        ntt(u, true, z, 3329, 3303);
+        let e = noise(__local, coins, i + 3);
+        j = 0;
+        while j < 256 {
+            u[j] = (u[j] + e[j]) % 3329;
+            j += 1;
+        }
+        erase(e);
+        compress(ct, 320 * i, u, 10);
+        i += 1;
+    }
+    ntt(v, true, z, 3329, 3303);
+    let e2 = noise(__local, coins, 6);
+    defer erase(e2);
+    let mu = decompress(__local, msg, 0, 1);
+    defer erase(mu);
+    i = 0;
+    while i < 256 {
+        v[i] = (v[i] + e2[i] + mu[i]) % 3329;
+        i += 1;
+    }
+    compress(ct, 960, v, 4);
+    return ct;
+}
+
+/// Recover the candidate message for subsequent re-encryption.
+internal fn decrypt(ctx: Context, privateBytes: Array[byte], ct: Array[byte]): Array[byte] {
+    let z = powers(__local, 17, 3329, 128);
+    let product = Array[int]::ofSize(__local, 256);
+    defer erase(product);
+    let mut i = 0;
+    while i < 3 {
+        let u = decompress(__local, ct, i * 320, 10);
+        ntt(u, false, z, 3329, 3303);
+        let s = unpackBits(__local, privateBytes, i * 384, 12);
+        multiplyAdd(z, product, s, u);
+        erase(s);
+        i += 1;
+    }
+    ntt(product, true, z, 3329, 3303);
+    let mut v = decompress(__local, ct, 960, 4);
+    defer erase(v);
+    i = 0;
+    while i < 256 {
+        v[i] = (v[i] + 3329 - product[i]) % 3329;
+        i += 1;
+    }
+    let msg = Array[byte]::ofSize(ctx, 32);
+    compress(msg, 0, v, 1);
+    return msg;
+}
+
+/// Only the ciphertext travels over the wire. Erase shared after use.
+final class KemPacket {
+    /// Public encapsulation for the recipient.
+    public ciphertext: Array[byte];
+    /// Secret 32-byte key material for the sender.
+    public shared: Array[byte];
+}
+
+/// Bind the random message to the exact recipient encoding.
+internal fn deriveCoins(ctx: Context, msg: Array[byte], pk: Array[byte]): Array[byte] {
+    let input = pairBytes(__local, msg, sha3_256(__local, pk));
+    defer erase(input);
+    return sha3_512(ctx, input);
+}
+
+/// ML-KEM-768 key pair with private storage shared across handle copies.
+final class MlKem768 {
+    exclusive privateBytes: Array[byte];
+    exclusive pk: Array[byte];
+    exclusive live: Ref[boolean];
+
+    /// Construct a key from 64 independent secret bytes d || z.
+    public fn fromSeed(ctx: Context, seed: Array[byte]): Self {
+        if seed.size() != 64 {
+            raise(Error::new("Expected 64 ML-KEM seed bytes", "EINVAL"));
+        }
+        let sk = Array[byte]::ofSize(ctx, 1184);
+        let pk = Array[byte]::ofSize(ctx, 1184);
+        expand(sk, pk, seed);
+        return Self { privateBytes: sk, pk: pk, live: copy(ctx, true) };
+    }
+
+    /// Create a fresh recipient key with OS randomness.
+    public fn generate(ctx: Context): Self {
+        let seed = randomBytes(__local, 64);
+        defer erase(seed);
+        return MlKem768::fromSeed(ctx, seed);
+    }
+
+    /// Return an independent 1184-byte encapsulation key.
+    public fn publicKey(this, ctx: Context): Array[byte] {
+        if !this.live.deref().unwrapOr(false) {
+            raise(Error::new("Inactive ML-KEM key", "EBADF"));
+        }
+        return portion(ctx, this.pk, 0, 1184);
+    }
+
+    /// Encapsulate to an authenticated recipient key using fresh randomness.
+    public fn encapsulate(ctx: Context, pk: Array[byte]): KemPacket {
+        let msg = randomBytes(__local, 32);
+        defer erase(msg);
+        return MlKem768::encapsulateSeeded(ctx, pk, msg);
+    }
+
+    /// Deterministic variant for test vectors. The seed must be secret,
+    /// uniformly random and unique for each real encapsulation.
+    public fn encapsulateSeeded(ctx: Context, pk: Array[byte], msg: Array[byte]): KemPacket {
+        if pk.size() != 1184 || msg.size() != 32 {
+            raise(Error::new("Invalid ML-KEM input length", "EINVAL"));
+        }
+        let hash = deriveCoins(__local, msg, pk);
+        defer erase(hash);
+        let coins = portion(__local, hash, 32, 32);
+        defer erase(coins);
+        let ct = encrypt(ctx, pk, msg, coins);
+        return KemPacket { ciphertext: ct, shared: portion(ctx, hash, 0, 32) };
+    }
+
+    /// Apply implicit rejection for every incorrect, well-sized ciphertext.
+    /// The caller must authenticate the session transcript separately.
+    public fn decapsulate(this, ctx: Context, ct: Array[byte]): Array[byte] {
+        if !this.live.deref().unwrapOr(false) {
+            raise(Error::new("Inactive ML-KEM key", "EBADF"));
+        }
+        if ct.size() != 1088 {
+            raise(Error::new("Expected 1088 ML-KEM ciphertext bytes", "EINVAL"));
+        }
+        let msg = decrypt(__local, this.privateBytes, ct);
+        defer erase(msg);
+        let hash = deriveCoins(__local, msg, this.pk);
+        defer erase(hash);
+        let coins = portion(__local, hash, 32, 32);
+        defer erase(coins);
+        let candidate = encrypt(__local, this.pk, msg, coins);
+        defer erase(candidate);
+        let input = Array[byte]::ofSize(__local, 1120);
+        defer erase(input);
+        transfer(input, 0, this.privateBytes, 1152, 32);
+        transfer(input, 32, ct, 0, 1088);
+        let mut out = shake256(ctx, input, 32);
+        let mut diff = 0;
+        let mut i = 0;
+        while i < 1088 {
+            diff = diff | ((candidate[i] ^ ct[i]) as int);
+            i += 1;
+        }
+        let mask = (((diff + 255) >> 8) * 255) as byte;
+        i = 0;
+        while i < 32 {
+            out[i] = hash[i] ^ (mask & (hash[i] ^ out[i]));
+            i += 1;
+        }
+        return out;
+    }
+
+    /// Clear the decryption vector and rejection secret for all aliases.
+    public fn destroy(this) {
+        if this.live.deref().unwrapOr(false) {
+            this.live.set(false);
+            erase(this.privateBytes);
+        }
+    }
+}
+
+/// Hash the two shared secrets and the ephemeral and recipient X25519
+/// encodings in wire order with X-Wing's six-byte domain separator.
+internal fn combine(
+    ctx: Context,
+    ml: Array[byte],
+    x: Array[byte],
+    ephemeral: Array[byte],
+    recipient: Array[byte]
+): Array[byte] {
+    let input = Array[byte]::ofSize(__local, 134);
+    defer erase(input);
+    let label: Array[byte] = [92, 46, 47, 47, 94, 92];
+    transfer(input, 0, ml, 0, 32);
+    transfer(input, 32, x, 0, 32);
+    transfer(input, 64, ephemeral, 0, 32);
+    transfer(input, 96, recipient, 0, 32);
+    transfer(input, 128, label, 0, 6);
+    return sha3_256(ctx, input);
+}
+
+/// Hybrid X-Wing recipient. Both components use independent secret bytes
+/// from the same 96-byte SHAKE256 expansion.
+final class XWing {
+    exclusive ml: MlKem768;
+    exclusive scalar: Array[byte];
+
+    /// Expand exactly 32 secret seed bytes, preserving the caller's buffer.
+    public fn fromSeed(ctx: Context, seed: Array[byte]): Self {
+        if seed.size() != 32 {
+            raise(Error::new("Expected 32 X-Wing seed bytes", "EINVAL"));
+        }
+        let full = shake256(__local, seed, 96);
+        defer erase(full);
+        let part = portion(__local, full, 0, 64);
+        defer erase(part);
+        return Self {
+            ml: MlKem768::fromSeed(ctx, part),
+            scalar: portion(ctx, full, 64, 32)
+        };
+    }
+
+    /// Generate a new recipient key pair using OS entropy.
+    public fn generate(ctx: Context): Self {
+        let seed = randomBytes(__local, 32);
+        defer erase(seed);
+        return XWing::fromSeed(ctx, seed);
+    }
+
+    /// Export the 1216-byte encapsulation key independently of the handle.
+    public fn publicKey(this, ctx: Context): Array[byte] {
+        return pairBytes(ctx, this.ml.publicKey(__local), x25519Public(__local, this.scalar));
+    }
+
+    /// Use fresh randomness to produce a 1120-byte packet and shared key.
+    public fn encapsulate(ctx: Context, pk: Array[byte]): KemPacket {
+        let seed = randomBytes(__local, 64);
+        defer erase(seed);
+        return XWing::encapsulateSeeded(ctx, pk, seed);
+    }
+
+    /// Test-vector entry point. Real use requires 64 fresh independent
+    /// secret bytes per encapsulation, even with different recipients.
+    public fn encapsulateSeeded(ctx: Context, pk: Array[byte], seed: Array[byte]): KemPacket {
+        if pk.size() != 1216 || seed.size() != 64 {
+            raise(Error::new("Invalid X-Wing input length", "EINVAL"));
+        }
+        let msg = portion(__local, seed, 0, 32);
+        defer erase(msg);
+        let scalar = portion(__local, seed, 32, 32);
+        defer erase(scalar);
+        let recipient = portion(__local, pk, 1184, 32);
+        let ephemeral = x25519Public(__local, scalar);
+        let result = x25519(__local, scalar, recipient);
+        if result.isNone() {
+            raise(Error::new("Invalid X-Wing public key", "EINVAL"));
+        }
+        let x = result.unwrap();
+        defer erase(x);
+        let packet = MlKem768::encapsulateSeeded(__local, portion(__local, pk, 0, 1184), msg);
+        defer erase(packet.shared);
+        return KemPacket {
+            ciphertext: pairBytes(ctx, packet.ciphertext, ephemeral),
+            shared: combine(ctx, packet.shared, x, ephemeral, recipient)
+        };
+    }
+
+    /// Reject malformed X25519 inputs and apply ML-KEM implicit rejection
+    /// to the first 1088 bytes. Authenticate the resulting session separately.
+    public fn decapsulate(this, ctx: Context, ct: Array[byte]): Array[byte] {
+        if ct.size() != 1120 {
+            raise(Error::new("Expected 1120 X-Wing ciphertext bytes", "EINVAL"));
+        }
+        let ml = this.ml.decapsulate(__local, portion(__local, ct, 0, 1088));
+        defer erase(ml);
+        let ephemeral = portion(__local, ct, 1088, 32);
+        let result = x25519(__local, this.scalar, ephemeral);
+        if result.isNone() {
+            raise(Error::new("Invalid X-Wing ephemeral key", "EINVAL"));
+        }
+        let x = result.unwrap();
+        defer erase(x);
+        return combine(ctx, ml, x, ephemeral, x25519Public(__local, this.scalar));
+    }
+
+    /// Invalidate both shared private components.
+    public fn destroy(this) {
+        this.ml.destroy();
+        erase(this.scalar);
+    }
+}

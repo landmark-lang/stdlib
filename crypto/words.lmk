@@ -1,0 +1,129 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/integer";
+import "std:lmk/result";
+
+/// Add modulo 2^64 without disabling Landmark's checked arithmetic.
+__library__ fn add64(x: uint, y: uint): uint {
+    return (((x as uint128) + (y as uint128)) & (18446744073709551615 as uint128)) as uint;
+}
+
+/// Rotate a word through 1..63 bits.
+__library__ fn right64(x: uint, count: int): uint {
+    return (x >> (count as uint)) | (x << ((64 - count) as uint));
+}
+
+/// Decode up to eight little-endian bytes without alignment assumptions.
+__library__ fn loadLE(data: Array[byte], offset: int, count: int): uint {
+    let mut x = 0 as uint;
+    let mut i = count;
+    while i > 0 {
+        i -= 1;
+        x = (x << 8) | (data[offset + i] as uint);
+    }
+    return x;
+}
+
+/// Store the low count bytes in little-endian order.
+__library__ fn storeLE(data: Array[byte], offset: int, value: uint, count: int) {
+    let mut target = data;
+    let mut x = value;
+    let mut i = 0;
+    while i < count {
+        target[offset + i] = (x & 255) as byte;
+        x = x >> 8;
+        i += 1;
+    }
+}
+
+/// Copy a bounded range of bytes into a disjoint destination.
+__library__ fn transfer(dest: Array[byte], pos: int, src: Array[byte], start: int, count: int) {
+    let mut region = dest.slice(pos, pos + count);
+    region.copyFrom(src.slice(start, start + count));
+}
+
+/// Erase an array through observable stores. Only this storage and its
+/// aliases are cleared. Separately allocated copies remain independent.
+#intrinsic("volatile_clear")
+__library__ fn erase(data: Array[byte]);
+
+/// Clear a working array of 64-bit words.
+#intrinsic("volatile_clear")
+__library__ fn erase(data: Array[uint]);
+
+/// Clear a working array of signed limbs.
+#intrinsic("volatile_clear")
+__library__ fn erase(data: Array[int]);
+
+/// Compare all bytes for a public length. No input-dependent early exit.
+__library__ fn equalBytes(a: Array[byte], b: Array[byte]): boolean {
+    if a.size() != b.size() {
+        return false;
+    }
+    let mut diff = 0;
+    let mut i = 0;
+    while i < a.size() {
+        diff = diff | ((a[i] as int) ^ (b[i] as int));
+        i += 1;
+    }
+    return diff == 0;
+}
+
+/// Make a separate, erasable copy of a byte range.
+__library__ fn portion(ctx: Context, data: Array[byte], start: int, count: int): Array[byte] {
+    let out = Array[byte]::ofSize(ctx, count);
+    transfer(out, 0, data, start, count);
+    return out;
+}
+
+/// Concatenate two fixed fields for a cryptographic transcript.
+__library__ fn pairBytes(ctx: Context, left: Array[byte], right: Array[byte]): Array[byte] {
+    let out = Array[byte]::ofSize(ctx, left.size() + right.size());
+    transfer(out, 0, left, 0, left.size());
+    transfer(out, left.size(), right, 0, right.size());
+    return out;
+}
+
+/// Write unsigned polynomial coefficients as consecutive low-bit-first fields.
+/// The caller supplies a whole number of bytes of bounded coefficients.
+__library__ fn packBits(data: Array[byte], offset: int, poly: Array[int], width: int) {
+    let mut out = data;
+    let mut p = offset;
+    let mut acc = 0;
+    let mut bits = 0;
+    let mut i = 0;
+    while i < poly.size() {
+        acc = acc | (poly[i] << bits);
+        bits += width;
+        while bits >= 8 {
+            out[p] = (acc & 255) as byte;
+            acc = acc >> 8;
+            bits -= 8;
+            p += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Read one 256-coefficient polynomial in the FIPS 203/204 bit order.
+__library__ fn unpackBits(ctx: Context, data: Array[byte], offset: int, width: int): Array[int] {
+    let mut out = Array[int]::ofSize(ctx, 256);
+    let mask = (1 << width) - 1;
+    let mut p = offset;
+    let mut acc = 0;
+    let mut bits = 0;
+    let mut i = 0;
+    while i < 256 {
+        while bits < width {
+            acc = acc | ((data[p] as int) << bits);
+            p += 1;
+            bits += 8;
+        }
+        out[i] = acc & mask;
+        bits -= width;
+        acc = acc >> width;
+        i += 1;
+    }
+    return out;
+}

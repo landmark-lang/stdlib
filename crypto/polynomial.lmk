@@ -1,0 +1,88 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:crypto/words";
+
+/// Public powers in bit-reversed order. FIPS 203 uses 128 powers of 17
+/// and FIPS 204 uses 256 powers of 1753. All residues stay nonnegative.
+__library__ fn powers(ctx: Context, root: int, modulus: int, count: int): Array[int] {
+    let mut out = Array[int]::ofSize(ctx, count);
+    let mut value = 1;
+    let mut i = 0;
+    while i < count {
+        let mut j = 0;
+        let mut bit = 1;
+        while bit < count {
+            j = 2 * j;
+            if (i & bit) != 0 {
+                j += 1;
+            }
+            bit *= 2;
+        }
+        out[j] = value;
+        value = (value * root) % modulus;
+        i += 1;
+    }
+    return out;
+}
+
+/// In-place number theoretic transform for the two fixed parameter sets.
+/// The shorter table stops at quadratic factors. Scale is the modular
+/// inverse of the table length and is applied only in the inverse direction.
+__library__ fn ntt(poly: Array[int], inverse: boolean, z: Array[int], modulus: int, scale: int) {
+    let mut a = poly;
+    let last = 256 / z.size();
+    let mut step = 128;
+    let mut k = 1;
+    if inverse {
+        step = last;
+        k = z.size() - 1;
+    }
+    while step >= last && step <= 128 {
+        let mut start = 0;
+        while start < 256 {
+            let w = z[k];
+            let mut i = start;
+            while i < start + step {
+                let x = a[i];
+                let y = a[i + step];
+                if inverse {
+                    a[i] = (x + y) % modulus;
+                    a[i + step] = ((y + modulus - x) * w) % modulus;
+                } else {
+                    let t = (w * y) % modulus;
+                    a[i] = (x + t) % modulus;
+                    a[i + step] = (x + modulus - t) % modulus;
+                }
+                i += 1;
+            }
+            start += step * 2;
+            if inverse {
+                k -= 1;
+            } else {
+                k += 1;
+            }
+        }
+        if inverse {
+            step *= 2;
+        } else {
+            step /= 2;
+        }
+    }
+    if inverse {
+        let mut j = 0;
+        while j < 256 {
+            a[j] = (a[j] * scale) % modulus;
+            j += 1;
+        }
+    }
+}
+
+/// Erase every polynomial in a temporary vector.
+__library__ fn clearPolys(polys: Array[Array[int]]) {
+    let mut i = 0;
+    while i < polys.size() {
+        erase(polys[i]);
+        i += 1;
+    }
+}

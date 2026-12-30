@@ -1,0 +1,277 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/result";
+import "std:crypto/words";
+import "std:crypto/random";
+import "std:crypto/curve25519";
+import "std:crypto/ed25519";
+
+/// The nonnegative square root of -1 from RFC 9496 section 4.1.
+internal fn imaginary(): Field25519 {
+    return Field25519 {
+        digits: [
+            41136,
+            107783,
+            100041,
+            71837,
+            65095,
+            13673,
+            68704,
+            85598,
+            130007,
+            19614,
+            54080,
+            123237,
+            64541,
+            74754,
+            44556
+        ]
+    };
+}
+
+/// Select b for bit one, otherwise a, without changing either input.
+internal fn selectField(a: Field25519, b: Field25519, bit: int): Field25519 {
+    let mut out = Array[int]::ofSize(__local, 15);
+    let mut i = 0;
+    while i < 15 {
+        out[i] = a.digits[i] ^ ((b.digits[i] ^ a.digits[i]) & (0 - bit));
+        i += 1;
+    }
+    return Field25519 { digits: out };
+}
+
+/// Return the representative whose low bit is clear.
+internal fn absolute(x: Field25519): Field25519 {
+    return selectField(x, Field25519::small(__local, 0).minus(__local, x), x.digits[0] & 1);
+}
+
+/// One for equal canonical elements, otherwise zero.
+internal fn same(a: Field25519, b: Field25519): int {
+    let mut diff = 0;
+    let mut i = 0;
+    while i < 15 {
+        diff = diff | (a.digits[i] ^ b.digits[i]);
+        i += 1;
+    }
+    return ((diff - 1) >> 17) & 1;
+}
+
+/// Nonnegative square root of u/v or, for nonsquares, of i*u/v.
+internal class Ratio {
+    public square: int;
+    public root: Field25519;
+
+    /// Evaluate the fixed public exponent (p-5)/8 = 2^252 - 3.
+    public fn from(u: Field25519, v: Field25519): Self {
+        let v2 = v.mul(__local, v);
+        let v3 = v2.mul(__local, v);
+        let uv3 = u.mul(__local, v3);
+        let input = uv3.mul(__local, v2.mul(__local, v2));
+        let power = Field25519::small(__local, 1);
+        let mut i = 251;
+        while i >= 0 {
+            lifetime step;
+            let x = power.mul(step, power);
+            if i == 1 {
+                power.assign(x);
+            } else {
+                power.assign(x.mul(step, input));
+            }
+            i -= 1;
+        }
+        let r = uv3.mul(__local, power);
+        let check = v.mul(__local, r.mul(__local, r));
+        let neg = Field25519::small(__local, 0).minus(__local, u);
+        let flip = same(check, neg);
+        let unit = imaginary();
+        let rotate = flip | same(check, neg.mul(__local, unit));
+        return Self {
+            square: same(check, u) | flip,
+            root: absolute(selectField(r, r.mul(__local, unit), rotate))
+        };
+    }
+}
+
+/// A validated prime-order ristretto255 point. Exchange only the canonical
+/// encoding. An uninitialized value has no valid internal representation.
+final class Ristretto255 {
+    exclusive point: Edwards;
+
+    /// Decode a canonical, nonnegative encoding using RFC 9496 section 4.3.1.
+    public fn decode(encoded: Array[byte]): Option[Self] {
+        if encoded.size() != 32 || ((encoded[0] as int) & 1) != 0 {
+            return None;
+        }
+        let s = Field25519::decode(__local, encoded);
+        if !equalBytes(s.encode(__local), encoded) {
+            return None;
+        }
+        let one = Field25519::small(__local, 1);
+        let zero = Field25519::small(__local, 0);
+        let d = Edwards::parameter();
+        let ss = s.mul(__local, s);
+        let u1 = one.minus(__local, ss);
+        let u2 = one.plus(__local, ss);
+        let u22 = u2.mul(__local, u2);
+        let v = zero.minus(__local, d.mul(__local, u1.mul(__local, u1))).minus(__local, u22);
+        let result = Ratio::from(one, v.mul(__local, u22));
+        let dx = result.root.mul(__local, u2);
+        let dy = result.root.mul(__local, dx).mul(__local, v);
+        let x = absolute(s.plus(__local, s).mul(__local, dx));
+        let y = u1.mul(__local, dy);
+        let t = x.mul(__local, y);
+        if result.square == 0 || (t.digits[0] & 1) != 0 || same(y, zero) == 1 {
+            return None;
+        }
+        return Some(Ristretto255 { point: Edwards { x: x, y: y, z: one, t: t } });
+    }
+
+    /// Use the standard generator shared with the underlying Edwards curve.
+    public fn generator(): Self {
+        return Self { point: Edwards::generator() };
+    }
+
+    /// Reject a default-initialized point before accessing its limbs.
+    exclusive fn checked(this): Edwards {
+        if this.point.x.digits.size() != 15 {
+            raise(Error::new("Uninitialized Ristretto point", "EINVAL"));
+        }
+        return this.point;
+    }
+
+    /// Encode the unique representative of this group element.
+    public fn encode(this, ctx: Context): Array[byte] {
+        let p = this.checked();
+        let factor = Field25519 {
+            digits: [
+                82154,
+                81966,
+                16234,
+                119609,
+                5931,
+                47826,
+                48216,
+                33082,
+                472,
+                116991,
+                110750,
+                103490,
+                64255,
+                18478,
+                123314
+            ]
+        };
+        let u1 = p.z.plus(__local, p.y).mul(__local, p.z.minus(__local, p.y));
+        let u2 = p.x.mul(__local, p.y);
+        let inv = Ratio::from(Field25519::small(__local, 1), u1.mul(__local, u2.mul(__local, u2))).root;
+        let d1 = inv.mul(__local, u1);
+        let d2 = inv.mul(__local, u2);
+        let zinv = d1.mul(__local, d2).mul(__local, p.t);
+        let rotate = p.t.mul(__local, zinv).digits[0] & 1;
+        let unit = imaginary();
+        let x = selectField(p.x, p.y.mul(__local, unit), rotate);
+        let y = selectField(p.y, p.x.mul(__local, unit), rotate);
+        let den = selectField(d2, d1.mul(__local, factor), rotate);
+        let signed = selectField(
+            y,
+            Field25519::small(__local, 0).minus(__local, y),
+            x.mul(__local, zinv).digits[0] & 1
+        );
+        return absolute(den.mul(__local, p.z.minus(__local, signed))).encode(ctx);
+    }
+
+    /// Add two validated points.
+    public fn plus(this, ctx: Context, other: Self): Self {
+        let d = Edwards::parameter();
+        return Self {
+            point: this.checked().plus(ctx, other.checked(), d.plus(__local, d))
+        };
+    }
+
+    /// Subtract a point by negating its X and T coordinates.
+    public fn minus(this, ctx: Context, other: Self): Self {
+        let p = other.checked();
+        let zero = Field25519::small(__local, 0);
+        let neg = Edwards {
+            x: zero.minus(__local, p.x),
+            y: p.y,
+            z: p.z,
+            t: zero.minus(__local, p.t)
+        };
+        return this.plus(ctx, Ristretto255 { point: neg });
+    }
+
+    /// Multiply by a 32-byte little-endian scalar. A zero scalar gives
+    /// the identity. Protocols requiring nonidentity must check this.
+    public fn times(this, ctx: Context, scalar: Array[byte]): Self {
+        if scalar.size() != 32 {
+            raise(Error::new("Invalid scalar length", "EINVAL"));
+        }
+        return Self { point: this.checked().times(ctx, scalar) };
+    }
+
+    /// Map one half of a uniform 64-byte string as in RFC 9496 section 4.3.4.
+    exclusive fn mapHalf(data: Array[byte], start: int): Self {
+        let bytes = Array[byte]::ofSize(__local, 32);
+        transfer(bytes, 0, data, start, 32);
+        let t = Field25519::decode(__local, bytes);
+        let one = Field25519::small(__local, 1);
+        let zero = Field25519::small(__local, 0);
+        let neg = zero.minus(__local, one);
+        let d = Edwards::parameter();
+        let r = imaginary().mul(__local, t.mul(__local, t));
+        let u = r.plus(__local, one).mul(__local, one.minus(__local, d.mul(__local, d)));
+        let v = neg.minus(__local, r.mul(__local, d)).mul(__local, r.plus(__local, d));
+        let result = Ratio::from(u, v);
+        let alt = zero.minus(__local, absolute(result.root.mul(__local, t)));
+        let s = selectField(alt, result.root, result.square);
+        let c = selectField(r, neg, result.square);
+        let delta = d.minus(__local, one);
+        let n = c.mul(__local, r.minus(__local, one)).mul(__local, delta.mul(__local, delta)).minus(__local, v);
+        let factor = Field25519 {
+            digits: [
+                77339,
+                9405,
+                130472,
+                110546,
+                99659,
+                24795,
+                30264,
+                129887,
+                128465,
+                25752,
+                118591,
+                71041,
+                47156,
+                101881,
+                56740
+            ]
+        };
+        let w0 = s.plus(__local, s).mul(__local, v);
+        let w1 = n.mul(__local, factor);
+        let w2 = one.minus(__local, s.mul(__local, s));
+        let w3 = one.plus(__local, s.mul(__local, s));
+        return Self {
+            point: Edwards {
+                x: w0.mul(__local, w3),
+                y: w2.mul(__local, w1),
+                z: w1.mul(__local, w3),
+                t: w0.mul(__local, w2)
+            }
+        };
+    }
+
+    /// Map 64 fresh OS-random bytes to a group element.
+    public fn random(ctx: Context): Self {
+        return Ristretto255::fromHash(ctx, randomBytes(__local, 64));
+    }
+
+    /// Derive one point from exactly 64 uniform bytes.
+    public fn fromHash(ctx: Context, data: Array[byte]): Self {
+        if data.size() != 64 {
+            raise(Error::new("Expected 64 uniform bytes", "EINVAL"));
+        }
+        return Ristretto255::mapHalf(data, 0).plus(ctx, Ristretto255::mapHalf(data, 32));
+    }
+}

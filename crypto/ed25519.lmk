@@ -1,0 +1,701 @@
+import "std:lmk/core";
+import "std:lmk/string";
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:crypto/words";
+import "std:crypto/curve25519";
+import "std:crypto/digest";
+import "std:crypto/random";
+
+/// Extended Edwards coordinates (X:Y:Z:T), with X*Y=Z*T. These formulas
+/// cover addition and doubling without exceptional cases (RFC 8032 §5.1).
+__library__ final class Edwards {
+    public x: Field25519;
+    public y: Field25519;
+    public z: Field25519;
+    public t: Field25519;
+
+    /// The Ed25519 curve parameter -121665/121666, in radix 2^17.
+    public fn parameter(): Field25519 {
+        return Field25519 {
+            digits: [
+                96419,
+                68012,
+                54130,
+                93885,
+                7562,
+                27146,
+                114729,
+                77824,
+                96744,
+                15547,
+                78288,
+                118385,
+                46847,
+                92017,
+                83981
+            ]
+        };
+    }
+
+    /// Standard generator with y=4/5 and even x.
+    public fn generator(): Self {
+        let x = Field25519 {
+            digits: [
+                120090,
+                18322,
+                101208,
+                22826,
+                23163,
+                66729,
+                45853,
+                47314,
+                120540,
+                71934,
+                10552,
+                32728,
+                55013,
+                112286,
+                34212
+            ]
+        };
+        let y = Field25519 {
+            digits: [
+                26200,
+                78643,
+                104857,
+                52428,
+                26214,
+                78643,
+                104857,
+                52428,
+                26214,
+                78643,
+                104857,
+                52428,
+                26214,
+                78643,
+                104857
+            ]
+        };
+        return Self {
+            x: x,
+            y: y,
+            z: Field25519::small(__local, 1),
+            t: x.mul(__local, y)
+        };
+    }
+
+    /// Start a fresh ladder at the identity with four distinct buffers.
+    public fn identity(ctx: Context): Self {
+        return Self {
+            x: Field25519::small(ctx, 0),
+            y: Field25519::small(ctx, 1),
+            z: Field25519::small(ctx, 1),
+            t: Field25519::small(ctx, 0)
+        };
+    }
+
+    /// Complete point addition in the caller's scratch arena.
+    public fn plus(this, ctx: Context, other: Self, doubled: Field25519): Self {
+        let a = this.y.minus(__local, this.x).mul(__local, other.y.minus(__local, other.x));
+        let b = this.y.plus(__local, this.x).mul(__local, other.y.plus(__local, other.x));
+        let c = this.t.mul(__local, doubled).mul(__local, other.t);
+        let zz = this.z.mul(__local, other.z);
+        let d = zz.plus(__local, zz);
+        let e = b.minus(__local, a);
+        let f = d.minus(__local, c);
+        let g = d.plus(__local, c);
+        let h = b.plus(__local, a);
+        return Self {
+            x: e.mul(ctx, f),
+            y: g.mul(ctx, h),
+            z: f.mul(ctx, g),
+            t: e.mul(ctx, h)
+        };
+    }
+
+    /// Use one doubling and one addition for every bit, selecting with
+    /// masks. No table is indexed by secret scalar digits.
+    public fn times(this, ctx: Context, scalar: Array[byte]): Self {
+        let d = Edwards::parameter();
+        let doubled = d.plus(__local, d);
+        let result = Edwards::identity(ctx);
+        let mut i = 255;
+        while i >= 0 {
+            lifetime step;
+            let bit = ((scalar[i / 8] as int) >> (i % 8)) & 1;
+            let a = result.plus(step, result, doubled);
+            let b = a.plus(step, this, doubled);
+            a.x.swap(b.x, bit);
+            a.y.swap(b.y, bit);
+            a.z.swap(b.z, bit);
+            a.t.swap(b.t, bit);
+            result.x.assign(a.x);
+            result.y.assign(a.y);
+            result.z.assign(a.z);
+            result.t.assign(a.t);
+            i -= 1;
+        }
+        return result;
+    }
+
+    /// Encode affine y with the parity of affine x in the high bit.
+    public fn encode(this, ctx: Context): Array[byte] {
+        let inverse = this.z.power(__local, false);
+        let x = this.x.mul(__local, inverse);
+        let mut out = this.y.mul(__local, inverse).encode(ctx);
+        out[31] = ((out[31] as int) | ((x.digits[0] & 1) << 7)) as byte;
+        return out;
+    }
+
+    /// Decode a canonical public point. Reject invalid roots, negative
+    /// zero and points whose order divides the cofactor.
+    public fn decode(encoded: Array[byte]): Option[Self] {
+        return Edwards::unpack(encoded, true);
+    }
+
+    /// Elligator may produce a cofactor point before the three doublings.
+    /// Only that internal mapping may bypass small-order rejection.
+    public fn unpack(encoded: Array[byte], rejectSmall: boolean): Option[Self] {
+        if encoded.size() != 32 {
+            return None;
+        }
+        let d = Edwards::parameter();
+        let zero = Field25519::small(__local, 0);
+        let one = Field25519::small(__local, 1);
+        let y = Field25519::decode(__local, encoded);
+        let square = y.mul(__local, y);
+        let numerator = square.minus(__local, one);
+        let denominator = d.mul(__local, square).plus(__local, one);
+        let ratio = numerator.mul(__local, denominator.power(__local, false));
+        let mut x = ratio.power(__local, true);
+        if !equalBytes(x.mul(__local, x).encode(__local), ratio.encode(__local)) {
+            let root = Field25519 {
+                digits: [
+                    41136,
+                    107783,
+                    100041,
+                    71837,
+                    65095,
+                    13673,
+                    68704,
+                    85598,
+                    130007,
+                    19614,
+                    54080,
+                    123237,
+                    64541,
+                    74754,
+                    44556
+                ]
+            };
+            x = x.mul(__local, root);
+        }
+        if !equalBytes(
+            x.mul(__local, x).mul(__local, denominator).encode(__local),
+            numerator.encode(__local)
+        ) {
+            return None;
+        }
+        if (x.digits[0] & 1) != ((encoded[31] as int) >> 7) {
+            x = zero.minus(__local, x);
+        }
+        let point = Edwards { x: x, y: y, z: one, t: x.mul(__local, y) };
+        if !rejectSmall {
+            return Some(point);
+        }
+        if !equalBytes(point.encode(__local), encoded) {
+            return None;
+        }
+        let twice = d.plus(__local, d);
+        let p2 = point.plus(__local, point, twice);
+        let p4 = p2.plus(__local, p2, twice);
+        let p8 = p4.plus(__local, p4, twice);
+        if equalBytes(p8.x.encode(__local), zero.encode(__local)) {
+            return None;
+        }
+        return Some(point);
+    }
+}
+
+/// Little-endian order shared by Ed25519 and ristretto255.
+internal fn groupOrder(): Array[byte] {
+    return [
+        237,
+        211,
+        245,
+        92,
+        26,
+        99,
+        18,
+        88,
+        214,
+        156,
+        247,
+        162,
+        222,
+        249,
+        222,
+        20,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        16
+    ];
+}
+
+/// Reduce a little-endian integer modulo the group order L. Each input
+/// bit shifts the previous remainder and selects at most one subtraction.
+internal fn reduce(ctx: Context, input: Array[byte]): Array[byte] {
+    let order = groupOrder();
+    let mut r = Array[int]::ofSize(__local, 32);
+    let mut diff = Array[int]::ofSize(__local, 32);
+    defer erase(r);
+    defer erase(diff);
+    let mut i = input.size() * 8;
+    while i > 0 {
+        i -= 1;
+        let mut carry = ((input[i / 8] as int) >> (i % 8)) & 1;
+        let mut borrow = 0;
+        let mut j = 0;
+        while j < 32 {
+            carry += 2 * r[j];
+            r[j] = carry & 255;
+            carry = carry >> 8;
+            let x = r[j] - (order[j] as int) + borrow;
+            diff[j] = x & 255;
+            borrow = x >> 8;
+            j += 1;
+        }
+        j = 0;
+        while j < 32 {
+            r[j] = diff[j] ^ ((diff[j] ^ r[j]) & borrow);
+            j += 1;
+        }
+    }
+    let mut out = Array[byte]::ofSize(ctx, 32);
+    i = 0;
+    while i < 32 {
+        out[i] = r[i] as byte;
+        i += 1;
+    }
+    return out;
+}
+
+/// Expand and prune the seed. The upper 32 bytes are the private nonce prefix.
+internal fn expand(ctx: Context, seed: Array[byte]): Array[byte] {
+    let mut hash = hash512(ctx, seed);
+    hash[0] = ((hash[0] as int) & 248) as byte;
+    hash[31] = (((hash[31] as int) & 63) | 64) as byte;
+    return hash;
+}
+
+/// Derive a verification key from the seed held by SigningKey.
+__library__ fn edPublic(ctx: Context, seed: Array[byte]): Array[byte] {
+    let secret = expand(__local, seed);
+    defer erase(secret);
+    return Edwards::generator().times(__local, secret).encode(ctx);
+}
+
+/// RFC 8032 dom2 with the prehash flag and empty context. Pure Ed25519
+/// omits this prefix completely. A prehash is exactly 64 bytes.
+internal fn domain(ctx: Context, prehashed: boolean): Array[byte] {
+    if !prehashed {
+        return Array[byte]::ofSize(ctx, 0);
+    }
+    let mut data = Array[byte]::ofSize(ctx, 34);
+    transfer(data, 0, "SigEd25519 no Ed25519 collisions".bytes(__local), 0, 32);
+    data[32] = 1 as byte;
+    return data;
+}
+
+/// Bind the encoded nonce, verification key and complete binary message.
+internal fn challenge(
+    ctx: Context,
+    dom: Array[byte],
+    r: Array[byte],
+    pk: Array[byte],
+    message: Array[byte]
+): Array[byte] {
+    let n = dom.size();
+    let input = Array[byte]::ofSize(__local, n + 64 + message.size());
+    transfer(input, 0, dom, 0, n);
+    transfer(input, n, r, 0, 32);
+    transfer(input, n + 32, pk, 0, 32);
+    transfer(input, n + 64, message, 0, message.size());
+    return reduce(ctx, hash512(__local, input));
+}
+
+/// Ed25519 and Ed25519ph with deterministic nonce and detached R || S encoding.
+__library__ fn edSign(ctx: Context, seed: Array[byte], message: Array[byte], prehashed: boolean): Array[byte] {
+    let secret = expand(__local, seed);
+    defer erase(secret);
+    let generator = Edwards::generator();
+    let pk = generator.times(__local, secret).encode(__local);
+    let dom = domain(__local, prehashed);
+    let input = Array[byte]::ofSize(__local, dom.size() + 32 + message.size());
+    defer erase(input);
+    transfer(input, 0, dom, 0, dom.size());
+    transfer(input, dom.size(), secret, 32, 32);
+    transfer(input, dom.size() + 32, message, 0, message.size());
+    let digest = hash512(__local, input);
+    defer erase(digest);
+    let nonce = reduce(__local, digest);
+    defer erase(nonce);
+    let r = generator.times(__local, nonce).encode(__local);
+    let k = challenge(__local, dom, r, pk, message);
+    let signature = Array[byte]::ofSize(ctx, 64);
+    transfer(signature, 0, r, 0, 32);
+    transfer(signature, 32, multiplyAddScalar(__local, k, secret, nonce), 0, 32);
+    return signature;
+}
+
+/// Enforce canonical S and verify the uncofactored equation S*B = R + k*A.
+__library__ fn edVerify(
+    pk: Array[byte],
+    message: Array[byte],
+    signature: Array[byte],
+    prehashed: boolean
+): boolean {
+    let dom = domain(__local, prehashed);
+    if pk.size() != 32 || signature.size() != 64 {
+        return false;
+    }
+    let s = Array[byte]::ofSize(__local, 32);
+    transfer(s, 0, signature, 32, 32);
+    if !equalBytes(s, reduce(__local, s)) {
+        return false;
+    }
+    let r = Array[byte]::ofSize(__local, 32);
+    transfer(r, 0, signature, 0, 32);
+    let a = Edwards::decode(pk);
+    let point = Edwards::decode(r);
+    if a.isNone() || point.isNone() {
+        return false;
+    }
+    let d = Edwards::parameter();
+    let left = Edwards::generator().times(__local, s);
+    let k = challenge(__local, dom, r, pk, message);
+    let right = point.unwrap().plus(__local, a.unwrap().times(__local, k), d.plus(__local, d));
+    return equalBytes(left.encode(__local), right.encode(__local));
+}
+
+/// Compute k*secret+nonce in a 64-byte accumulator and reduce once.
+internal fn multiplyAddScalar(ctx: Context, k: Array[byte], secret: Array[byte], nonce: Array[byte]): Array[byte] {
+    let mut product = Array[int]::ofSize(__local, 64);
+    defer erase(product);
+    let mut i = 0;
+    while i < 32 {
+        product[i] += nonce[i] as int;
+        let mut j = 0;
+        while j < 32 {
+            product[i + j] += (k[i] as int) * (secret[j] as int);
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut packed = Array[byte]::ofSize(__local, 64);
+    defer erase(packed);
+    let mut carry = 0;
+    i = 0;
+    while i < 64 {
+        carry += product[i];
+        packed[i] = (carry & 255) as byte;
+        carry = carry >> 8;
+        i += 1;
+    }
+    return reduce(ctx, packed);
+}
+
+/// Arithmetic modulo the prime subgroup order shared by Ed25519 and
+/// ristretto255. Arithmetic inputs are canonical little-endian scalars.
+final class Scalar25519 {
+    /// Reduce a 32- or 64-byte little-endian integer to a canonical scalar.
+    public fn fromBytes(ctx: Context, data: Array[byte]): Array[byte] {
+        if data.size() != 32 && data.size() != 64 {
+            raise(Error::new("Invalid scalar size", "EINVAL"));
+        }
+        return reduce(ctx, data);
+    }
+
+    /// Check the canonical range, including zero.
+    public fn canonical(data: Array[byte]): boolean {
+        if data.size() != 32 {
+            return false;
+        }
+        let value = reduce(__local, data);
+        defer erase(value);
+        return equalBytes(data, value);
+    }
+
+    /// Reject noncanonical input at arithmetic boundaries.
+    exclusive fn check(data: Array[byte]) {
+        if !Scalar25519::canonical(data) {
+            raise(Error::new("Noncanonical scalar", "EINVAL"));
+        }
+    }
+
+    /// Sample uniformly from the nonzero scalars by rejection.
+    public fn random(ctx: Context): Array[byte] {
+        let zero = Array[byte]::ofSize(__local, 32);
+        let out = Array[byte]::ofSize(ctx, 32);
+        forever {
+            lifetime batch;
+            let mut data = randomBytes(batch, 32);
+            data[31] = data[31] & (31 as byte);
+            if Scalar25519::canonical(data) && !equalBytes(data, zero) {
+                transfer(out, 0, data, 0, 32);
+                erase(data);
+                break;
+            }
+            erase(data);
+        }
+        return out;
+    }
+
+    /// Add two scalars modulo the group order.
+    public fn add(ctx: Context, a: Array[byte], b: Array[byte]): Array[byte] {
+        Scalar25519::check(a);
+        Scalar25519::check(b);
+        let mut sum = Array[byte]::ofSize(__local, 32);
+        defer erase(sum);
+        let mut carry = 0;
+        let mut i = 0;
+        while i < 32 {
+            carry += (a[i] as int) + (b[i] as int);
+            sum[i] = (carry & 255) as byte;
+            carry = carry >> 8;
+            i += 1;
+        }
+        return reduce(ctx, sum);
+    }
+
+    /// Compute the canonical additive inverse, including at zero.
+    public fn negate(ctx: Context, a: Array[byte]): Array[byte] {
+        Scalar25519::check(a);
+        let mut diff = groupOrder();
+        defer erase(diff);
+        let mut carry = 0;
+        let mut i = 0;
+        while i < 32 {
+            carry += (diff[i] as int) - (a[i] as int);
+            diff[i] = (carry & 255) as byte;
+            carry = carry >> 8;
+            i += 1;
+        }
+        return reduce(ctx, diff);
+    }
+
+    /// Return a-b modulo the group order.
+    public fn subtract(ctx: Context, a: Array[byte], b: Array[byte]): Array[byte] {
+        let neg = Scalar25519::negate(__local, b);
+        defer erase(neg);
+        return Scalar25519::add(ctx, a, neg);
+    }
+
+    /// Return 1-a modulo the group order.
+    public fn complement(ctx: Context, a: Array[byte]): Array[byte] {
+        let mut one = Array[byte]::ofSize(__local, 32);
+        one[0] = 1 as byte;
+        return Scalar25519::subtract(ctx, one, a);
+    }
+
+    /// Multiply two canonical scalars.
+    public fn multiply(ctx: Context, a: Array[byte], b: Array[byte]): Array[byte] {
+        Scalar25519::check(a);
+        Scalar25519::check(b);
+        return multiplyAddScalar(ctx, a, b, Array[byte]::ofSize(__local, 32));
+    }
+
+    /// Invert by exponentiation to the fixed public exponent L-2.
+    public fn inverse(ctx: Context, a: Array[byte]): Option[Array[byte]] {
+        Scalar25519::check(a);
+        let zero = Array[byte]::ofSize(__local, 32);
+        if equalBytes(a, zero) {
+            return None;
+        }
+        let mut exponent = groupOrder();
+        exponent[0] = exponent[0] - (2 as byte);
+        let mut out = Array[byte]::ofSize(ctx, 32);
+        out[0] = 1 as byte;
+        let mut i = 253;
+        while i > 0 {
+            lifetime step;
+            i -= 1;
+            let squared = multiplyAddScalar(step, out, out, zero);
+            if (((exponent[i / 8] as int) >> (i % 8)) & 1) == 1 {
+                let value = multiplyAddScalar(step, squared, a, zero);
+                transfer(out, 0, value, 0, 32);
+                erase(value);
+            } else {
+                transfer(out, 0, squared, 0, 32);
+            }
+            erase(squared);
+        }
+        return Some(out);
+    }
+}
+
+/// Encoded Ed25519 point operations. Use SigningKey for signatures.
+/// Public-key validation additionally checks prime-subgroup membership.
+final class Ed25519Point {
+    exclusive point: Edwards;
+
+    /// Validate the canonical encoding, order and nonidentity requirement.
+    public fn decode(encoded: Array[byte]): Option[Self] {
+        let v = Edwards::decode(encoded);
+        if v.isNone() {
+            return None;
+        }
+        let p = v.unwrap();
+        let identity = Edwards::identity(__local).encode(__local);
+        if !equalBytes(p.times(__local, groupOrder()).encode(__local), identity) {
+            return None;
+        }
+        return Some(Ed25519Point { point: p });
+    }
+
+    /// Standard Ed25519 base point.
+    public fn generator(): Self {
+        return Self { point: Edwards::generator() };
+    }
+
+    /// Reject default-initialized handles before reading coordinate limbs.
+    exclusive fn checked(this): Edwards {
+        if this.point.x.digits.size() != 15 {
+            raise(Error::new("Uninitialized Edwards point", "EINVAL"));
+        }
+        return this.point;
+    }
+
+    /// Return 32 canonical bytes.
+    public fn encode(this, ctx: Context): Array[byte] {
+        return this.checked().encode(ctx);
+    }
+
+    /// Add two subgroup points, allowing the identity as an output.
+    public fn plus(this, ctx: Context, other: Self): Self {
+        let d = Edwards::parameter();
+        return Self {
+            point: this.checked().plus(ctx, other.checked(), d.plus(__local, d))
+        };
+    }
+
+    /// Subtract via the additive inverse in extended coordinates.
+    public fn minus(this, ctx: Context, other: Self): Self {
+        let p = other.checked();
+        let zero = Field25519::small(__local, 0);
+        let neg = Edwards {
+            x: zero.minus(__local, p.x),
+            y: p.y,
+            z: p.z,
+            t: zero.minus(__local, p.t)
+        };
+        return this.plus(ctx, Ed25519Point { point: neg });
+    }
+
+    /// Multiply by a canonical scalar without clamping.
+    public fn times(this, ctx: Context, scalar: Array[byte]): Self {
+        if !Scalar25519::canonical(scalar) {
+            raise(Error::new("Noncanonical scalar", "EINVAL"));
+        }
+        return Self { point: this.checked().times(ctx, scalar) };
+    }
+
+    /// Apply the Ed25519 pruning rules before multiplication.
+    public fn timesClamped(this, ctx: Context, scalar: Array[byte]): Self {
+        if scalar.size() != 32 {
+            raise(Error::new("Expected 32 scalar bytes", "EINVAL"));
+        }
+        let mut k = portion(__local, scalar, 0, 32);
+        defer erase(k);
+        k[0] = k[0] & (248 as byte);
+        k[31] = (k[31] & (63 as byte)) | (64 as byte);
+        return Self { point: this.checked().times(ctx, k) };
+    }
+
+    /// Convert this nonidentity point to its Montgomery u coordinate.
+    public fn montgomery(this, ctx: Context): Option[Array[byte]] {
+        let p = this.checked();
+        let bottom = p.z.minus(__local, p.y);
+        if equalBytes(bottom.encode(__local), Array[byte]::ofSize(__local, 32)) {
+            return None;
+        }
+        return Some(p.z.plus(__local, p.y).mul(__local, bottom.power(__local, false)).encode(ctx));
+    }
+
+    /// Map a field input with Elligator 2, recover the requested x sign
+    /// and clear the cofactor with three doublings.
+    exclusive fn map(ctx: Context, r: Field25519, sign: byte): Self {
+        let one = Field25519::small(__local, 1);
+        let zero = Field25519::small(__local, 0);
+        let a = Field25519::small(__local, 486662).mul(__local, one);
+        let neg = zero.minus(__local, a);
+        let rr = r.mul(__local, r);
+        let mut x = neg.mul(
+            __local,
+            rr.plus(__local, rr).plus(__local, one).power(__local, false)
+        );
+        let square = x.mul(__local, x);
+        let gx = square.mul(__local, x.plus(__local, a)).plus(__local, x);
+        let root = gx.power(__local, true);
+        let check = root.mul(__local, root);
+        if !equalBytes(check.encode(__local), gx.encode(__local)) && !equalBytes(check.encode(__local), zero.minus(__local, gx).encode(__local)) {
+            x = neg.minus(__local, x);
+        }
+        let mut y = x.minus(__local, one).mul(__local, x.plus(__local, one).power(__local, false)).encode(__local);
+        y[31] = y[31] | (sign & (128 as byte));
+        let p = Edwards::unpack(y, false).unwrap();
+        let d = Edwards::parameter();
+        let twice = d.plus(__local, d);
+        let two = p.plus(__local, p, twice);
+        let four = two.plus(__local, two, twice);
+        return Self { point: four.plus(ctx, four, twice) };
+    }
+
+    /// Map 32 uniform bytes, using the high bit for the sign.
+    public fn fromUniform(ctx: Context, data: Array[byte]): Self {
+        if data.size() != 32 {
+            raise(Error::new("Expected 32 uniform bytes", "EINVAL"));
+        }
+        return Ed25519Point::map(ctx, Field25519::decode(__local, data), data[31]);
+    }
+
+    /// Map a 64-byte big-endian digest using the crypto_core_ed25519 layout.
+    public fn fromHash(ctx: Context, data: Array[byte]): Self {
+        if data.size() != 64 {
+            raise(Error::new("Expected 64 hash bytes", "EINVAL"));
+        }
+        let mut low = Array[byte]::ofSize(__local, 32);
+        let mut upper = Array[byte]::ofSize(__local, 32);
+        let mut i = 0;
+        while i < 32 {
+            low[i] = data[63 - i];
+            upper[i] = data[31 - i];
+            i += 1;
+        }
+        let carry = Field25519::small(__local, 19 * ((data[32] as int) >> 7));
+        let a = Field25519::decode(__local, low).plus(__local, carry);
+        let b = Field25519::decode(__local, upper).mul(__local, Field25519::small(__local, 38));
+        return Ed25519Point::map(ctx, a.plus(__local, b), data[0]);
+    }
+
+    /// Sample a point from fresh OS randomness.
+    public fn random(ctx: Context): Self {
+        return Ed25519Point::fromUniform(ctx, randomBytes(__local, 32));
+    }
+}

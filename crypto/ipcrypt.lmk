@@ -1,0 +1,171 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:lmk/result";
+import "std:crypto/words";
+import "std:crypto/aes";
+
+/// Prepare one of the two AES key schedules. The IPcrypt ND-X and PFX
+/// formats separate equal halves in opposite orders.
+internal fn schedule(ctx: Context, key: Array[byte], second: boolean, separate: boolean): Array[byte] {
+    let mut raw = Array[byte]::ofSize(__local, 16);
+    defer erase(raw);
+    let mut pos = 0;
+    if second {
+        pos = 16;
+    }
+    transfer(raw, 0, key, pos, 16);
+    if separate && key.size() == 32 {
+        let mut diff = 0;
+        let mut i = 0;
+        while i < 16 {
+            diff = diff | ((key[i] ^ key[i + 16]) as int);
+            i += 1;
+        }
+        if diff == 0 {
+            i = 0;
+            while i < 16 {
+                raw[i] = raw[i] ^ (90 as byte);
+                i += 1;
+            }
+        }
+    }
+    return aesKeys(ctx, raw);
+}
+
+/// Reversible address transformation with no authentication tag. The
+/// caller selects deterministic, ND or ND-X using 0, 8 or 16 tweak bytes.
+internal fn transform(
+    ctx: Context,
+    key: Array[byte],
+    address: Array[byte],
+    tweak: Array[byte],
+    decrypt: boolean
+): Array[byte] {
+    let n = tweak.size();
+    if address.size() != 16 || (n != 0 && n != 8 && n != 16) || (n == 16 && key.size() != 32) || (n != 16 && key.size() != 16) {
+        raise(Error::new("Invalid IPcrypt input", "EINVAL"));
+    }
+    let mut keys = schedule(__local, key, false, true);
+    defer erase(keys);
+    let mut block = Array[byte]::ofSize(ctx, 16);
+    transfer(block, 0, address, 0, 16);
+    let mask = Array[byte]::ofSize(__local, 16);
+    defer erase(mask);
+    let mut i = 0;
+    if n == 8 {
+        while i < keys.size() {
+            if i % 4 < 2 {
+                keys[i] = keys[i] ^ tweak[((i % 16) / 4) * 2 + i % 4];
+            }
+            i += 1;
+        }
+    } else if n == 16 {
+        let tk = schedule(__local, key, true, false);
+        defer erase(tk);
+        transfer(mask, 0, tweak, 0, 16);
+        aesForward(tk, mask);
+        while i < 16 {
+            block[i] = block[i] ^ mask[i];
+            i += 1;
+        }
+    }
+    if decrypt {
+        aesInverse(keys, block);
+    } else {
+        aesForward(keys, block);
+    }
+    if n == 16 {
+        i = 0;
+        while i < 16 {
+            block[i] = block[i] ^ mask[i];
+            i += 1;
+        }
+    }
+    return block;
+}
+
+/// Transform an IPv6 or IPv4-mapped address in network byte order.
+/// Supply an empty tweak for the deterministic format or a fresh 8- or
+/// 16-byte tweak for ND or ND-X. A nonempty tweak prefixes the output.
+fn ipEncrypt(ctx: Context, key: Array[byte], address: Array[byte], tweak: Array[byte]): Array[byte] {
+    let value = transform(__local, key, address, tweak, false);
+    let out = Array[byte]::ofSize(ctx, tweak.size() + 16);
+    transfer(out, 0, tweak, 0, tweak.size());
+    transfer(out, tweak.size(), value, 0, 16);
+    return out;
+}
+
+/// Recover an address using the packet length to select the IPcrypt variant.
+fn ipDecrypt(ctx: Context, key: Array[byte], packet: Array[byte]): Array[byte] {
+    let n = packet.size() - 16;
+    if n != 0 && n != 8 && n != 16 {
+        raise(Error::new("Invalid IPcrypt length", "EINVAL"));
+    }
+    let tweak = Array[byte]::ofSize(__local, n);
+    transfer(tweak, 0, packet, 0, n);
+    let data = Array[byte]::ofSize(__local, 16);
+    transfer(data, 0, packet, n, 16);
+    return transform(ctx, key, data, tweak, true);
+}
+
+/// Prefix-preserving IPcrypt-PFX. Shared address prefixes remain visible.
+/// Pass decrypt=true for the inverse. Inputs are exactly sixteen bytes.
+fn ipPrefix(ctx: Context, key: Array[byte], address: Array[byte], decrypt: boolean): Array[byte] {
+    if key.size() != 32 || address.size() != 16 {
+        raise(Error::new("Invalid IPcrypt-PFX parameters", "EINVAL"));
+    }
+    let k1 = schedule(__local, key, false, false);
+    let k2 = schedule(__local, key, true, true);
+    defer erase(k1);
+    defer erase(k2);
+    let mut out = Array[byte]::ofSize(ctx, 16);
+    let mut prefix = Array[byte]::ofSize(__local, 16);
+    let a = Array[byte]::ofSize(__local, 16);
+    let b = Array[byte]::ofSize(__local, 16);
+    defer erase(prefix);
+    defer erase(a);
+    defer erase(b);
+    let mut i = 0;
+    let mut mapped = true;
+    while i < 10 {
+        if (address[i] as int) != 0 {
+            mapped = false;
+        }
+        i += 1;
+    }
+    i = 0;
+    if mapped && (address[10] as int) == 255 && (address[11] as int) == 255 {
+        i = 96;
+        out[10] = 255 as byte;
+        out[11] = 255 as byte;
+        prefix[3] = 1 as byte;
+        prefix[14] = 255 as byte;
+        prefix[15] = 255 as byte;
+    } else {
+        prefix[15] = 1 as byte;
+    }
+    while i < 128 {
+        transfer(a, 0, prefix, 0, 16);
+        transfer(b, 0, prefix, 0, 16);
+        aesForward(k1, a);
+        aesForward(k2, b);
+        let shift = 7 - i % 8;
+        let original = ((address[i / 8] as int) >> shift) & 1;
+        let bit = original ^ (((a[15] ^ b[15]) as int) & 1);
+        out[i / 8] = ((out[i / 8] as int) | (bit << shift)) as byte;
+        let mut carry = original;
+        if decrypt {
+            carry = bit;
+        }
+        let mut j = 16;
+        while j > 0 {
+            j -= 1;
+            carry += (prefix[j] as int) * 2;
+            prefix[j] = (carry & 255) as byte;
+            carry = carry >> 8;
+        }
+        i += 1;
+    }
+    return out;
+}

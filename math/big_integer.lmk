@@ -1,0 +1,443 @@
+import "std:lmk/array";
+import "std:lmk/base";
+import "std:lmk/core";
+import "std:lmk/compare";
+import "std:lmk/context";
+import "std:lmk/ext/string";
+import "std:lmk/result";
+import "std:lmk/string";
+import "std:parse/number";
+
+/// Immutable signed integer with no fixed digit count. Each little-endian
+/// limb holds nine decimal digits. A product, carry and destination limb
+/// together stay below 10^18, within a Landmark int. Zero has no used limbs
+/// and never has a negative sign. The default value is zero.
+final class BigInteger {
+    exclusive limbs: Array[int];
+    exclusive used: int;
+    exclusive negative: boolean;
+
+    /// Remove leading zero limbs, retaining the backing array without copying.
+    exclusive fn normalized(words: Array[int], negative: boolean): Self {
+        let mut n = words.size();
+        while n > 0 && words[n - 1] == 0 {
+            n -= 1;
+        }
+        if n == 0 {
+            return Self {};
+        }
+        return Self { limbs: words, used: n, negative: negative };
+    }
+
+    /// Parse decimal digits with an optional leading sign. Reject whitespace,
+    /// separators and missing digits before allocating in the result lifetime.
+    public fn parse(ctx: Context, text: string): Option[Self] {
+        let n = text.byteLength();
+        if n == 0 {
+            return None;
+        }
+        let sign = text.byteAt(0) as int;
+        let mut start = 0;
+        if sign == 43 || sign == 45 {
+            start = 1;
+        }
+        if start == n {
+            return None;
+        }
+        let mut i = start;
+        while i < n {
+            let c = text.byteAt(i) as int;
+            if c < 48 || c > 57 {
+                return None;
+            }
+            i += 1;
+        }
+        while start < n && (text.byteAt(start) as int) == 48 {
+            start += 1;
+        }
+        if start == n {
+            return Some(Self {});
+        }
+        let mut words = Array[int]::ofSize(ctx, (n - start + 8) / 9);
+        i = start;
+        while i < n {
+            let index = (n - i - 1) / 9;
+            words[index] = words[index] * 10 + (text.byteAt(i) as int) - 48;
+            i += 1;
+        }
+        return Some(BigInteger::normalized(words, sign == 45));
+    }
+
+    /// Convert any machine integer, including int::min(), without taking
+    /// its absolute value in the machine representation.
+    public fn fromInt(ctx: Context, value: int): Self {
+        let mut words = Array[int]::ofSize(ctx, 3);
+        let mut i = 0;
+        let mut remaining = value;
+        while remaining != 0 {
+            let part = remaining % 1000000000;
+            words[i] = part.abs();
+            remaining /= 1000000000;
+            i += 1;
+        }
+        return BigInteger::normalized(words, value < 0);
+    }
+
+    /// Convert to a machine integer, returning None on overflow.
+    public fn toInt(this): Option[int] {
+        if this.used > 3 {
+            return None;
+        }
+        return parseInt(this.toString(__local));
+    }
+
+    /// True for the additive identity.
+    public fn isZero(this): boolean {
+        return this.used == 0;
+    }
+
+    /// True exactly when this value is less than zero.
+    public fn isNegative(this): boolean {
+        return this.negative;
+    }
+
+    /// Test the least significant bit of the magnitude.
+    public fn isOdd(this): boolean {
+        return this.used > 0 && (this.limbs[0] & 1) != 0;
+    }
+
+    /// Return the magnitude without copying any digits.
+    public fn abs(this): Self {
+        return Self { limbs: this.limbs, used: this.used };
+    }
+
+    /// Count decimal digits without the sign. Zero occupies one digit.
+    public fn digits(this): int {
+        if this.used == 0 {
+            return 1;
+        }
+        let mut count = (this.used - 1) * 9;
+        let mut top = this.limbs[this.used - 1];
+        while top != 0 {
+            top /= 10;
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Format without exponent notation or leading zeros.
+    public fn toString(this, ctx: Context): string {
+        if this.used == 0 {
+            return "0";
+        }
+        let mut n = this.digits();
+        if this.negative {
+            n += 1;
+        }
+        let mut bytes = Array[byte]::ofSize(__local, n);
+        let mut i = 0;
+        while i < this.used {
+            let mut value = this.limbs[i];
+            let mut j = 0;
+            while j < 9 && (i + 1 < this.used || value != 0) {
+                n -= 1;
+                bytes[n] = (48 + value % 10) as byte;
+                value /= 10;
+                j += 1;
+            }
+            i += 1;
+        }
+        if this.negative {
+            bytes[0] = 45 as byte;
+        }
+        return string::fromUtf8(ctx, bytes).unwrap();
+    }
+
+    /// Compare magnitudes, starting at the highest nonzero limb.
+    exclusive fn magnitude(this, other: Self): int {
+        if this.used < other.used {
+            return -1;
+        }
+        if this.used > other.used {
+            return 1;
+        }
+        let mut i = this.used;
+        while i > 0 {
+            i -= 1;
+            if this.limbs[i] < other.limbs[i] {
+                return -1;
+            }
+            if this.limbs[i] > other.limbs[i] {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    /// Combine magnitudes with carries or borrows. The first operand has
+    /// the larger magnitude, so a difference never needs an extra sign.
+    exclusive fn combine(this, ctx: Context, other: Self): Self {
+        let mut words = Array[int]::ofSize(ctx, this.used + 1);
+        let mut carry = 0;
+        let mut i = 0;
+        while i < this.used {
+            let mut value = this.limbs[i] + carry;
+            if i < other.used {
+                if this.negative == other.negative {
+                    value += other.limbs[i];
+                } else {
+                    value -= other.limbs[i];
+                }
+            }
+            carry = 0;
+            if value < 0 {
+                value += 1000000000;
+                carry = -1;
+            } else if value >= 1000000000 {
+                value -= 1000000000;
+                carry = 1;
+            }
+            words[i] = value;
+            i += 1;
+        }
+        words[i] = carry;
+        return BigInteger::normalized(words, this.negative);
+    }
+
+    /// Allocate a signed sum in ctx.
+    public fn plus(this, ctx: Context, other: Self): Self {
+        if this.magnitude(other) < 0 {
+            return other.combine(ctx, this);
+        }
+        return this.combine(ctx, other);
+    }
+
+    /// Allocate a signed difference in ctx.
+    public fn minus(this, ctx: Context, other: Self): Self {
+        return this.plus(ctx, other.negate());
+    }
+
+    /// Multiply exactly using a row of partial products at a time.
+    public fn times(this, ctx: Context, other: Self): Self {
+        if this.isZero() || other.isZero() {
+            return Self {};
+        }
+        let mut words = Array[int]::ofSize(ctx, this.used + other.used);
+        let mut i = 0;
+        while i < this.used {
+            let mut carry = 0;
+            let mut j = 0;
+            while j < other.used {
+                let product = this.limbs[i] * other.limbs[j] + words[i + j] + carry;
+                words[i + j] = product % 1000000000;
+                carry = product / 1000000000;
+                j += 1;
+            }
+            words[i + j] = carry;
+            i += 1;
+        }
+        return BigInteger::normalized(words, this.negative != other.negative);
+    }
+
+    /// Scale by a nonnegative power of ten. Shift whole limbs first and
+    /// multiply by at most 10^8 for the remaining digits.
+    public fn scaleByTen(this, ctx: Context, places: int): Self {
+        if places < 0 {
+            raise(Error::new("Negative integer scale", "EINVAL"));
+        }
+        if this.isZero() {
+            return Self {};
+        }
+        let shift = places / 9;
+        let mut factor = 1;
+        let mut i = places % 9;
+        while i > 0 {
+            factor *= 10;
+            i -= 1;
+        }
+        let mut out = Array[int]::ofSize(ctx, this.used + shift + 1);
+        let mut carry = 0;
+        while i < this.used {
+            let v = this.limbs[i] * factor + carry;
+            out[i + shift] = v % 1000000000;
+            carry = v / 1000000000;
+            i += 1;
+        }
+        out[i + shift] = carry;
+        return BigInteger::normalized(out, this.negative);
+    }
+
+    /// Test one quotient digit by multiplying into reusable scratch space.
+    /// The high carry uses the extra limb of the partial remainder.
+    exclusive fn fits(this, digit: int, rem: Array[int], scratch: Array[int]): boolean {
+        let mut temp = scratch;
+        let mut carry = 0;
+        let mut i = 0;
+        while i < this.used {
+            let value = this.limbs[i] * digit + carry;
+            temp[i] = value % 1000000000;
+            carry = value / 1000000000;
+            i += 1;
+        }
+        temp[i] = carry;
+        while i >= 0 {
+            if temp[i] != rem[i] {
+                return temp[i] < rem[i];
+            }
+            i -= 1;
+        }
+        return true;
+    }
+
+    /// Divide toward zero. The remainder has the dividend's sign and is
+    /// smaller in magnitude than the divisor. A zero divisor raises EDOM.
+    /// Long division uses two fixed scratch buffers for all quotient digits.
+    public fn divRem(this, ctx: Context, divisor: Self): BigDivision {
+        if divisor.isZero() {
+            raise(Error::new("Division by zero", "EDOM"));
+        }
+        if this.magnitude(divisor) < 0 {
+            return BigDivision { remainder: this };
+        }
+        // The leading divisor.used - 1 limbs cannot yet contain a full
+        // divisor. Seed the remainder directly instead of performing a
+        // digit search for every known zero in the quotient.
+        let width = this.used - divisor.used + 1;
+        let mut q = Array[int]::ofSize(ctx, width);
+        let mut r = Array[int]::ofSize(ctx, divisor.used + 1);
+        let temp = Array[int]::ofSize(__local, divisor.used + 1);
+        let mut i = this.used;
+        while i > width {
+            i -= 1;
+            r[i - width] = this.limbs[i];
+        }
+        while i > 0 {
+            i -= 1;
+            if divisor.used == 1 {
+                let value = r[0] * 1000000000 + this.limbs[i];
+                q[i] = value / divisor.limbs[0];
+                r[0] = value % divisor.limbs[0];
+            } else {
+                let mut j = divisor.used;
+                while j > 0 {
+                    r[j] = r[j - 1];
+                    j -= 1;
+                }
+                r[0] = this.limbs[i];
+                // The previous remainder was less than the divisor, so the
+                // new digit is strictly smaller than the limb base.
+                let mut low = 0;
+                let mut high = 1000000000;
+                while high - low > 1 {
+                    let mid = (low + high) / 2;
+                    if divisor.fits(mid, r, temp) {
+                        low = mid;
+                    } else {
+                        high = mid;
+                    }
+                }
+                q[i] = low;
+                if low != 0 {
+                    divisor.fits(low, r, temp);
+                    let mut borrow = 0;
+                    while j <= divisor.used {
+                        let mut difference = r[j] - temp[j] - borrow;
+                        borrow = 0;
+                        if difference < 0 {
+                            difference += 1000000000;
+                            borrow = 1;
+                        }
+                        r[j] = difference;
+                        j += 1;
+                    }
+                }
+            }
+        }
+        return BigDivision {
+            quotient: BigInteger::normalized(q, this.negative != divisor.negative),
+            remainder: BigInteger::normalized(r, this.negative)
+        };
+    }
+}
+
+/// Both outputs of a single integer division.
+final class BigDivision {
+    /// Signed quotient rounded toward zero.
+    public quotient: BigInteger;
+    /// Exact residual satisfying dividend = quotient * divisor + remainder.
+    public remainder: BigInteger;
+}
+
+impl Negatable for BigInteger {
+    /// Reverse the sign without allocating. Zero stays unsigned.
+    public fn negate(this): Self {
+        return Self {
+            limbs: this.limbs,
+            used: this.used,
+            negative: this.used > 0 && !this.negative
+        };
+    }
+}
+
+impl Ord for BigInteger {
+    /// Compare signed values and return -1, 0 or 1.
+    public fn compare(this, other: Self): int {
+        if this.negative != other.negative {
+            if this.negative {
+                return -1;
+            }
+            return 1;
+        }
+        if this.negative {
+            return other.magnitude(this);
+        }
+        return this.magnitude(other);
+    }
+}
+
+impl Eq for BigInteger {}
+
+impl Comparable for BigInteger {
+    /// Test numeric equality.
+    public fn equals(this, other: Self): boolean {
+        return this.compare(other) == 0;
+    }
+    /// Test strict ascending order.
+    public fn lesser(this, other: Self): boolean {
+        return this.compare(other) < 0;
+    }
+    /// Test strict descending order.
+    public fn greater(this, other: Self): boolean {
+        return this.compare(other) > 0;
+    }
+}
+
+impl Into[string] for BigInteger {
+    /// Supply decimal text for formatting and casts.
+    public fn into(this): string {
+        return this.toString(__local);
+    }
+}
+
+impl Evaluatable[BigInteger] for BigInteger {
+    /// Add two signed integers.
+    public fn add(this, other: Self): Self {
+        return this.plus(__local, other);
+    }
+    /// Subtract the right operand.
+    public fn subtract(this, other: Self): Self {
+        return this.minus(__local, other);
+    }
+    /// Multiply two signed integers.
+    public fn multiply(this, other: Self): Self {
+        return this.times(__local, other);
+    }
+    /// Return the quotient rounded toward zero.
+    public fn divide(this, other: Self): Self {
+        return this.divRem(__local, other).quotient;
+    }
+    /// Return the signed remainder.
+    public fn remainder(this, other: Self): Self {
+        return this.divRem(__local, other).remainder;
+    }
+}

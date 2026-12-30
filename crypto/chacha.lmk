@@ -1,0 +1,461 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/result";
+import "std:crypto/words";
+
+/// Rotate a masked 32-bit word in the low half of a uint.
+internal fn left(x: uint, n: uint): uint {
+    return ((x << n) | (x >> ((32 as uint) - n))) & 4294967295;
+}
+
+/// The four add, XOR and rotate steps of RFC 8439.
+internal fn quarter(words: Array[uint], a: int, b: int, c: int, d: int) {
+    let mut x = words;
+    x[a] = (x[a] + x[b]) & 4294967295;
+    x[d] = left(x[d] ^ x[a], 16 as uint);
+    x[c] = (x[c] + x[d]) & 4294967295;
+    x[b] = left(x[b] ^ x[c], 12 as uint);
+    x[a] = (x[a] + x[b]) & 4294967295;
+    x[d] = left(x[d] ^ x[a], 8 as uint);
+    x[c] = (x[c] + x[d]) & 4294967295;
+    x[b] = left(x[b] ^ x[c], 7 as uint);
+}
+
+/// Set constants and the eight key words. The caller supplies the final
+/// four words according to the nonce layout of the chosen construction.
+internal fn setup(words: Array[uint], key: Array[byte]) {
+    let mut x = words;
+    x[0] = 1634760805 as uint;
+    x[1] = 857760878 as uint;
+    x[2] = 2036477234 as uint;
+    x[3] = 1797285236 as uint;
+    let mut i = 0;
+    while i < 8 {
+        x[4 + i] = loadLE(key, i * 4, 4);
+        i += 1;
+    }
+}
+
+/// Ten column and diagonal double rounds, without feed-forward.
+internal fn rounds(x: Array[uint]) {
+    let mut i = 0;
+    while i < 10 {
+        quarter(x, 0, 4, 8, 12);
+        quarter(x, 1, 5, 9, 13);
+        quarter(x, 2, 6, 10, 14);
+        quarter(x, 3, 7, 11, 15);
+        quarter(x, 0, 5, 10, 15);
+        quarter(x, 1, 6, 11, 12);
+        quarter(x, 2, 7, 8, 13);
+        quarter(x, 3, 4, 9, 14);
+        i += 1;
+    }
+}
+
+/// Derive a 32-byte HChaCha20 subkey from a 32-byte key and a 16-byte input.
+fn hChaCha20(ctx: Context, key: Array[byte], input: Array[byte]): Array[byte] {
+    let standard: Array[byte];
+    return hChaCha20(ctx, key, input, standard);
+}
+
+/// HChaCha20 with a 16-byte protocol constant. An empty constant uses sigma.
+fn hChaCha20(ctx: Context, key: Array[byte], input: Array[byte], constant: Array[byte]): Array[byte] {
+    if key.size() != 32 || input.size() != 16 || (constant.size() != 0 && constant.size() != 16) {
+        raise(Error::new("Invalid HChaCha20 sizes", "EINVAL"));
+    }
+    let mut x = Array[uint]::ofSize(__local, 16);
+    defer erase(x);
+    setup(x, key);
+    let mut i = 0;
+    while i < 4 {
+        if constant.size() != 0 {
+            x[i] = loadLE(constant, 4 * i, 4);
+        }
+        x[12 + i] = loadLE(input, 4 * i, 4);
+        i += 1;
+    }
+    rounds(x);
+    let sub = Array[byte]::ofSize(ctx, 32);
+    i = 0;
+    while i < 4 {
+        storeLE(sub, 4 * i, x[i], 4);
+        storeLE(sub, 16 + 4 * i, x[12 + i], 4);
+        i += 1;
+    }
+    return sub;
+}
+
+/// XOR a byte stream. A twelve-byte nonce selects the IETF counter layout.
+/// An eight-byte nonce selects the original 64-bit counter layout.
+internal fn stream(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    counter: uint,
+    data: Array[byte]
+): Array[byte] {
+    if key.size() != 32 || (nonce.size() != 12 && nonce.size() != 8) {
+        raise(Error::new("Invalid ChaCha20 sizes", "EINVAL"));
+    }
+    let mut limit = uint::max();
+    if nonce.size() == 12 {
+        limit = 4294967295 as uint;
+    }
+    if counter > limit || (data.size() > 0 && (((data.size() - 1) / 64) as uint) > limit - counter) {
+        raise(Error::new("ChaCha20 counter exhausted", "ERANGE"));
+    }
+    let mut initial = Array[uint]::ofSize(__local, 16);
+    let mut block = Array[uint]::ofSize(__local, 16);
+    defer erase(initial);
+    defer erase(block);
+    setup(initial, key);
+    if nonce.size() == 12 {
+        initial[13] = loadLE(nonce, 0, 4);
+    }
+    initial[14] = loadLE(nonce, nonce.size() - 8, 4);
+    initial[15] = loadLE(nonce, nonce.size() - 4, 4);
+    let mut out = Array[byte]::ofSize(ctx, data.size());
+    let mut pos = 0;
+    while pos < data.size() {
+        let index = counter + ((pos / 64) as uint);
+        initial[12] = index & 4294967295;
+        if nonce.size() == 8 {
+            initial[13] = index >> 32;
+        }
+        let mut j = 0;
+        while j < 16 {
+            block[j] = initial[j];
+            j += 1;
+        }
+        rounds(block);
+        j = 0;
+        while j < 16 && pos < data.size() {
+            let mut word = block[j] + initial[j];
+            let mut k = 0;
+            while k < 4 && pos < data.size() {
+                out[pos] = (((word & 255) ^ (data[pos] as uint))) as byte;
+                pos += 1;
+                word = word >> 8;
+                k += 1;
+            }
+            j += 1;
+        }
+    }
+    return out;
+}
+
+/// ChaCha20 stream XOR. This operation does not authenticate input.
+/// Never reuse a key and nonce pair for distinct plaintexts.
+fn chaCha20(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    counter: uint,
+    data: Array[byte]
+): Array[byte] {
+    return stream(ctx, key, nonce, counter, data);
+}
+
+/// XChaCha20 stream XOR with an extended 24-byte nonce. Use authenticated
+/// encryption for messages. This primitive alone supplies no integrity.
+fn xChaCha20(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    counter: uint,
+    data: Array[byte]
+): Array[byte] {
+    if nonce.size() != 24 {
+        raise(Error::new("Expected a 24-byte nonce", "EINVAL"));
+    }
+    let head = Array[byte]::ofSize(__local, 16);
+    transfer(head, 0, nonce, 0, 16);
+    let tail = Array[byte]::ofSize(__local, 8);
+    transfer(tail, 0, nonce, 16, 8);
+    let sub = hChaCha20(__local, key, head);
+    defer erase(sub);
+    return stream(ctx, sub, tail, counter, data);
+}
+
+/// Poly1305 with a fresh 32-byte one-time key. Reusing that key for
+/// another message is unsafe. Accumulate five base-2^26 limbs and fold
+/// the high carry using 2^130 = 5 modulo 2^130 - 5.
+fn poly1305(ctx: Context, key: Array[byte], data: Array[byte]): Array[byte] {
+    let mac = Poly1305::start(__local, key);
+    defer mac.destroy();
+    mac.update(data);
+    return mac.finish(ctx);
+}
+
+/// One-time authenticator. Start with an independent 32-byte key per
+/// message. Copies share the buffered block and finalization state.
+final class Poly1305 {
+    exclusive r: Array[int];
+    exclusive h: Array[int];
+    exclusive products: Array[int];
+    exclusive block: Array[byte];
+    exclusive pad: Array[byte];
+    exclusive position: Array[int];
+
+    /// Clamp the multiplier and save the pad separately from the key.
+    public fn start(ctx: Context, key: Array[byte]): Self {
+        if key.size() != 32 {
+            raise(Error::new("Expected a 32-byte Poly1305 key", "EINVAL"));
+        }
+        let mut r = Array[int]::ofSize(ctx, 5);
+        r[0] = (loadLE(key, 0, 4) as int) & 67108863;
+        r[1] = ((loadLE(key, 3, 4) as int) >> 2) & 67108611;
+        r[2] = ((loadLE(key, 6, 4) as int) >> 4) & 67092735;
+        r[3] = ((loadLE(key, 9, 4) as int) >> 6) & 66076671;
+        r[4] = ((loadLE(key, 12, 4) as int) >> 8) & 1048575;
+
+        return Self {
+            r: r,
+            h: Array[int]::ofSize(ctx, 5),
+            products: Array[int]::ofSize(ctx, 5),
+            block: Array[byte]::ofSize(ctx, 17),
+            pad: portion(ctx, key, 16, 16),
+            position: Array[int]::ofSize(ctx, 1)
+        };
+    }
+
+    /// Append one bit above the message block and multiply modulo 2^130-5.
+    exclusive fn absorb(this, n: int) {
+        let mut block = this.block;
+        let mut h = this.h;
+        let r = this.r;
+        let mut products = this.products;
+        block[n] = 1 as byte;
+        let mut i = n + 1;
+        while i < 17 {
+            block[i] = 0 as byte;
+            i += 1;
+        }
+
+        i = 0;
+        while i < 5 {
+            h[i] += ((loadLE(block, (26 * i) / 8, 4) as int) >> ((26 * i) % 8)) & 67108863;
+            i += 1;
+        }
+        // The load at offset 13 already includes the appended bit in byte 16.
+        i = 0;
+        while i < 5 {
+            let mut sum = 0;
+            let mut j = 0;
+            while j < 5 {
+                let mut term = h[j] * r[(i + 5 - j) % 5];
+                if j > i {
+                    term *= 5;
+                }
+                sum += term;
+                j += 1;
+            }
+            products[i] = sum;
+            i += 1;
+        }
+        let mut carry = 0;
+        i = 0;
+        while i < 5 {
+            carry += products[i];
+            h[i] = carry & 67108863;
+            carry = carry >> 26;
+            i += 1;
+        }
+        h[0] += carry * 5;
+        h[1] += h[0] >> 26;
+        h[0] = h[0] & 67108863;
+    }
+
+    /// Add bytes, buffering at most fifteen between calls.
+    public fn update(this, data: Array[byte]) {
+        let mut pos = this.position;
+        if pos.size() == 0 || pos[0] < 0 {
+            raise(Error::new("Inactive Poly1305 state", "EBADF"));
+        }
+        let mut i = 0;
+        while i < data.size() {
+            let mut count = 16 - pos[0];
+            if count > data.size() - i {
+                count = data.size() - i;
+            }
+            transfer(this.block, pos[0], data, i, count);
+            pos[0] += count;
+            i += count;
+            if pos[0] == 16 {
+                this.absorb(16);
+                pos[0] = 0;
+            }
+        }
+    }
+
+    /// Finalize the last partial block, emit the tag and erase all state.
+    public fn finish(this, ctx: Context): Array[byte] {
+        if this.position.size() == 0 || this.position[0] < 0 {
+            raise(Error::new("Inactive Poly1305 state", "EBADF"));
+        }
+        defer this.destroy();
+        if this.position[0] > 0 {
+            this.absorb(this.position[0]);
+        }
+        let mut h = this.h;
+        let mut products = this.products;
+        // Normalize, then conditionally subtract the modulus using the carry
+        // out of h + 5. The 128-bit pad addition discards the upper two bits.
+        let mut i = 1;
+        while i < 5 {
+            let mut carry = h[i] >> 26;
+            h[i] = h[i] & 67108863;
+            if i == 4 {
+                h[0] += carry * 5;
+            } else {
+                h[i + 1] += carry;
+            }
+            i += 1;
+        }
+        h[1] += h[0] >> 26;
+        h[0] = h[0] & 67108863;
+        let mut carry = 5;
+        i = 0;
+        while i < 5 {
+            carry += h[i];
+            products[i] = carry & 67108863;
+            carry = carry >> 26;
+            i += 1;
+        }
+        let mask = 0 - carry;
+        i = 0;
+        while i < 5 {
+            h[i] = h[i] ^ ((h[i] ^ products[i]) & mask);
+            i += 1;
+        }
+        let mut tag = Array[byte]::ofSize(ctx, 16);
+        carry = 0;
+        i = 0;
+        while i < 16 {
+            let limb = (i * 8) / 26;
+            let shift = (i * 8) % 26;
+            let mut word = h[limb] >> shift;
+            if shift > 18 {
+                word = word | (h[limb + 1] << (26 - shift));
+            }
+            carry += (word & 255) + (this.pad[i] as int);
+            tag[i] = (carry & 255) as byte;
+            carry = carry >> 8;
+            i += 1;
+        }
+        return tag;
+    }
+
+    /// Compare the complete 16-byte tag and finalize this state.
+    public fn verify(this, tag: Array[byte]): boolean {
+        let expected = this.finish(__local);
+        defer erase(expected);
+        return equalBytes(expected, tag);
+    }
+
+    /// Discard a partial message and invalidate every alias.
+    public fn destroy(this) {
+        let mut pos = this.position;
+        if pos.size() != 0 {
+            pos[0] = -1;
+            erase(this.r);
+            erase(this.h);
+            erase(this.products);
+            erase(this.block);
+            erase(this.pad);
+        }
+    }
+}
+
+/// Encrypt or decrypt the payload starting at block one, reserving block
+/// zero for the one-time authenticator. IETF layouts use a 32-bit counter.
+__library__ fn payload(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    counter: uint,
+    data: Array[byte]
+): Array[byte] {
+    if data.size() > 274877906880 {
+        raise(Error::new("Message too long", "ERANGE"));
+    }
+    if nonce.size() == 24 {
+        return xChaCha20(ctx, key, nonce, counter, data);
+    }
+    if nonce.size() != 12 && nonce.size() != 8 {
+        raise(Error::new("Invalid AEAD nonce", "EINVAL"));
+    }
+    return stream(ctx, key, nonce, counter, data);
+}
+
+/// Authenticate padded associated data, padded ciphertext and two exact
+/// little-endian byte lengths. Never include the nonce in the ciphertext.
+internal fn authenticate(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    cipher: Array[byte],
+    ad: Array[byte]
+): Array[byte] {
+    let zeros = Array[byte]::ofSize(__local, 32);
+    let oneTime = payload(__local, key, nonce, 0 as uint, zeros);
+    defer erase(oneTime);
+    // The original 64-bit nonce variant authenticates each string
+    // immediately followed by its length and uses no block padding.
+    if nonce.size() == 8 {
+        let legacy = Array[byte]::ofSize(__local, ad.size() + cipher.size() + 16);
+        transfer(legacy, 0, ad, 0, ad.size());
+        storeLE(legacy, ad.size(), ad.size() as uint, 8);
+        transfer(legacy, ad.size() + 8, cipher, 0, cipher.size());
+        storeLE(legacy, ad.size() + 8 + cipher.size(), cipher.size() as uint, 8);
+        return poly1305(ctx, oneTime, legacy);
+    }
+    let offset = ((ad.size() + 15) / 16) * 16;
+    let end = offset + ((cipher.size() + 15) / 16) * 16;
+    let mac = Array[byte]::ofSize(__local, end + 16);
+    transfer(mac, 0, ad, 0, ad.size());
+    transfer(mac, offset, cipher, 0, cipher.size());
+    storeLE(mac, end, ad.size() as uint, 8);
+    storeLE(mac, end + 8, cipher.size() as uint, 8);
+    return poly1305(ctx, oneTime, mac);
+}
+
+/// Return ciphertext followed by its tag. Supply a unique 12-byte IETF
+/// nonce or a unique 24-byte XChaCha nonce. The original eight-byte
+/// nonce format is supported for interoperability. Send the nonce separately.
+fn sealChaCha(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    message: Array[byte],
+    ad: Array[byte]
+): Array[byte] {
+    let cipher = payload(__local, key, nonce, 1 as uint, message);
+    let tag = authenticate(__local, key, nonce, cipher, ad);
+    let out = Array[byte]::ofSize(ctx, cipher.size() + 16);
+    transfer(out, 0, cipher, 0, cipher.size());
+    transfer(out, cipher.size(), tag, 0, 16);
+    return out;
+}
+
+/// Authenticate before decrypting. None means a malformed or invalid packet.
+fn openChaCha(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    packet: Array[byte],
+    ad: Array[byte]
+): Option[Array[byte]] {
+    if packet.size() < 16 {
+        return None;
+    }
+    let cipher = Array[byte]::ofSize(__local, packet.size() - 16);
+    transfer(cipher, 0, packet, 0, cipher.size());
+    let tag = Array[byte]::ofSize(__local, 16);
+    transfer(tag, 0, packet, cipher.size(), 16);
+    if !equalBytes(tag, authenticate(__local, key, nonce, cipher, ad)) {
+        return None;
+    }
+    return Some(payload(ctx, key, nonce, 1 as uint, cipher));
+}

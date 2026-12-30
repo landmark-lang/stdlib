@@ -1,0 +1,321 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/array";
+import "std:crypto/words";
+import "std:crypto/digest";
+import "std:crypto/blake";
+import "std:crypto/chacha";
+import "std:crypto/salsa";
+import "std:crypto/curve25519";
+import "std:crypto/random";
+
+/// A NaCl box prepends its Poly1305 tag. The first 32 stream bytes
+/// supply a fresh authenticator key. Encryption starts halfway into
+/// the same block. Never use a nonce twice with the same key.
+internal fn keystream(ctx: Context, key: Array[byte], nonce: Array[byte], size: int, chacha: boolean): Array[byte] {
+    let zeros = Array[byte]::ofSize(__local, size + 32);
+    if chacha {
+        return xChaCha20(ctx, key, nonce, 0 as uint, zeros);
+    }
+    return xSalsa20(ctx, key, nonce, 0 as uint, zeros);
+}
+
+/// Shared layout for the XSalsa20 and XChaCha20 secretbox variants.
+internal fn seal(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    message: Array[byte],
+    chacha: boolean
+): Array[byte] {
+    let stream = keystream(__local, key, nonce, message.size(), chacha);
+    defer erase(stream);
+    let auth = Array[byte]::ofSize(__local, 32);
+    defer erase(auth);
+    transfer(auth, 0, stream, 0, 32);
+    let mut cipher = Array[byte]::ofSize(__local, message.size());
+    let mut i = 0;
+    while i < cipher.size() {
+        cipher[i] = message[i] ^ stream[i + 32];
+        i += 1;
+    }
+    let packet = Array[byte]::ofSize(ctx, message.size() + 16);
+    transfer(packet, 0, poly1305(__local, auth, cipher), 0, 16);
+    transfer(packet, 16, cipher, 0, cipher.size());
+    return packet;
+}
+
+/// Authentication always precedes the plaintext XOR.
+internal fn openBox(
+    ctx: Context,
+    key: Array[byte],
+    nonce: Array[byte],
+    packet: Array[byte],
+    chacha: boolean
+): Option[Array[byte]] {
+    if packet.size() < 16 || key.size() != 32 || nonce.size() != 24 {
+        return None;
+    }
+    let stream = keystream(__local, key, nonce, packet.size() - 16, chacha);
+    defer erase(stream);
+    let auth = Array[byte]::ofSize(__local, 32);
+    defer erase(auth);
+    transfer(auth, 0, stream, 0, 32);
+    let tag = Array[byte]::ofSize(__local, 16);
+    transfer(tag, 0, packet, 0, 16);
+    let cipher = Array[byte]::ofSize(__local, packet.size() - 16);
+    transfer(cipher, 0, packet, 16, cipher.size());
+    if !equalBytes(tag, poly1305(__local, auth, cipher)) {
+        return None;
+    }
+    let mut message = Array[byte]::ofSize(ctx, cipher.size());
+    let mut i = 0;
+    while i < cipher.size() {
+        message[i] = cipher[i] ^ stream[32 + i];
+        i += 1;
+    }
+    return Some(message);
+}
+
+/// crypto_secretbox_easy format with a caller-managed 24-byte nonce.
+fn secretBox(ctx: Context, key: Array[byte], nonce: Array[byte], message: Array[byte]): Array[byte] {
+    return seal(ctx, key, nonce, message, false);
+}
+
+/// Verify and open an XSalsa20-Poly1305 secret box.
+fn openSecretBox(ctx: Context, key: Array[byte], nonce: Array[byte], packet: Array[byte]): Option[Array[byte]] {
+    return openBox(ctx, key, nonce, packet, false);
+}
+
+/// XChaCha20-Poly1305 secretbox uses a prepended tag and no associated data.
+fn secretBoxX(ctx: Context, key: Array[byte], nonce: Array[byte], message: Array[byte]): Array[byte] {
+    return seal(ctx, key, nonce, message, true);
+}
+
+/// Verify and open the XChaCha20 variant of secretbox.
+fn openSecretBoxX(ctx: Context, key: Array[byte], nonce: Array[byte], packet: Array[byte]): Option[Array[byte]] {
+    return openBox(ctx, key, nonce, packet, true);
+}
+
+/// Derive crypto_box's precomputed key for a trusted peer. The caller
+/// owns the returned secret and must erase it when finished.
+fn boxShared(ctx: Context, secret: Array[byte], peer: Array[byte], chacha: boolean): Option[Array[byte]] {
+    let result = x25519(__local, secret, peer);
+    if result.isNone() {
+        return None;
+    }
+    let shared = result.unwrap();
+    defer erase(shared);
+    let input = Array[byte]::ofSize(__local, 16);
+    if chacha {
+        return Some(hChaCha20(ctx, shared, input));
+    }
+    return Some(hSalsa20(ctx, shared, input));
+}
+
+/// Derive the X25519 private bytes used by crypto_box_seed_keypair.
+/// The caller owns the returned secret and must wipe it.
+fn boxSecretFromSeed(ctx: Context, seed: Array[byte]): Array[byte] {
+    if seed.size() != 32 {
+        raise(Error::new("Expected 32 box seed bytes", "EINVAL"));
+    }
+    let hash = hash512(__local, seed);
+    defer erase(hash);
+    return portion(ctx, hash, 0, 32);
+}
+
+/// Derive the X25519 private bytes used by crypto_kx_seed_keypair.
+/// Keep this key separate from long-term encryption and signing keys.
+fn sessionSecretFromSeed(ctx: Context, seed: Array[byte]): Array[byte] {
+    if seed.size() != 32 {
+        raise(Error::new("Expected 32 session seed bytes", "EINVAL"));
+    }
+    let empty: Array[byte];
+    return blake(ctx, seed, empty, 32);
+}
+
+/// Encrypt for the recipient's public key using the sender's secret key.
+/// Choose a distinct nonce across both directions for each key pair.
+fn publicBox(
+    ctx: Context,
+    secret: Array[byte],
+    peer: Array[byte],
+    nonce: Array[byte],
+    message: Array[byte]
+): Array[byte] {
+    let shared = boxShared(__local, secret, peer, false);
+    if shared.isNone() {
+        raise(Error::new("Invalid box key", "EINVAL"));
+    }
+    let key = shared.unwrap();
+    defer erase(key);
+    return secretBox(ctx, key, nonce, message);
+}
+
+/// Open a crypto_box_easy packet with the recipient's private key and
+/// the sender's authenticated public key.
+fn openPublicBox(
+    ctx: Context,
+    secret: Array[byte],
+    peer: Array[byte],
+    nonce: Array[byte],
+    packet: Array[byte]
+): Option[Array[byte]] {
+    let shared = boxShared(__local, secret, peer, false);
+    if shared.isNone() {
+        return None;
+    }
+    let key = shared.unwrap();
+    defer erase(key);
+    return openSecretBox(ctx, key, nonce, packet);
+}
+
+/// Encrypt a public-key box with the XChaCha20 construction.
+fn publicBoxX(
+    ctx: Context,
+    secret: Array[byte],
+    peer: Array[byte],
+    nonce: Array[byte],
+    message: Array[byte]
+): Array[byte] {
+    let shared = boxShared(__local, secret, peer, true);
+    if shared.isNone() {
+        raise(Error::new("Invalid box key", "EINVAL"));
+    }
+    let key = shared.unwrap();
+    defer erase(key);
+    return secretBoxX(ctx, key, nonce, message);
+}
+
+/// Authenticate and open the XChaCha20 public-key box format.
+fn openPublicBoxX(
+    ctx: Context,
+    secret: Array[byte],
+    peer: Array[byte],
+    nonce: Array[byte],
+    packet: Array[byte]
+): Option[Array[byte]] {
+    let shared = boxShared(__local, secret, peer, true);
+    if shared.isNone() {
+        return None;
+    }
+    let key = shared.unwrap();
+    defer erase(key);
+    return openSecretBoxX(ctx, key, nonce, packet);
+}
+
+/// Hash the public keys in the fixed ephemeral, recipient order.
+internal fn boxNonce(ctx: Context, ephemeral: Array[byte], recipient: Array[byte]): Array[byte] {
+    let input = Array[byte]::ofSize(__local, 64);
+    transfer(input, 0, ephemeral, 0, 32);
+    transfer(input, 32, recipient, 0, 32);
+    let empty: Array[byte];
+    return blake(ctx, input, empty, 24);
+}
+
+/// Anonymous sealed box. The sender's ephemeral public key is included.
+/// This authenticates the ciphertext and conveys no sender identity.
+fn sealedBox(ctx: Context, recipient: Array[byte], message: Array[byte]): Array[byte] {
+    return sealFor(ctx, recipient, message, false);
+}
+
+/// Anonymous sealed box using XChaCha20-Poly1305.
+fn sealedBoxX(ctx: Context, recipient: Array[byte], message: Array[byte]): Array[byte] {
+    return sealFor(ctx, recipient, message, true);
+}
+
+/// Generate one ephemeral key pair per message and prefix the public key.
+internal fn sealFor(ctx: Context, recipient: Array[byte], message: Array[byte], chacha: boolean): Array[byte] {
+    if recipient.size() != 32 {
+        raise(Error::new("Invalid recipient key", "EINVAL"));
+    }
+    let secret = randomBytes(__local, 32);
+    defer erase(secret);
+    let ephemeral = x25519Public(__local, secret);
+    let nonce = boxNonce(__local, ephemeral, recipient);
+    let mut packet: Array[byte];
+    if chacha {
+        packet = publicBoxX(__local, secret, recipient, nonce, message);
+    } else {
+        packet = publicBox(__local, secret, recipient, nonce, message);
+    }
+    let output = Array[byte]::ofSize(ctx, 32 + packet.size());
+    transfer(output, 0, ephemeral, 0, 32);
+    transfer(output, 32, packet, 0, packet.size());
+    return output;
+}
+
+/// Open a sealed box with the recipient's private key.
+fn openSealedBox(ctx: Context, secret: Array[byte], packet: Array[byte]): Option[Array[byte]] {
+    return openFor(ctx, secret, packet, false);
+}
+
+/// Open an anonymous XChaCha20-Poly1305 box.
+fn openSealedBoxX(ctx: Context, secret: Array[byte], packet: Array[byte]): Option[Array[byte]] {
+    return openFor(ctx, secret, packet, true);
+}
+
+/// Reconstruct the ephemeral nonce before authenticating the body.
+internal fn openFor(ctx: Context, secret: Array[byte], packet: Array[byte], chacha: boolean): Option[Array[byte]] {
+    if secret.size() != 32 || packet.size() < 48 {
+        return None;
+    }
+    let ephemeral = Array[byte]::ofSize(__local, 32);
+    transfer(ephemeral, 0, packet, 0, 32);
+    let nonce = boxNonce(__local, ephemeral, x25519Public(__local, secret));
+    let body = Array[byte]::ofSize(__local, packet.size() - 32);
+    transfer(body, 0, packet, 32, body.size());
+    if chacha {
+        return openPublicBoxX(ctx, secret, ephemeral, nonce, body);
+    }
+    return openPublicBox(ctx, secret, ephemeral, nonce, body);
+}
+
+/// Directional crypto_kx keys for a pair of already authenticated public
+/// keys. A client's transmit key is the corresponding server receive key.
+final class SessionKeys {
+    /// Key for messages arriving from the peer.
+    public receive: Array[byte];
+    /// Key for messages sent to the peer.
+    public transmit: Array[byte];
+
+    /// Derive from X25519 shared material, then bind client and server
+    /// identities in that order using BLAKE2b-512.
+    public fn derive(ctx: Context, secret: Array[byte], peer: Array[byte], server: boolean): Option[Self] {
+        let result = x25519(__local, secret, peer);
+        if result.isNone() {
+            return None;
+        }
+        let shared = result.unwrap();
+        defer erase(shared);
+        let own = x25519Public(__local, secret);
+        let input = Array[byte]::ofSize(__local, 96);
+        defer erase(input);
+        transfer(input, 0, shared, 0, 32);
+        if server {
+            transfer(input, 32, peer, 0, 32);
+            transfer(input, 64, own, 0, 32);
+        } else {
+            transfer(input, 32, own, 0, 32);
+            transfer(input, 64, peer, 0, 32);
+        }
+        let empty: Array[byte];
+        let hash = blake(__local, input, empty, 64);
+        defer erase(hash);
+        let a = Array[byte]::ofSize(ctx, 32);
+        let b = Array[byte]::ofSize(ctx, 32);
+        transfer(a, 0, hash, 0, 32);
+        transfer(b, 0, hash, 32, 32);
+        if server {
+            return Some(SessionKeys { receive: b, transmit: a });
+        }
+        return Some(SessionKeys { receive: a, transmit: b });
+    }
+
+    /// Erase both byte arrays including any aliases.
+    public fn destroy(this) {
+        erase(this.receive);
+        erase(this.transmit);
+    }
+}

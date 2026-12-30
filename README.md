@@ -11,6 +11,7 @@ A Landmark program starts in `main`. Functions describe work, classes group data
 - [Classes and methods](#classes-and-methods)
 - [Generics, bases and operators](#generics-bases-and-operators)
 - [Arrays, slices and collections](#arrays-slices-and-collections)
+- [Arbitrary-precision numbers](#arbitrary-precision-numbers)
 - [SIMD vectors](#simd-vectors)
 - [Unicode strings](#unicode-strings)
 - [Lifetimes and references](#lifetimes-and-references)
@@ -19,7 +20,15 @@ A Landmark program starts in `main`. Functions describe work, classes group data
   - [OS threads and shared channels](#os-threads-and-shared-channels)
 - [Timers and the event loop](#timers-and-the-event-loop)
 - [Files and networking](#files-and-networking)
+  - [Requests, routes and responses](#requests-routes-and-responses)
+  - [How the server reaches a route](#how-the-server-reaches-a-route)
+  - [Middleware and catch-all routes](#middleware-and-catch-all-routes)
+  - [Serving HTTP/1.1 and HTTP/2 together](#serving-http11-and-http2-together)
   - [TLS streams](#tls-streams)
+- [Randomness, encoding and cryptography](#randomness-encoding-and-cryptography)
+  - [Hashing a message in parts](#hashing-a-message-in-parts)
+  - [Encapsulating a shared key](#encapsulating-a-shared-key)
+  - [Signing with a context](#signing-with-a-context)
 - [Failure, cancellation and ownership](#failure-cancellation-and-ownership)
 - [Calling C](#calling-c)
 - [Writing tests](#writing-tests)
@@ -407,6 +416,34 @@ fn main() {
 | `std:collection/dictionary` | `HashSet[T]` | Keep distinct values and test membership |
 | `std:collection/ordered` | `BTreeMap[K, V]`, `BTreeSet[K]` | Traverse sorted keys or find the first key at or above a bound with `lowerBound` |
 | `std:collection/deque` | `VecDeque[T]` | Push and pop at either end |
+
+## Arbitrary-precision numbers
+
+Use `BigInteger` for signed whole numbers that can exceed the range of `int`. Use `BigDecimal` for decimal quantities such as prices. Parse decimal text directly to keep its fractional digits. Both parsers return `None` for invalid text. The following program uses known literals so it can unwrap the results.
+
+```landmark
+import "std:math/big_integer";
+import "std:math/big_decimal";
+
+fn main() {
+    let counter = BigInteger::parse(__local, "18446744073709551615").unwrap();
+    let next = counter + BigInteger::fromInt(__local, 1);
+    Console::printLine(next as string);
+
+    let total = BigDecimal::parse(__local, "10.00").unwrap();
+    let people = BigDecimal::fromInt(__local, 3);
+    let share = total.divideTo(__local, people, 2, DecimalRounding::HalfEven);
+    Console::printLine(share as string);
+    Console::printLine((total - share * people) as string);
+}
+```
+
+This prints `18446744073709551616`, `3.33` and the undistributed `0.01`. Both types support comparison, negation, `+`, `-`, `*`, `/` and `%`. Their default value is zero. Division by zero raises `EDOM`. Use `try(...)` when the divisor comes from input.
+
+- `BigInteger` division truncates toward zero. The remainder has the dividend's sign when nonzero. Call `a.divRem(ctx, b)` to get both `quotient` and `remainder` in one operation. `toInt()` returns `None` on overflow.
+- A decimal stores an integer coefficient and a nonnegative scale. `BigDecimal::fromParts(cents, 2)` treats a `BigInteger` as hundredths. `1.20` and `1.2` compare equal and retain their different scales when printed. Parsing accepts scientific notation with exponents from −1,000,000 through 1,000,000. Limit input size and scale when processing untrusted numbers.
+- Decimal addition and subtraction preserve the larger scale. Multiplication adds the scales. Decimal `/` uses the larger operand scale or 34 fractional places, whichever is greater, and rounds ties to even.
+- Choose a specific scale with `divideTo(ctx, divisor, scale, mode)` or `round(ctx, scale, mode)`. `Exact` raises `INEXACT` if nonzero digits would be lost. `Truncate` rounds toward zero, `AwayFromZero` away from it, `Floor` downward and `Ceiling` upward. The nearest modes `HalfUp`, `HalfDown` and `HalfEven` resolve ties away from zero, toward zero and toward an even final digit respectively.
 
 ## SIMD vectors
 
@@ -842,9 +879,127 @@ server.start(64, 1000);
 
 Each worker can now serve 64 connections with up to 1,000 requests each. Both arguments must be positive. One connection holds a slot until it closes, including time spent waiting for another request. The server replies to pipelined requests in order. A client can end the session early with `Connection: close`. HTTP/1.0 requests always receive a closing response.
 
-The handler receives bodyless GET and HEAD requests. Use `verb()` for the method and `target()` for the path and query. For HEAD, the server sends the length of the handler's UTF-8 response in bytes and omits the payload. Other methods receive 405. The server accepts up to 8 KiB for the request line and headers together, with a ten-second deadline for each complete header section. HTTP/1.1 requires one nonempty Host field. Invalid framing, transfer coding and unsupported body lengths on GET or HEAD produce a closing 400 response. Omit Content-Length or send a single `Content-Length: 0`.
+#### Requests, routes and responses
 
-For HTTPS, import `"std:net/tls"` and pass `TlsOptions` before `TcpListenOptions` in the constructor. A persistent connection performs the TLS handshake once.
+An HTTP handler is an ordinary function from `HttpRequest` to `HttpResponse`. It can await other tasks. A single handler can process every path, or you can register handlers on an `HttpRouter`. This example exposes a health check and accepts JSON documents.
+
+```landmark
+import "std:net/http1";
+import "std:net/http/router";
+import "std:net/http/request";
+import "std:net/http/response";
+
+fn health(request: HttpRequest): HttpResponse {
+    return HttpResponse::text("ok").withHeader(__local, "Cache-Control", "no-store");
+}
+
+fn submit(request: HttpRequest): HttpResponse {
+    let headers = request.headers(__local);
+    if headers.get("content-type").unwrapOr("") != "application/json" {
+        return HttpResponse::empty(415);
+    }
+    let parsed = request.json(__local);
+    if parsed.isErr() {
+        return HttpResponse::text(400, "Invalid JSON");
+    }
+    return HttpResponse::json(202, "{\"accepted\":true}");
+}
+
+fn main() {
+    let mut routes = HttpRouter::new(__local);
+    routes.add("GET", "/health", health);
+    routes.add("POST", "/jobs", submit);
+    let mut server = HttpServer::new("127.0.0.1", 8080, 128, routes.handler());
+    server.setBodyLimit(262144);
+    server.start(64, 1000);
+}
+```
+
+#### How the server reaches a route
+
+1. `routes.add("POST", "/jobs", submit)` creates an internal `HttpRoute` for the method and callback. The path locates its terminal in a compressed byte trie. Several methods can share a terminal. Applications never construct a route object directly.
+2. `routes.handler()` captures the current trie, method lists, fallback and middleware in a callable. Pass this callable to `HttpServer::new`. Constructing the server binds the socket. Calling `start` or `startDual` starts accepting connections.
+3. The protocol handler parses a request and invokes the callable. The router runs global middleware and follows the path bytes through the trie. Only an exact terminal supplies a method list. For example, registering `/jobs` does not also match `/jobs/` or `/jobs/42`. Query text is excluded. Escaped slashes remain distinct from literal slashes.
+4. The selected handler returns an `HttpResponse` through the middleware chain. The server writes it using the connection's protocol. HTTP/1.1 processes requests in connection order. Separate HTTP/2 streams may finish in a different order.
+
+Calling `routes.add` after `routes.handler()` changes future snapshots. A running server keeps the handler it received at construction. `routes.dispatch(request)` uses the builder’s current registrations.
+
+Use one listener and router per worker loop. A handler closure can capture resources on its own loop. Multiple requests can enter the same handler while earlier requests await I/O. Keep request-specific state local to each invocation.
+
+Try `curl http://127.0.0.1:8080/health` or `curl -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/jobs`. The example requires that exact media type. The router matches the case-sensitive method and exact path. Query strings do not affect routing. A missing route yields 404. A known path with an unsupported method yields 405 and an Allow field. GET supplies a default HEAD handler. OPTIONS on a known path lists its methods. Explicit HEAD and OPTIONS handlers take precedence.
+
+- `request.verb()`, `request.target()` and `request.version()` expose the method, original target and protocol. `request.path(__local)` keeps escaped slashes intact. For an absolute HTTP URL, the URL authority supplies Host.
+- `request.headers(__local)` builds a case-insensitive map. Save the result for repeated lookups. Use `get(name)` for the first value, `all(__local, name)` for every occurrence in order and `forEach(visit)` to visit all pairs. A missing field returns `None`. An empty field returns `Some("")`. Trailers have a separate map at `request.trailers(__local)`.
+- `request.query(__local)` and `request.form(__local)` decode URL-encoded parameters with case-sensitive keys. A plus sign becomes a space. Percent escapes are decoded after splitting the pairs. Use `try(request.form(__local))` to handle malformed escapes or more than 1,024 components. Select this parser for `application/x-www-form-urlencoded`.
+- `request.body()` returns the complete body as a byte-preserving string, including embedded zeros. Use `byteLength()` for byte counts, `bytes(__local)` for a byte array and `isValidUtf8()` before treating arbitrary input as text. `request.json(__local)` returns a parse result. The server removes transfer framing and leaves content encodings intact.
+
+Use `HttpResponse::new(status, mediaType, body)` for binary content or a custom type. `text` accepts an optional status before the message. `json` accepts a status and already serialized JSON. `empty` takes just the status. Chain `withHeader(__local, name, value)` calls to add fields, including separate Set-Cookie entries. The server provides Date and message framing. It suppresses payloads for HEAD, 204, 205 and 304. HEAD preserves the representation length when allowed. Invalid response metadata and uncaught handler errors produce an empty 500.
+
+The default body limit is 1 MiB. Set a limit from zero to 8 MiB before starting the server. HTTP/1 accepts a single Content-Length or chunked transfer coding, including chunk extensions and trailers. It accepts `Expect: 100-continue` after checking the headers. The request line and up to 100 fields must fit in 8 KiB within ten seconds. Body reads have a separate thirty-second deadline. A malformed request closes the connection. An oversized body yields 413, an unsupported expectation yields 417 and oversized headers yield 431.
+
+#### Middleware and catch-all routes
+
+A middleware function takes a request and a continuation. It can return a response immediately, pass the request to `next`, or change the response on the way back. The first registered layer sees the request first and the response last. Each invocation has its own continuation, so one stream can await a task while other requests run. Call `next` once to avoid repeating a handler's side effects.
+
+```landmark
+import "std:net/http1";
+import "std:net/http/router";
+import "std:net/http/middleware";
+import "std:net/http/request";
+import "std:net/http/response";
+
+fn identify(request: HttpRequest, next: fn(HttpRequest) => HttpResponse): HttpResponse {
+    return next(request).withHeader(__local, "X-Service", "catalog");
+}
+
+fn requireBody(request: HttpRequest, next: fn(HttpRequest) => HttpResponse): HttpResponse {
+    if request.body().byteLength() == 0 {
+        return HttpResponse::text(400, "A body is required");
+    }
+    return next(request);
+}
+
+fn submit(request: HttpRequest): HttpResponse {
+    return HttpResponse::empty(202);
+}
+
+fn fallback(request: HttpRequest): HttpResponse {
+    return HttpResponse::text(404, "Unknown endpoint");
+}
+
+fn main() {
+    let mut routes = HttpRouter::new(__local);
+    routes.use(identify);
+    let mut uploads: HttpPipeline;
+    uploads.use(__local, requireBody);
+    routes.add("POST", "/upload", uploads.wrap(submit));
+    routes.catchAll(fallback);
+    let mut server = HttpServer::new("127.0.0.1", 8080, 128, routes.handler());
+    server.start(64, 1000);
+}
+```
+
+Here `identify` wraps every result, including the 400 from `requireBody`, the fallback and automatic responses. Only the upload route checks for a body. Build `routes.handler()` after registering the layers so the server can reuse the composed handler. The handler captures the routes and layers at that point. Later registrations only affect newly built handlers. Use `routes.dispatch(request)` to apply the current configuration directly.
+
+The catch-all receives the original request for an unknown path or an unmatched method on a known path. Explicit routes, automatic HEAD and automatic OPTIONS on known paths take priority. Pass a framework's handler to `catchAll` to delegate these misses. To give a framework every request, pass its handler straight to the server or wrap it in a standalone `HttpPipeline`.
+
+#### Serving HTTP/1.1 and HTTP/2 together
+
+Use `server.startDual(64, 1000)` for both protocols. On a plain TCP port an HTTP/2 client sends its connection preface directly. For example, use `curl --http2-prior-knowledge http://127.0.0.1:8080/health` with an HTTP/2-enabled curl. The server does not perform an HTTP/1 Upgrade exchange. Applications using `startDual` require the libnghttp2 development library version 1.64 or newer. Set `LMK_NGHTTP2` to its absolute installation prefix for a custom installation.
+
+For HTTPS, import `"std:net/tls"` and replace the server construction and start calls in the routing example. The TLS handshake selects the protocol using ALPN. Clients without ALPN use HTTP/1.
+
+```landmark
+let tls = TlsOptions {
+    certificateFile: "server.pem",
+    keyFile: "server.key",
+    protocols: ["h2", "http/1.1"]
+};
+let mut server = HttpServer::new("127.0.0.1", 8443, 128, tls, routes.handler());
+server.startDual(64, 1000);
+```
+
+HTTP/2 runs up to 16 independent streams per connection on the owning event loop. A handler awaiting I/O lets another stream finish first. A client reset requests cancellation for the affected handler. The request cap applies across streams. Once the cap is reached, GOAWAY stops new requests while admitted streams drain. The decoded header list is limited to 8 KiB including field overhead. The connection permits up to 8 MiB of buffered request content and 8 MiB of pending response content. Exceeding a stream or content limit can reset that stream. Both protocols use complete buffered messages. CONNECT tunnels, WebSocket upgrades and streaming responses are outside this API.
 
 #### UDP workers
 
@@ -989,7 +1144,201 @@ The variants are `Linux`, `Darwin`, `Windows`, `FreeBSD`, `OpenBSD`, `NetBSD`, `
 
 Import `std:io/process` to read `Process::id()`, `parentId()` and `usage(ctx)`. Send a signal to a live child with `child.sendSignal(number)` or to a positive process ID with `Signal::send(pid, number)`. Signal zero checks reachability. An open terminal reports its window size with `columns()` and `rows()`.
 
-Import `std:crypto/random` for `await randomBytesAsync(ctx, count)`. Each request accepts up to 1,048,576 bytes and can be cancelled while native work is outstanding.
+## Randomness, encoding and cryptography
+
+Import `std:crypto/random` for OS randomness. `randomBelow(upper)` samples uniformly from zero up to an exclusive positive bound. `randomBytes(ctx, count)` and `await randomBytesAsync(ctx, count)` accept up to 1,048,576 bytes. `randomToken(ctx, 32)` encodes 32 fresh bytes as an unpadded URL-safe token. The minimum token input is 16 bytes. Treat bearer tokens as secrets.
+
+`std:encoding/hex` provides `encodeHex` and `decodeHex`. In `std:encoding/base64`, `encodeBase64` and `decodeBase64` use canonical padded Base64. `encodeBase64Url` and `decodeBase64Url` use the URL-safe alphabet without padding. All take a context followed by the input. Decoders return an optional byte array and reject malformed input. Encoding offers no confidentiality.
+
+Use `std:crypto/digest` for `sha256(ctx, data)` and `hmacSha256(ctx, key, data)`. Use `std:crypto/kdf` to derive separate keys from high-entropy material. Distinct purpose labels give separate outputs. `hkdfSha256(ctx, salt, material, info, length)` combines `hkdfExtract` and `hkdfExpand` and produces up to 8,160 bytes. For passwords use the password API below.
+
+### Authenticated messages
+
+The following program uses `std:crypto/sodium`. This is a Landmark module. It requires no libsodium installation.
+
+```landmark
+import "std:crypto/sodium";
+
+fn main() {
+    let key = SecretKey::generate(__local);
+    defer key.destroy();
+    let purpose = "invoice-v1".bytes(__local);
+    let data = "paid".bytes(__local);
+    let packet = key.seal(__local, data, purpose);
+    let opened = key.open(__local, packet, purpose);
+    if opened.isSome() {
+        Console::printLine(string::fromUtf8(__local, opened.unwrap()).unwrap());
+    }
+}
+```
+
+`SecretKey::fromBytes(ctx, key)` copies an existing 32-byte key. Each `seal` uses XChaCha20-Poly1305 with a fresh 24-byte nonce. Send the returned nonce, ciphertext and 16-byte tag together as one packet. The receiver supplies the same associated data separately. It is authenticated and remains visible to anyone who can read it. `open` returns `None` on authentication failure. Applications that must reject replays need to track message identifiers.
+
+Use `defer key.destroy()` for symmetric and signing keys. Destruction wipes the stored key or seed and disables copies of the handle. `wipe(bytes)` zeros a caller-owned array in place, including aliases. Other copies, strings and temporary buffers have separate lifetimes. Arena release alone does not guarantee erasure.
+
+### Signing, hashing and passwords
+
+- Generate an Ed25519 key with `SigningKey::generate(ctx)` or import a 32-byte seed with `SigningKey::fromSeed(ctx, seed)`. Distribute `key.publicKey(ctx)` through a trusted channel. `key.sign(ctx, data)` returns a detached signature. `SigningKey::verify(publicKey, data, signature)` returns a boolean.
+- `sha512(ctx, data)` returns 64 bytes. `blake2b(ctx, data)` returns 32 bytes. `blake2b(ctx, data, key, length)` accepts a 16–64 byte key or an empty key and a 16–64 byte digest length. Use `secureEqual(a, b)` for comparing equal-length secret values and `verifyHmacSha256(key, data, tag)` for a full 32-byte HMAC.
+- `Password::hash(ctx, passwordBytes)` returns a salted Argon2id record. Save the whole string. At login, call `Password::verify(record, suppliedBytes)`. It accepts this module's interactive work profile with 64 MiB of memory, two iterations and one lane. Both calls are synchronous. Limit concurrent work and keep password processing off latency-sensitive HTTP event loops.
+
+For an Ed25519 signature and message in one packet, call `key.signedMessage(ctx, message)`. The signature occupies the first 64 bytes. `SigningKey::openSigned(ctx, publicKey, packet)` returns the message only after verification.
+
+For Ed25519ph, create the SHA-512 digest first. Pass it to `key.signPrehashed(ctx, digest)` and verify with `SigningKey::verifyPrehashed(publicKey, digest, signature)`. A pure Ed25519 signature over those same digest bytes uses a different signing domain.
+
+To check a specific Argon2 cost policy, use `Password::verifyProfile(record, passwordBytes, memoryKiB, passes, legacy)`. The matching `hashProfile` takes a context, password bytes and the same three policy arguments. Set `legacy` to true for Argon2i. For older scrypt records, use `ScryptRecord::verify(record, passwordBytes, logN, r, p)`. Select all cost values from trusted configuration. Verification rejects a record requesting other values. After successful verification, call `Password::needsRehash(record, memoryKiB, passes, legacy)` or `ScryptRecord::needsRehash(record, logN, r, p)` with the desired policy. If it returns true, generate a new record from the verified password and save it.
+
+### Choosing an algorithm
+
+The crypto algorithms are implemented in Landmark. Their only platform input is the existing source of OS randomness when generating keys, salts and nonces. These implementations have interoperability tests but have not undergone independent cryptographic or side-channel review. For secret inputs, treat execution time and scratch memory as sensitive. Avoid logging keys or turning passwords into immutable strings. `wipe` clears the chosen byte array through its aliases. Separate copies, registers and temporary values may still contain sensitive data. These arrays use ordinary Landmark arenas without page locking or guard pages.
+
+| Import | API | Purpose |
+| --- | --- | --- |
+| `std:crypto/random` | `deterministicBytes` | Reproduce a test stream from a 32-byte seed. Repeating a seed repeats every byte. |
+| `std:crypto/blake` | `Blake2b::start`, `Blake2b::personalized` | Incremental keyed or unkeyed BLAKE2b, optionally with 16-byte salt and personalization fields. |
+| `std:crypto/bytes` | `LittleEndian`, `pad`, `unpad` | Fixed-width unsigned operations and ISO 7816-4 padding. Authenticate padded input before unpadding. |
+| `std:crypto/digest` | `sha256`, `hmacSha256`, `hmacSha512`, `hmacSha512256` | SHA-2 and message authentication. The last function truncates HMAC-SHA-512 to 32 bytes. |
+| `std:crypto/keccak` | `sha3_256`, `sha3_512`, `shake128`, `shake256`, `turboShake128`, `turboShake256` | SHA-3 digests and variable-length outputs. TurboSHAKE takes a final domain byte from 1 through 127. |
+| `std:crypto/kdf` | `hkdfSha256`, `hkdfSha512`, `deriveSubkey` | Extract and expand key material, or derive a 16–64 byte BLAKE2b subkey from a 32-byte key, a `uint` identifier and an eight-byte domain. |
+| `std:crypto/siphash` | `sipHash24`, `sipHashX24` | Compute eight- or sixteen-byte hashes for short keys with a 16-byte seed. Hash maps use a fresh seed per table. |
+| `std:crypto/kem` | `MlKem768`, `XWing` | Encapsulate a shared key to an authenticated recipient. |
+| `std:crypto/mldsa` | `MlDsa44` | ML-DSA-44 signatures with an explicit application context. |
+| `std:crypto/slhdsa` | `SlhDsaSha2128s` | Stateless hash-based signatures with an explicit context. |
+| `std:crypto/ed25519` | `Ed25519Point`, `Scalar25519` | Encoded Edwards point operations and scalar arithmetic. Use `SigningKey` for signatures. |
+| `std:crypto/ristretto` | `Ristretto255` | Decode and encode prime-order group elements or map 64 uniform bytes with `fromHash`. |
+| `std:crypto/ipcrypt` | `ipEncrypt`, `ipDecrypt`, `ipPrefix` | Reversible transformations on 16-byte addresses. Prefix preservation reveals shared prefixes. These formats supply no integrity. |
+| `std:crypto/curve25519` | `x25519Public`, `x25519` | Derive a public key or compute a shared value. Authenticate peer public keys before deriving session keys. |
+| `std:crypto/box` | `SessionKeys::derive`, `publicBox`, `sealedBox`, `secretBox`, `secretBoxX` | Directional keys, authenticated public-key boxes, anonymous boxes and symmetric boxes. |
+| `std:crypto/chacha` | `sealChaCha`, `openChaCha` | ChaCha20-Poly1305 with an 8-byte legacy nonce or a 12-byte IETF nonce, or XChaCha20-Poly1305 with a 24-byte nonce. |
+| `std:crypto/aes` | `sealAes256Gcm`, `openAes256Gcm` | AES-256-GCM with a 32-byte key, 12-byte nonce and 16-byte tag. |
+| `std:crypto/aegis` | `sealAegis`, `openAegis` | AEGIS-128L takes a 16-byte key and nonce. AEGIS-256 takes 32 bytes each. Both append 32-byte tags. |
+| `std:crypto/argon` | `argon2id`, `argon2i` | Single-lane version 19 derivation with an explicit 16-byte salt, memory in KiB, passes and output length. |
+| `std:crypto/scrypt` | `scrypt` | Derive bytes using password, salt, N, r, p and output length. N must be a power of two greater than one. |
+
+For the lower-level authenticated encryption functions, pass `(ctx, key, nonce, message, associatedData)`. The result contains ciphertext and tag. Supply the nonce separately to the opener. Allocate each nonce exactly once per key, including across process restarts. Do not reuse a key across protocols. The stream XOR primitives in `std:crypto/chacha` and `std:crypto/salsa` provide no integrity by themselves. A Poly1305 key can authenticate only one message.
+
+For a protocol that stores authentication tags separately, import `Detached` from `std:crypto/sodium`. Use `Detached::fromAead(ctx, packet, width)` for an appended tag, with width 16 for AES-GCM or ChaCha20-Poly1305 and 32 for AEGIS. Use `Detached::fromBox(ctx, packet)` for a prepended box tag. Each returns an option containing `ciphertext` and `tag`. Restore the wire representation with `aeadPacket(ctx, width)` or `boxPacket(ctx)` and authenticate it with the matching opener. Splitting and combining packets only changes the layout.
+
+For multiple AES-GCM operations with one key, call `Aes256Gcm::fromKey(ctx, key)` once, then use `seal(ctx, nonce, message, associatedData)` and `open(ctx, nonce, packet, associatedData)`. All aliases share the expanded key and nonce requirements. Defer `destroy()` when creating the handle.
+
+### Hashing a message in parts
+
+`Sha2::start256(ctx)` and `Sha2::start512(ctx)` accept a stream of byte arrays. Feed chunks in order. The result equals the digest of their concatenation, so an application can hash a file without loading it all into memory.
+
+```landmark
+import "std:crypto/digest";
+import "std:encoding/hex";
+
+fn main() {
+    let hash = Sha2::start256(__local);
+    defer hash.destroy();
+    hash.update("a".bytes(__local));
+    hash.update("bc".bytes(__local));
+    Console::printLine(encodeHex(__local, hash.finish(__local)));
+}
+```
+
+The same `update` and `finish` pattern works with `Blake2b::start(ctx, key, length)`, `Hmac::start256(ctx, key)`, `Hmac::start512(ctx, key)`, `Hmac::start512256(ctx, key)` and `Poly1305::start(ctx, oneTimeKey)`. Use `verify(tag)` in place of `finish` to check an HMAC or Poly1305 tag. Copies share state. Finishing through one handle invalidates all of them.
+
+HKDF extraction is an HMAC over the input material with the salt as key. To extract in parts, start `Hmac::start256(ctx, salt)` or `Hmac::start512(ctx, salt)`, update with each part, and pass the result of `finish(ctx)` to `hkdfExpand` or `hkdfExpand512`. Erase the extracted key after expansion.
+
+For SHA-3 use `Keccak::sha256(ctx)` or `Keccak::sha512(ctx)`. For an extendable output use `Keccak::shake128(ctx)`, `Keccak::shake256(ctx)`, `Keccak::turbo128(ctx, domain)` or `Keccak::turbo256(ctx, domain)`. Call `squeeze(ctx, count)` to read successive bytes after the last update. Once squeezing begins, further updates raise an error. Defer `destroy()` to clear the state.
+
+### Encapsulating a shared key
+
+An encapsulation creates a fresh shared secret for the sender and a ciphertext for the recipient. This example plays both roles in one process. In an application the recipient distributes an authenticated public key. The sender transmits only `packet.ciphertext`. The recipient keeps the private key local.
+
+```landmark
+import "std:crypto/kem";
+import "std:crypto/sodium";
+
+fn main() {
+    let receiver = XWing::generate(__local);
+    defer receiver.destroy();
+    let publicKey = receiver.publicKey(__local);
+    let packet = XWing::encapsulate(__local, publicKey);
+    defer wipe(packet.shared);
+    let received = receiver.decapsulate(__local, packet.ciphertext);
+    defer wipe(received);
+    if secureEqual(received, packet.shared) {
+        Console::printLine("Shared keys match");
+    }
+}
+```
+
+`MlKem768` uses the same methods. Its public key is 1,184 bytes and its ciphertext is 1,088 bytes. `XWing` combines ML-KEM-768 and X25519, adding 32 bytes to each. Both produce 32 secret bytes. ML-KEM returns a replacement secret for an invalid ciphertext of the right length. A successful call alone cannot authenticate either party. Use a protocol that authenticates the handshake transcript and confirms possession of the derived keys.
+
+### Signing with a context
+
+`MlDsa44` and `SlhDsaSha2128s` support detached signatures with a context of up to 255 bytes. Choose a distinct context for each protocol and version. The verifier must supply exactly the same bytes.
+
+```landmark
+import "std:crypto/mldsa";
+
+fn main() {
+    let signer = MlDsa44::generate(__local);
+    defer signer.destroy();
+    let message = "receipt 42".bytes(__local);
+    let domain = "receipts-v1".bytes(__local);
+    let signature = signer.sign(__local, message, domain);
+    if MlDsa44::verify(signer.publicKey(__local), message, domain, signature) {
+        Console::printLine("Verified");
+    }
+}
+```
+
+ML-DSA-44 uses 1,312-byte public keys and 2,420-byte signatures. SLH-DSA-SHA2-128s uses 32-byte public keys and 7,856-byte signatures. Its key generation and signing are computationally expensive. Run them away from the listener loop. Use `generate`, `encapsulate` and `sign` for fresh randomness. Seeded and explicit-randomness entry points support interoperability tests and controlled key import.
+
+### Public-key boxes
+
+Use `publicBox` and `openPublicBox` for XSalsa20-Poly1305 with X25519. The corresponding `publicBoxX` and `openPublicBoxX` use XChaCha20. Both transmit a prepended 16-byte tag and require a separate unique 24-byte nonce. The sealed variants `sealedBox` and `sealedBoxX` manage their own nonce.
+
+A sealed box contains a fresh ephemeral public key and an authenticated ciphertext. Anyone who knows the recipient's public key can send a box. It supplies no proof of sender identity.
+
+```landmark
+import "std:crypto/box";
+import "std:crypto/curve25519";
+import "std:crypto/random";
+import "std:crypto/sodium";
+
+fn main() {
+    let privateKey = randomBytes(__local, 32);
+    defer wipe(privateKey);
+    let recipient = x25519Public(__local, privateKey);
+    let packet = sealedBox(__local, recipient, "hello".bytes(__local));
+    let result = openSealedBox(__local, privateKey, packet);
+    if result.isSome() {
+        Console::printLine(string::fromUtf8(__local, result.unwrap()).unwrap());
+    }
+}
+```
+
+For authenticated peers, `publicBox(ctx, senderSecret, recipientPublic, nonce, message)` and `openPublicBox(ctx, recipientSecret, senderPublic, nonce, packet)` use XSalsa20-Poly1305 with a separate 24-byte nonce. The nonce must be distinct across both directions of a key pair. With `SessionKeys::derive(ctx, ownSecret, peerPublic, server)`, the client passes `false` and the server passes `true`. On success the client's `transmit` key equals the server's `receive` key. Erase both arrays with `destroy()` when done.
+
+### Ordered encrypted streams
+
+Send the 24-byte header once. Frame each subsequent packet individually so the receiver knows its exact length. A packet adds 17 bytes. Reject a stream that ends before an authenticated `Final` record arrives. A failed authentication closes the receiver.
+
+```landmark
+import "std:crypto/secretstream";
+import "std:crypto/random";
+import "std:crypto/sodium";
+
+fn main() {
+    let key = randomBytes(__local, 32);
+    defer wipe(key);
+    let sender = SecretStream::sender(__local, key);
+    defer sender.destroy();
+    let receiver = SecretStream::receiver(__local, key, sender.header(__local));
+    defer receiver.destroy();
+    let ad = "report-v1".bytes(__local);
+    let packet = sender.push(__local, "done".bytes(__local), ad, StreamTag::Final);
+    let record = receiver.pull(__local, packet, ad).unwrap();
+    Console::printLine(string::fromUtf8(__local, record.message).unwrap());
+}
+```
+
+Use `Message` for ordinary chunks, `Push` for a logical boundary, `Rekey` to rotate keys after the current record and `Final` to close the sequence. Each endpoint processes one record at a time. Copies of a handle share the stream position.
 
 ## Failure, cancellation and ownership
 
@@ -1040,7 +1389,7 @@ fn main() {
 
 `#header` names the C header, `#symbol` gives the C function name, and `#cSize("return")` maps the `uint` result to C's `size_t`. The program prints `5` because `strlen` counts bytes before the terminating zero.
 
-The string argument is a temporary NUL-terminated copy valid only for the call. Embedded NULs trap. An `Array[byte]` argument passes a pointer and a length, so it can carry embedded zeroes. A scalar `Ref[T]` argument passes a `T*` and an empty reference passes `NULL`.
+The string argument is a temporary NUL-terminated copy valid only for the call. Embedded NULs trap. An `Array[byte]` argument passes a pointer and a length, so it can carry embedded zeroes. By default the C argument pair is `const uint8_t *, size_t`. When C fills an output array, use `#cMutable("output")` on the declaration to pass the named array as `uint8_t *, size_t`. C must stay within the supplied length. A scalar `Ref[T]` argument passes a `T*` and an empty reference passes `NULL`.
 
 Unsafe code is responsible for native ownership, pointer validity, synchronization and release. C code must leave borrowed Landmark storage under Landmark's control. Each native resource uses the release operation specified by its C API. A nested closure needs its own unsafe scope to call a foreign function.
 

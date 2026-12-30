@@ -1,0 +1,107 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/result";
+import "std:crypto/digest";
+import "std:crypto/blake";
+import "std:crypto/words";
+
+/// Derive a libsodium crypto_kdf subkey from a 32-byte master key, a
+/// numeric identifier and exactly eight domain separation bytes.
+fn deriveSubkey(ctx: Context, master: Array[byte], id: uint, domain: Array[byte], length: int): Array[byte] {
+    if master.size() != 32 || domain.size() != 8 || length < 16 || length > 64 {
+        raise(Error::new("Invalid subkey parameters", "EINVAL"));
+    }
+    let empty: Array[byte];
+    return configuredBlake(ctx, empty, master, length, id, loadLE(domain, 0, 8));
+}
+
+/// Extract the 32-byte HKDF-SHA-256 pseudorandom key.
+fn hkdfExtract(ctx: Context, salt: Array[byte], material: Array[byte]): Array[byte] {
+    return hmacSha256(ctx, salt, material);
+}
+
+/// Extract the 64-byte HKDF-SHA-512 pseudorandom key.
+fn hkdfExtract512(ctx: Context, salt: Array[byte], material: Array[byte]): Array[byte] {
+    return hmacSha512(ctx, salt, material);
+}
+
+/// RFC 5869 expansion with a one-byte counter. Use temporary storage per
+/// round to bound retained scratch independently of the number of blocks.
+internal fn expand(ctx: Context, key: Array[byte], info: Array[byte], length: int, wide: boolean): Array[byte] {
+    let mut width = 32;
+    if wide {
+        width = 64;
+    }
+    if key.size() < width || length < 0 || length > 255 * width {
+        raise(Error::new("Invalid HKDF key or output size", "EINVAL"));
+    }
+    let output = Array[byte]::ofSize(ctx, length);
+    let mut used = 0;
+    let mut counter = 1;
+    while used < length {
+        lifetime step;
+        let mut prefix = 0;
+        if used > 0 {
+            prefix = width;
+        }
+        let mut input = Array[byte]::ofSize(step, prefix + info.size() + 1);
+        if used > 0 {
+            transfer(input, 0, output, used - width, width);
+        }
+        transfer(input, prefix, info, 0, info.size());
+        input[input.size() - 1] = counter as byte;
+        let mut block: Array[byte];
+        if wide {
+            block = hmacSha512(step, key, input);
+        } else {
+            block = hmacSha256(step, key, input);
+        }
+        let mut size = length - used;
+        if size > width {
+            size = width;
+        }
+        transfer(output, used, block, 0, size);
+        erase(input);
+        erase(block);
+        used += size;
+        counter += 1;
+    }
+    return output;
+}
+
+/// Expand a pseudorandom key into 0 through 8160 bytes using SHA-256.
+fn hkdfExpand(ctx: Context, key: Array[byte], info: Array[byte], length: int): Array[byte] {
+    return expand(ctx, key, info, length, false);
+}
+
+/// Expand a pseudorandom key into 0 through 16320 bytes using SHA-512.
+fn hkdfExpand512(ctx: Context, key: Array[byte], info: Array[byte], length: int): Array[byte] {
+    return expand(ctx, key, info, length, true);
+}
+
+/// Derive purpose-specific keys from high-entropy material with HKDF-SHA-256.
+fn hkdfSha256(
+    ctx: Context,
+    salt: Array[byte],
+    material: Array[byte],
+    info: Array[byte],
+    length: int
+): Array[byte] {
+    let key = hkdfExtract(__local, salt, material);
+    defer erase(key);
+    return hkdfExpand(ctx, key, info, length);
+}
+
+/// Derive purpose-specific keys from high-entropy material with HKDF-SHA-512.
+fn hkdfSha512(
+    ctx: Context,
+    salt: Array[byte],
+    material: Array[byte],
+    info: Array[byte],
+    length: int
+): Array[byte] {
+    let key = hkdfExtract512(__local, salt, material);
+    defer erase(key);
+    return hkdfExpand512(ctx, key, info, length);
+}

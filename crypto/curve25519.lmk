@@ -1,0 +1,227 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/array";
+import "std:crypto/words";
+
+/// Field arithmetic shared by RFC 7748 and RFC 8032. Fifteen radix-2^17
+/// limbs cover exactly 255 bits. Each product before carry fits in int.
+/// All loops over secret limbs have fixed trip counts.
+__library__ final class Field25519 {
+    __library__ public digits: Array[int];
+
+    /// Construct a small nonnegative field element.
+    __library__ public fn small(ctx: Context, n: int): Self {
+        let mut words = Array[int]::ofSize(ctx, 15);
+        words[0] = n;
+        return Self { digits: words };
+    }
+
+    /// Propagate carries including the wrap at 2^255 = 19 mod p. The
+    /// first sweep bounds the top carry, the next two settle the wrap.
+    /// Adding 19 selects a canonical representative if it overflows.
+    exclusive fn normalize(input: Array[int]): Self {
+        let mut words = input;
+        let mut k = 0;
+        while k < 3 {
+            let mut carry = 0;
+            let mut j = 0;
+            while j < 15 {
+                carry += words[j];
+                words[j] = carry & 131071;
+                carry = carry >> 17;
+                j += 1;
+            }
+            words[0] += 19 * carry;
+            k += 1;
+        }
+        let mut carry = 19;
+        let mut i = 0;
+        while i < 15 {
+            carry = (words[i] + carry) >> 17;
+            i += 1;
+        }
+        carry *= 19;
+        i = 0;
+        while i < 15 {
+            carry += words[i];
+            words[i] = carry & 131071;
+            carry = carry >> 17;
+            i += 1;
+        }
+        return Self { digits: words };
+    }
+
+    /// Decode little-endian bytes, ignoring the sign bit of an Edwards point.
+    __library__ public fn decode(ctx: Context, encoded: Array[byte]): Self {
+        let mut words = Array[int]::ofSize(ctx, 15);
+        let mut i = 0;
+        while i < 255 {
+            let bit = ((encoded[i / 8] as int) >> (i % 8)) & 1;
+            words[i / 17] = words[i / 17] | (bit << (i % 17));
+            i += 1;
+        }
+        return Field25519::normalize(words);
+    }
+
+    /// Encode a canonical field value without a sign bit.
+    __library__ public fn encode(this, ctx: Context): Array[byte] {
+        let mut data = Array[byte]::ofSize(ctx, 32);
+        let mut i = 0;
+        while i < 255 {
+            let bit = (this.digits[i / 17] >> (i % 17)) & 1;
+            data[i / 8] = ((data[i / 8] as int) | (bit << (i % 8))) as byte;
+            i += 1;
+        }
+        return data;
+    }
+
+    /// Add reduced field elements.
+    __library__ public fn plus(this, ctx: Context, b: Self): Self {
+        let mut words = Array[int]::ofSize(ctx, 15);
+        let mut i = 0;
+        while i < 15 {
+            words[i] = this.digits[i] + b.digits[i];
+            i += 1;
+        }
+        return Field25519::normalize(words);
+    }
+
+    /// Bias the difference by twice the modulus to avoid negative limbs.
+    __library__ public fn minus(this, ctx: Context, b: Self): Self {
+        let mut words = Array[int]::ofSize(ctx, 15);
+        let mut i = 0;
+        while i < 15 {
+            words[i] = 262142 + this.digits[i] - b.digits[i];
+            i += 1;
+        }
+        words[0] -= 36;
+        return Field25519::normalize(words);
+    }
+
+    /// Multiply with high coefficients folded directly into the low limbs.
+    __library__ public fn mul(this, ctx: Context, b: Self): Self {
+        let mut words = Array[int]::ofSize(ctx, 15);
+        let mut i = 0;
+        while i < 15 {
+            let x = this.digits[i];
+            let mut j = 0;
+            while j < 15 - i {
+                words[i + j] += x * b.digits[j];
+                j += 1;
+            }
+            while j < 15 {
+                words[i + j - 15] += 19 * x * b.digits[j];
+                j += 1;
+            }
+            i += 1;
+        }
+        return Field25519::normalize(words);
+    }
+
+    /// Copy into caller-owned scratch to bound storage across ladder steps.
+    __library__ public fn assign(this, b: Self) {
+        let mut target = this.digits;
+        let mut i = 0;
+        while i < 15 {
+            target[i] = b.digits[i];
+            i += 1;
+        }
+    }
+
+    /// Exchange distinct scratch buffers for bit 1, and preserve both for 0.
+    __library__ public fn swap(this, b: Self, bit: int) {
+        let mask = 0 - bit;
+        let mut x = this.digits;
+        let mut y = b.digits;
+        let mut i = 0;
+        while i < 15 {
+            let changed = (x[i] ^ y[i]) & mask;
+            x[i] = x[i] ^ changed;
+            y[i] = y[i] ^ changed;
+            i += 1;
+        }
+    }
+
+    /// Raise to p-2 for inversion or (p+3)/8 for square root recovery.
+    /// Only the public exponent determines the multiplication schedule.
+    __library__ public fn power(this, ctx: Context, root: boolean): Self {
+        let result = Field25519::small(ctx, 1);
+        let mut i = 254;
+        if root {
+            i = 251;
+        }
+        while i >= 0 {
+            lifetime step;
+            let square = result.mul(step, result);
+            if (root && i != 0) || (!root && i != 2 && i != 4) {
+                result.assign(square.mul(step, this));
+            } else {
+                result.assign(square);
+            }
+            i -= 1;
+        }
+        return result;
+    }
+}
+
+/// RFC 7748 X25519. Reject low-order peer inputs yielding an all-zero
+/// result. Use a protocol KDF that authenticates the public keys before
+/// treating this shared value as session key material.
+fn x25519(ctx: Context, scalar: Array[byte], peer: Array[byte]): Option[Array[byte]] {
+    if scalar.size() != 32 || peer.size() != 32 {
+        return None;
+    }
+    let u = Field25519::decode(__local, peer);
+    let x2 = Field25519::small(__local, 1);
+    let z2 = Field25519::small(__local, 0);
+    let x3 = Field25519::decode(__local, peer);
+    let z3 = Field25519::small(__local, 1);
+    let a24 = Field25519::small(__local, 121665);
+    let mut swap = 0;
+    let mut i = 254;
+    while i >= 0 {
+        lifetime step;
+        let mut bit = ((scalar[i / 8] as int) >> (i % 8)) & 1;
+        if i == 254 {
+            bit = 1;
+        }
+        if i < 3 {
+            bit = 0;
+        }
+        x2.swap(x3, swap ^ bit);
+        z2.swap(z3, swap ^ bit);
+        swap = bit;
+        let a = x2.plus(step, z2);
+        let aa = a.mul(step, a);
+        let b = x2.minus(step, z2);
+        let bb = b.mul(step, b);
+        let e = aa.minus(step, bb);
+        let da = x3.minus(step, z3).mul(step, a);
+        let cb = x3.plus(step, z3).mul(step, b);
+        let sum = da.plus(step, cb);
+        let difference = da.minus(step, cb);
+        x3.assign(sum.mul(step, sum));
+        z3.assign(u.mul(step, difference.mul(step, difference)));
+        x2.assign(aa.mul(step, bb));
+        z2.assign(e.mul(step, aa.plus(step, a24.mul(step, e))));
+        i -= 1;
+    }
+    x2.swap(x3, swap);
+    z2.swap(z3, swap);
+    let output = x2.mul(__local, z2.power(__local, false)).encode(ctx);
+    if equalBytes(output, Array[byte]::ofSize(__local, 32)) {
+        return None;
+    }
+    return Some(output);
+}
+
+/// Derive the 32-byte public Montgomery coordinate from a private scalar.
+fn x25519Public(ctx: Context, scalar: Array[byte]): Array[byte] {
+    if scalar.size() != 32 {
+        raise(Error::new("Expected a 32-byte X25519 scalar", "EINVAL"));
+    }
+    let mut basePoint = Array[byte]::ofSize(__local, 32);
+    basePoint[0] = 9 as byte;
+    return x25519(ctx, scalar, basePoint).unwrap();
+}
