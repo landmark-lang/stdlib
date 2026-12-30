@@ -453,18 +453,21 @@ final class TlsConnection {
     }
 }
 
+/// Copy authenticated bytes directly into the transport reader's free suffix.
+#native("lm_bytes_store")
+internal unsafe fn tlsStore(bytes: Array[byte], start: int, chunk: string): int;
+
 impl TimedStream for TlsConnection {
+    /// Leave TLS input with the provider until authenticated shutdown.
+    __library__ public fn discardPending(this) {}
+
     /// Keep decryption and record buffering inside the TLS session. Copy only
     /// authenticated plaintext into the caller's unused buffer space.
     __library__ public fn readUntil(this, bytes: Array[byte], start: int, deadline: int): int {
-        let mut buffer = bytes;
-        let chunk = await this.read(__local, buffer.size() - start).deadline(__local, deadline);
-        let mut i = 0;
-        while i < chunk.byteLength() {
-            buffer[start + i] = chunk.byteAt(i);
-            i += 1;
+        let chunk = await this.read(__local, bytes.size() - start).deadline(__local, deadline);
+        unsafe {
+            return tlsStore(bytes, start, chunk);
         }
-        return i;
     }
 
     /// Apply one deadline to all encrypted records produced by this write.

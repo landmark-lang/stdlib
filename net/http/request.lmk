@@ -1,0 +1,253 @@
+import "std:io/io";
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:lmk/string";
+import "std:lmk/result";
+import "std:async/group";
+import "std:async/task";
+import "std:net/http/fields";
+import "std:parse/json";
+
+/// One complete request independent of the transport buffer. Both protocol
+/// handlers give the application the same byte-preserving message view.
+final class HttpRequest {
+    exclusive message: any;
+
+    /// Wrap a message allocated by a protocol decoder in its request arena.
+    __library__ public fn decoded(message: any): Self {
+        return Self { message: message };
+    }
+
+    /// Return the method exactly as received, including extension methods.
+    public fn verb(this): string {
+        unsafe {
+            return httpMethod(this.message);
+        }
+    }
+
+    /// Return the original target with its query string.
+    public fn target(this): string {
+        unsafe {
+            return httpTarget(this.message);
+        }
+    }
+
+    /// Return HTTP/1.0, HTTP/1.1 or HTTP/2.
+    public fn version(this): string {
+        unsafe {
+            let n = httpVersion(this.message);
+            if n == 20 {
+                return "HTTP/2";
+            }
+            if n == 10 {
+                return "HTTP/1.0";
+            }
+            return "HTTP/1.1";
+        }
+    }
+
+    /// Read the path without decoding escaped slashes or normalizing dots.
+    /// An absolute target without a path routes to the root.
+    public fn path(this, ctx: Context): string {
+        unsafe {
+            return httpComponent(ctx, this.message, false);
+        }
+    }
+
+    /// Decode query parameters using form conventions. Keys are case-sensitive.
+    public fn query(this, ctx: Context): HttpFields {
+        unsafe {
+            return HttpFields::decode(ctx, httpComponent(ctx, this.message, true));
+        }
+    }
+
+    /// Build a case-insensitive header map. Save it for repeated lookups.
+    /// HTTP/2 exposes the authority as Host and omits pseudo-fields.
+    public fn headers(this, ctx: Context): HttpFields {
+        unsafe {
+            return HttpFields::from(ctx, httpFields(this.message, false), true);
+        }
+    }
+
+    /// Keep trailers separate so they can never override initial headers.
+    public fn trailers(this, ctx: Context): HttpFields {
+        unsafe {
+            return HttpFields::from(ctx, httpFields(this.message, true), true);
+        }
+    }
+
+    /// Return the exact body bytes after transfer framing. No character
+    /// conversion or content decompression is applied.
+    public fn body(this): string {
+        unsafe {
+            return httpBody(this.message);
+        }
+    }
+
+    /// Parse the body as JSON, returning a parse error for invalid input.
+    public fn json(this, ctx: Context): Result[Json, Error] {
+        return Json::parse(ctx, this.body());
+    }
+
+    /// Decode an application/x-www-form-urlencoded body after checking its media type in the handler.
+    public fn form(this, ctx: Context): HttpFields {
+        return HttpFields::decode(ctx, this.body());
+    }
+
+    /// Read one standalone HTTP/1 request. The caller owns the socket.
+    public fn read(mut stream: TcpConnection): HttpRequest {
+        let mut input = HttpInput::new(__local);
+        let request = input.next(stream, 1048576);
+        if request.isNone() {
+            raise(Error::new("Missing HTTP request", "HTTP_REQUEST"));
+        }
+        return request.unwrap();
+    }
+
+    /// Only a fully consumed HTTP/1.1 request can allow another exchange.
+    __library__ public fn canReuse(this): boolean {
+        unsafe {
+            return httpKeep(this.message);
+        }
+    }
+}
+
+/// One bounded buffer per connection. Bytes beyond the current message
+/// remain available to the next exchange, including after chunk trailers.
+__library__ final class HttpInput {
+    exclusive bytes: Array[byte];
+    exclusive first: int;
+    exclusive end: int;
+
+    /// Reserve one request head with one byte of read-ahead.
+    public fn new(ctx: Context): Self {
+        return Self { bytes: Array[byte]::ofSize(ctx, 8193) };
+    }
+
+    /// Use bytes consumed during protocol selection before touching the socket.
+    public fn buffered(bytes: Array[byte], count: int): Self {
+        return Self { bytes: bytes, end: count };
+    }
+
+    /// Compact only when more input is needed. Avoid retaining a new array
+    /// for every fragment, especially when the next message is pipelined.
+    exclusive fn refill[type R == TimedStream](mut this, stream: R, deadline: int): boolean {
+        if this.first > 0 {
+            unsafe {
+                httpCompact(this.bytes, this.first, this.end);
+            }
+            this.end -= this.first;
+            this.first = 0;
+        }
+        let count = stream.readUntil(this.bytes, this.end, deadline);
+        this.end += count;
+        return count > 0;
+    }
+
+    /// Read a complete message. A clean EOF is allowed only between messages.
+    /// Keep absolute deadlines through refills and scan only the three bytes
+    /// that can straddle the header delimiter on a split read.
+    public fn next[type R == TimedStream](mut this, stream: R, limit: int): Option[HttpRequest] {
+        let deadline = monotonicMilliseconds() + 10000;
+        let mut scan = this.first;
+        forever {
+            let mut marker = -1;
+            unsafe {
+                marker = httpFind(this.bytes, scan, this.end, "\r\n\r\n");
+            }
+            if marker >= 0 && marker + 4 - this.first <= 8192 {
+                let mut message: any;
+                unsafe {
+                    message = httpParse(__local, this.bytes, this.first, marker + 4, limit);
+                }
+                this.first = marker + 4;
+                unsafe {
+                    if !httpDone(message) {
+                        let until = monotonicMilliseconds() + 30000;
+                        if httpExpect(message) {
+                            stream.writeUntil("HTTP/1.1 100 Continue\r\n\r\n", until);
+                        }
+                        forever {
+                            this.first = httpFeed(__local, message, this.bytes, this.first, this.end);
+                            if httpDone(message) {
+                                break;
+                            }
+                            if !this.refill(stream, until) {
+                                raise(Error::new("Truncated HTTP body", "HTTP_REQUEST"));
+                            }
+                        }
+                    }
+                }
+                return Some(HttpRequest::decoded(message));
+            }
+            let available = this.end - this.first;
+            if available >= 8192 {
+                raise(Error::new("Oversized HTTP headers", "HTTP_HEADERS"));
+            }
+            scan = 0;
+            if available > 3 {
+                scan = available - 3;
+            }
+            if !this.refill(stream, deadline) {
+                if available == 0 {
+                    break;
+                }
+                raise(Error::new("Incomplete HTTP headers", "HTTP_REQUEST"));
+            }
+        }
+        return None;
+    }
+}
+
+/// Locate a delimiter within the unread portion of the transport buffer.
+#native("lm_bytes_find")
+internal unsafe fn httpFind(bytes: Array[byte], start: int, end: int, marker: string): int;
+
+/// Move an overlapping suffix to the beginning of the same buffer.
+#native("lm_bytes_compact")
+internal unsafe fn httpCompact(bytes: Array[byte], start: int, end: int);
+
+/// Copy and validate the complete request head before consuming any content.
+#native("lm_http_parse")
+internal unsafe fn httpParse(ctx: Context, bytes: Array[byte], start: int, end: int, limit: int): any;
+
+/// Consume a fixed or chunked body in the same arena as its request head.
+#native("lm_http_feed")
+internal unsafe fn httpFeed(ctx: Context, message: any, bytes: Array[byte], start: int, end: int): int;
+
+/// Test whether the final body byte and any trailers have arrived.
+#native("lm_http_done")
+internal unsafe fn httpDone(message: any): boolean;
+
+/// Check for an accepted 100-continue expectation.
+#native("lm_http_expect")
+internal unsafe fn httpExpect(message: any): boolean;
+
+/// Read the parser's persistence decision.
+#native("lm_http_keep")
+internal unsafe fn httpKeep(message: any): boolean;
+
+/// Read the wire version as major times ten plus minor.
+#native("lm_http_version")
+internal unsafe fn httpVersion(message: any): int;
+
+/// Borrow the request method.
+#native("lm_http_method")
+internal unsafe fn httpMethod(message: any): string;
+
+/// Borrow the undecoded target.
+#native("lm_http_target")
+internal unsafe fn httpTarget(message: any): string;
+
+/// Separate the origin path or raw query using byte offsets.
+#native("lm_http_component")
+internal unsafe fn httpComponent(ctx: Context, message: any, query: boolean): string;
+
+/// Borrow the decoded body.
+#native("lm_http_body")
+internal unsafe fn httpBody(message: any): string;
+
+/// Borrow ordered name and value pairs in the message arena.
+#native("lm_http_fields")
+internal unsafe fn httpFields(message: any, trailers: boolean): Array[string];

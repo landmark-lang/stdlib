@@ -1,0 +1,105 @@
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:lmk/core";
+import "std:lmk/string";
+import "std:lmk/result";
+import "std:collection/dictionary";
+
+/// Read-only multimap for HTTP fields and form parameters. Header names use
+/// ASCII case folding. Query and form keys are case-sensitive. Identical
+/// names retain their wire order and values are never comma-joined.
+final class HttpFields {
+    exclusive index: HashMap[string, int];
+    exclusive pairs: Array[string];
+    exclusive links: Array[int];
+    exclusive folded: boolean;
+
+    /// Index the ordered pairs only when requested. Inserting backwards
+    /// builds one linked list per key without copying any field values.
+    __library__ public fn from(ctx: Context, pairs: Array[string], folded: boolean): Self {
+        // Empty maps need neither entropy nor storage.
+        if pairs.size() == 0 {
+            return Self {};
+        }
+        let mut index = HashMap[string, int]::new(ctx);
+        let mut links = Array[int]::ofSize(ctx, pairs.size() / 2);
+        let mut i = pairs.size();
+        while i > 0 {
+            i -= 2;
+            links[i / 2] = index.insert(pairs[i], i).unwrapOr(-1);
+        }
+        return Self { index: index, pairs: pairs, links: links, folded: folded };
+    }
+
+    /// Count all pairs, including duplicate names.
+    public fn size(this): int {
+        return this.pairs.size() / 2;
+    }
+
+    /// Find a key. Empty maps and absent keys have no first pair.
+    exclusive fn first(this, name: string): int {
+        if this.pairs.size() == 0 {
+            return -1;
+        }
+        if this.folded {
+            unsafe {
+                return this.index.get(httpLower(__local, name)).unwrapOr(-1);
+            }
+        }
+        return this.index.get(name).unwrapOr(-1);
+    }
+
+    /// Read the first value, distinguishing an absent key from an empty string.
+    public fn get(this, name: string): Option[string] {
+        let i = this.first(name);
+        if i < 0 {
+            return None;
+        }
+        return Some(this.pairs[i + 1]);
+    }
+
+    /// Copy every value descriptor for a name in wire order.
+    public fn all(this, ctx: Context, name: string): Array[string] {
+        let start = this.first(name);
+        let mut i = start;
+        let mut count = 0;
+        while i >= 0 {
+            count += 1;
+            i = this.links[i / 2];
+        }
+        let mut result = Array[string]::ofSize(ctx, count);
+        i = start;
+        count = 0;
+        while i >= 0 {
+            result[count] = this.pairs[i + 1];
+            count += 1;
+            i = this.links[i / 2];
+        }
+        return result;
+    }
+
+    /// Visit each pair in order, including repeated names.
+    public fn forEach(this, visit: fn(string, string)) {
+        let mut i = 0;
+        while i < this.pairs.size() {
+            visit(this.pairs[i], this.pairs[i + 1]);
+            i += 2;
+        }
+    }
+
+    /// Decode URL-encoded pairs. An invalid percent escape or more than
+    /// 1024 components raises HTTP_PARAMS. A plus denotes a space.
+    public fn decode(ctx: Context, input: string): Self {
+        unsafe {
+            return HttpFields::from(ctx, httpParams(ctx, input), false);
+        }
+    }
+}
+
+/// Fold ASCII letters without applying locale rules.
+#native("lm_http_lower")
+__library__ unsafe fn httpLower(ctx: Context, name: string): string;
+
+/// Split before decoding so escaped delimiters remain part of their value.
+#native("lm_http_params")
+internal unsafe fn httpParams(ctx: Context, data: string): Array[string];

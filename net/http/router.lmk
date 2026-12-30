@@ -1,0 +1,326 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:lmk/string";
+import "std:lmk/result";
+import "std:lmk/memory";
+import "std:collection/linear";
+import "std:lmk/ext/string";
+import "std:net/http/request";
+import "std:net/http/middleware";
+import "std:net/http/response";
+
+/// Internal leaf entry created by HttpRouter.add. Applications register
+/// a callback on the router and give HttpServer the result of handler().
+/// A single HTTP/2 connection may invoke several entries concurrently.
+internal class HttpRoute {
+    /// Case-sensitive method token.
+    public method: string;
+
+    /// Application callback on this listener's loop.
+    public handle: fn(HttpRequest) => HttpResponse;
+}
+
+/// An edge in the compressed byte trie points at one node in the arena.
+/// Children are sorted by their first byte for bounded binary lookup.
+internal class HttpEdge {
+    /// Discriminating byte at the parent depth.
+    public first: byte;
+    /// Index into the contiguous node table.
+    public node: int;
+}
+
+/// The incoming edge covers the bytes from the parent's depth through
+/// depth (exclusive) in sample. A split can occur inside UTF-8, so keep
+/// the original path intact instead of constructing invalid substrings.
+internal class HttpNode {
+    /// Representative path supplying the compressed edge bytes.
+    public sample: string;
+    /// Total path bytes consumed on reaching this node.
+    public depth: int;
+    /// Sorted outgoing edges, distinct by their initial byte.
+    public children: Array[HttpEdge];
+    /// Empty for a shared prefix with no registered endpoint.
+    public routes: Array[HttpRoute];
+
+    /// Return the insertion position of the requested initial byte.
+    public fn position(this, first: byte): int {
+        let mut lo = 0;
+        let mut hi = this.children.size();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if this.children[mid].first < first {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /// Descend iteratively so a deep path never consumes the task stack.
+    /// A shared prefix is not a match until the entire path is consumed.
+    public fn find(nodes: Slice[HttpNode], path: string): Option[Array[HttpRoute]] {
+        let mut node = nodes[0];
+        let mut i = 0;
+        while i < path.byteLength() {
+            let first = path.byteAt(i);
+            let mut pos = 0;
+            if node.children.size() > 1 {
+                pos = node.position(first);
+            }
+            if pos == node.children.size() || node.children[pos].first != first {
+                return None;
+            }
+            node = nodes[node.children[pos].node];
+            // At a terminal, compare the registered path in one bulk
+            // string operation rather than re-reading each remaining byte.
+            if node.depth >= path.byteLength() {
+                if node.depth == path.byteLength() && node.routes.size() > 0 && node.sample == path {
+                    return Some(node.routes);
+                }
+                return None;
+            }
+            i += 1;
+            while i < node.depth {
+                if node.sample.byteAt(i) != path.byteAt(i) {
+                    return None;
+                }
+                i += 1;
+            }
+        }
+        return None;
+    }
+}
+
+/// Register exact paths on one loop. Pass handler() to HttpServer::new
+/// to bind an immutable routing snapshot to all connections on that listener.
+/// Both protocol drivers call it with a complete HttpRequest. A route is an
+/// internal method and callback pair at a terminal node, never a socket.
+/// Query strings are ignored. Escapes and trailing slashes remain distinct.
+final class HttpRouter {
+    exclusive ctx: Context;
+    exclusive pipeline: HttpPipeline;
+    exclusive fallback: Option[fn(HttpRequest) => HttpResponse];
+    // Copies of a builder must share the node count and backing array
+    // together. Otherwise a split in one copy can publish a stale index.
+    exclusive nodes: Ref[List[HttpNode]];
+
+    /// Create the root of an initially empty path trie.
+    public fn new(ctx: Context): Self {
+        let mut nodes: List[HttpNode];
+        nodes.add(HttpNode {});
+        return Self { ctx: ctx, nodes: copy(ctx, nodes) };
+    }
+
+    /// Validate a method token and an exact path before changing the trie.
+    /// OPTIONS alone accepts the asterisk request target.
+    exclusive fn valid(method: string, path: string): boolean {
+        if method.isEmpty() || method == "CONNECT" || path.isEmpty() {
+            return false;
+        }
+        let mut i = 0;
+        while i < method.byteLength() {
+            let c = method.byteAt(i) as int;
+            if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+                let extra = "!#$%&'*+-.^_`|~";
+                let mut j = 0;
+                while j < extra.byteLength() && (extra.byteAt(j) as int) != c {
+                    j += 1;
+                }
+                if j == extra.byteLength() {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        if path == "*" {
+            return method == "OPTIONS";
+        }
+        if (path.byteAt(0) as int) != 47 {
+            return false;
+        }
+        i = 1;
+        while i < path.byteLength() {
+            let c = path.byteAt(i) as int;
+            if c <= 32 || c == 127 || c == 35 || c == 63 {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Insert one path. Splitting keeps the parent edge's index stable.
+    /// Replace child arrays instead of editing storage shared with a listener.
+    exclusive fn terminal(mut this, path: string): int {
+        let mut nodes = this.nodes.deref().unwrap();
+        let mut index = 0;
+        let mut i = 0;
+        while i < path.byteLength() {
+            let mut parent = nodes.get(index);
+            let first = path.byteAt(i);
+            let pos = parent.position(first);
+            let n = parent.children.size();
+            if pos == n || parent.children[pos].first != first {
+                let mut children = Array[HttpEdge]::ofSize(this.ctx, n + 1);
+                let mut j = 0;
+                while j < pos {
+                    children[j] = parent.children[j];
+                    j += 1;
+                }
+                let next = nodes.size();
+                children[pos] = HttpEdge { first: first, node: next };
+                while j < n {
+                    children[j + 1] = parent.children[j];
+                    j += 1;
+                }
+                parent.children = children;
+                nodes.set(index, parent);
+                nodes.add(HttpNode { sample: path, depth: path.byteLength() });
+                this.nodes.set(nodes);
+                return next;
+            }
+            index = parent.children[pos].node;
+            let child = nodes.get(index);
+            i += 1;
+            while i < child.depth && i < path.byteLength() && child.sample.byteAt(i) == path.byteAt(i) {
+                i += 1;
+            }
+            if i < child.depth {
+                let mut branch = Array[HttpEdge]::ofSize(this.ctx, 1);
+                branch[0] = HttpEdge { first: child.sample.byteAt(i), node: nodes.size() };
+                nodes.add(child);
+                nodes.set(index, HttpNode { sample: path, depth: i, children: branch });
+            }
+        }
+        this.nodes.set(nodes);
+        return index;
+    }
+
+    /// Attach a method callback to an exact terminal. Duplicate method and
+    /// path combinations raise HTTP_ROUTE. One terminal can serve many verbs.
+    public fn add(mut this, method: string, path: string, handle: fn(HttpRequest) => HttpResponse) {
+        if !HttpRouter::valid(method, path) {
+            raise(Error::new("Invalid HTTP route", "HTTP_ROUTE"));
+        }
+        let index = this.terminal(path);
+        let mut nodes = this.nodes.deref().unwrap();
+        let mut node = nodes.get(index);
+        let previous = node.routes;
+        let mut routes = Array[HttpRoute]::ofSize(this.ctx, previous.size() + 1);
+        let mut i = 0;
+        while i < previous.size() {
+            if previous[i].method == method {
+                raise(Error::new("Duplicate HTTP route", "HTTP_ROUTE"));
+            }
+            routes[i] = previous[i];
+            i += 1;
+        }
+        routes[i] = HttpRoute { method: method, handle: handle };
+        node.routes = routes;
+        node.sample = path;
+        nodes.set(index, node);
+    }
+
+    /// Apply middleware to every route, including fallbacks and automatic
+    /// responses. Register before calling handler to build the chain once.
+    public fn use(mut this, layer: fn(HttpRequest, fn(HttpRequest) => HttpResponse) => HttpResponse) {
+        this.pipeline.use(this.ctx, layer);
+    }
+
+    /// Delegate otherwise unmatched paths or methods to another handler.
+    /// Explicit registrations and automatic HEAD and OPTIONS take precedence.
+    public fn catchAll(mut this, handle: fn(HttpRequest) => HttpResponse) {
+        this.fallback = Some(handle);
+    }
+
+    /// Capture the paths, middleware and fallback once per listener.
+    /// A later registration affects only handlers built after that change.
+    public fn handler(this): fn(HttpRequest) => HttpResponse {
+        let snapshot = this.nodes.deref().unwrap().toArray(__local);
+        return this.bind(snapshot.slice(0, snapshot.size()));
+    }
+
+    /// Both transient dispatch and installed handlers use identical lookup.
+    exclusive fn bind(this, nodes: Slice[HttpNode]): fn(HttpRequest) => HttpResponse {
+        let fallback = this.fallback;
+        return this.pipeline.wrap(fn(request: HttpRequest): HttpResponse {
+            return HttpRouter::route(fallback, request, HttpNode::find(nodes, request.path(__local)));
+        });
+    }
+
+    /// Dispatch against the current registrations, including middleware.
+    public fn dispatch(this, request: HttpRequest): HttpResponse {
+        let handle = this.bind(this.nodes.deref().unwrap().view());
+        return handle(request);
+    }
+
+    /// Explicit HEAD and OPTIONS take priority over automatic responses.
+    /// GET supplies HEAD by default. A known path advertises allowed methods
+    /// on automatic OPTIONS and on a 405 response.
+    exclusive fn route(
+        fallback: Option[fn(HttpRequest) => HttpResponse],
+        request: HttpRequest,
+        found: Option[Array[HttpRoute]]
+    ): HttpResponse {
+        if found.isNone() {
+            if fallback.isSome() {
+                let handle = fallback.unwrap();
+                return handle(request);
+            }
+            return HttpResponse::empty(404);
+        }
+        let routes = found.unwrap();
+        let method = request.verb();
+        let mut get = -1;
+        let mut head = false;
+        let mut options = false;
+        let mut i = 0;
+        while i < routes.size() {
+            let route = routes[i];
+            if method == route.method {
+                let handle = route.handle;
+                return handle(request);
+            }
+            if route.method == "GET" {
+                get = i;
+            }
+            if route.method == "HEAD" {
+                head = true;
+            }
+            if route.method == "OPTIONS" {
+                options = true;
+            }
+            i += 1;
+        }
+        if method == "HEAD" && get >= 0 {
+            let handle = routes[get].handle;
+            return handle(request);
+        }
+        if method != "OPTIONS" && fallback.isSome() {
+            let handle = fallback.unwrap();
+            return handle(request);
+        }
+        let mut allow = StringBuilder::create(__local);
+        i = 0;
+        while i < routes.size() {
+            if i > 0 {
+                allow.add(", ");
+            }
+            allow.add(routes[i].method);
+            i += 1;
+        }
+        if get >= 0 && !head {
+            allow.add(", HEAD");
+        }
+        if !options {
+            allow.add(", OPTIONS");
+        }
+        let mut code = 405;
+        if method == "OPTIONS" {
+            code = 204;
+        }
+        return HttpResponse::empty(code).withHeader(__local, "Allow", allow.finish(__local));
+    }
+}

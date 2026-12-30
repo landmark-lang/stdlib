@@ -1,0 +1,401 @@
+import "std:async/group";
+import "std:async/sync";
+import "std:async/task";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/core";
+import "std:lmk/string";
+import "std:io/io";
+import "std:net/tls";
+import "std:lmk/array";
+import "std:net/http2";
+import "std:net/http/request";
+import "std:net/http/response";
+
+/// Serve HTTP on the calling event loop. By default each connection carries
+/// one HTTP/1 request. Use start(limit, maxRequests) to enable HTTP/1.1 reuse
+/// or startDual(limit, maxRequests) to also accept multiplexed HTTP/2 streams.
+///
+/// The handler can be an ordinary function or HttpRouter.handler(). The
+/// server owns transport, deadlines and response framing. An installed router
+/// owns method selection and middleware and never accepts sockets itself.
+/// Construct one router per worker before starting its server.
+///
+/// Construction binds the listener. Calling start runs the accept loop. Each
+/// accepted connection gets a task on that loop, so one client waiting for I/O
+/// leaves the loop free to serve others. A long computation in the handler
+/// still delays every client on this worker.
+///
+/// For parallel execution, construct a server inside each Thread::start entry
+/// with the same address, fixed port and reusePort enabled. The OS chooses a
+/// listener for each connection. The socket and TLS state stay on that worker.
+final class HttpServer {
+    exclusive listener: TcpListener;
+    // None selects plain TCP for every connection on this listener.
+    exclusive tls: Option[TlsConfig];
+    exclusive bodyLimit: int;
+    exclusive handler: fn(HttpRequest) => HttpResponse;
+
+    /// Bind a plain HTTP listener with the default TCP options.
+    /// @param address Numeric IP address. Use 127.0.0.1 for local clients only.
+    /// @param port TCP port. Zero asks the OS to choose a free port.
+    /// @param backlog Requested OS queue length for connections awaiting acceptance.
+    /// @param handler Function called once for each accepted request.
+    public fn new(
+        address: string,
+        port: uint16,
+        backlog: int,
+        handler: fn(HttpRequest) => HttpResponse
+    ): HttpServer {
+        return HttpServer::new(address, port, backlog, TcpListenOptions {}, handler);
+    }
+
+    /// Bind with explicit TCP options. All constructors use this binding path
+    /// so plain HTTP and HTTPS apply the same backlog and port sharing rules.
+    public fn new(
+        address: string,
+        port: uint16,
+        backlog: int,
+        options: TcpListenOptions,
+        handler: fn(HttpRequest) => HttpResponse
+    ): HttpServer {
+        // Await the bind here so callers learn of a port conflict before starting the loop.
+        let listener = await TcpListener::listen(__local, address, port as int, backlog, options);
+        return HttpServer { listener: listener, tls: None, bodyLimit: 1048576, handler: handler };
+    }
+
+    /// Bind plain HTTP on every IPv4 interface, including non-loopback interfaces.
+    /// @param port TCP port, or zero to let the OS choose.
+    /// @param backlog Requested queue length for pending connections.
+    /// @param handler Function that produces the response for a request.
+    public fn new(port: uint16, backlog: int, handler: fn(HttpRequest) => HttpResponse): HttpServer {
+        return HttpServer::new("0.0.0.0", port, backlog, handler);
+    }
+
+    /// Bind an HTTPS listener with the default TCP options.
+    /// @param address Numeric IP address to bind.
+    /// @param port TCP port, or zero to let the OS choose.
+    /// @param backlog Requested queue length for pending connections.
+    /// @param tls Server credentials and handshake settings for this worker.
+    /// @param handler Function that receives the request after TLS decryption.
+    public fn new(
+        address: string,
+        port: uint16,
+        backlog: int,
+        tls: TlsOptions,
+        handler: fn(HttpRequest) => HttpResponse
+    ): HttpServer {
+        return HttpServer::new(address, port, backlog, tls, TcpListenOptions {}, handler);
+    }
+
+    /// Load TLS credentials once on this worker, then bind its TCP listener.
+    /// Each connection uses the same configuration to create a fresh TLS session.
+    public fn new(
+        address: string,
+        port: uint16,
+        backlog: int,
+        tls: TlsOptions,
+        options: TcpListenOptions,
+        handler: fn(HttpRequest) => HttpResponse
+    ): HttpServer {
+        // Reject invalid credentials before opening a port that cannot serve clients.
+        let config = TlsConfig::server(__local, tls);
+        let mut self = HttpServer::new(address, port, backlog, options, handler);
+
+        // The accept loop starts later, so no client can bypass the handshake here.
+        self.tls = Some(config);
+        return self;
+    }
+
+    /// Bind HTTPS on every IPv4 interface, including non-loopback interfaces.
+    /// @param port TCP port, or zero to let the OS choose.
+    /// @param backlog Requested queue length for pending connections.
+    /// @param tls Server credentials and handshake settings for this worker.
+    /// @param handler Function that receives the request after TLS decryption.
+    public fn new(
+        port: uint16,
+        backlog: int,
+        tls: TlsOptions,
+        handler: fn(HttpRequest) => HttpResponse
+    ): HttpServer {
+        return HttpServer::new("0.0.0.0", port, backlog, tls, handler);
+    }
+
+    /// Bound decoded request bodies before starting. Zero allows only empty
+    /// bodies. The default is one MiB and the maximum is eight MiB.
+    public fn setBodyLimit(mut this, bytes: int) {
+        if bytes < 0 || bytes > 8388608 {
+            raise(Error::new("Invalid HTTP body limit", "EINVAL"));
+        }
+        this.bodyLimit = bytes;
+    }
+
+    /// Return the chosen port after binding to zero.
+    public fn localPort(this): int {
+        return this.listener.localPort();
+    }
+
+    /// Stop accepting on this listener. Already accepted sockets have their own
+    /// handles. Closing the listener does not wait for those sessions to finish.
+    public fn close(this) {
+        this.listener.close();
+    }
+
+    /// Serve up to 64 concurrent clients on this worker. This default bounds
+    /// the number of live sessions even when the caller supplies only a backlog.
+    public fn start(mut this) {
+        this.start(64);
+    }
+
+    /// Run the accept loop until interrupted or an accept fails.
+    /// @param limit Maximum concurrent sessions on this worker, including TLS handshakes.
+    public fn start(mut this, limit: int) {
+        this.start(limit, 1);
+    }
+
+    /// Serve up to maxRequests sequential requests on each accepted connection.
+    /// The client may request an earlier close. A connection holds one permit
+    /// until shutdown, including while waiting for the next header section.
+    /// @param limit Maximum concurrent connections, including handshakes.
+    /// @param maxRequests Positive request cap. One disables persistent connections.
+    public fn start(mut this, limit: int, maxRequests: int) {
+        this.run(limit, maxRequests, plainHttp, secureHttp);
+    }
+
+    /// Serve HTTP/1 and HTTP/2 on one port. Plain TCP recognizes the client
+    /// preface. For TLS set protocols to ["h2", "http/1.1"] in TlsOptions.
+    /// The cap counts requests across streams, including reset streams.
+    public fn startDual(mut this, limit: int, maxRequests: int) {
+        this.run(limit, maxRequests, plainDual, secureDual);
+    }
+
+    /// Pass protocol handlers explicitly so HTTP/1-only programs have no
+    /// reference to the optional nghttp2 provider in their linked code.
+    exclusive fn run(
+        this,
+        limit: int,
+        maxRequests: int,
+        plain: fn(HttpServer, TcpConnection, int),
+        secure: fn(HttpServer, TlsConnection, int)
+    ) {
+        /*
+         * Two limits govern admission. The OS holds connections
+         * waiting for accept, subject to the requested backlog. The semaphore
+         * limits how many sessions this loop takes on at once. Acquiring first
+         * leaves excess clients in the OS queue. This bounds the number of
+         * tasks and request buffers a burst of connections can create.
+         *
+         * The accept loop owns the listener. Each spawned task owns one
+         * accepted connection and returns its permit when it exits. The task
+         * retains its session arena while it runs, so ending the iteration
+         * releases the loop's reference without invalidating the socket.
+         *
+         * An accept error ends this loop and reaches the caller. An error
+         * serving one client stays inside its task. This loop does not collect
+         * session results or join outstanding tasks when the listener closes.
+         */
+
+        // Cover invalid limits, cancellation and listener failures with one cleanup path.
+        defer this.close();
+
+        // A zero-permit loop could never accept its first client to release a permit.
+        if limit < 1 || maxRequests < 1 {
+            raise(Error::new("Expected positive HTTP concurrency and request limits", "EINVAL"));
+        }
+
+        // All session closures on this loop share one count and the same server handles.
+        let slots = Semaphore::new(__local, limit);
+        let server = this;
+        forever {
+            // Keep per-client allocations out of the long-lived accept loop's arena.
+            lifetime session;
+
+            // Wait for capacity before taking another connection from the listener.
+            slots.acquire();
+            // This loop only accepts one client at a time. Park it directly
+            // so cancellation also withdraws its pending accept immediately.
+            let socket = server.listener.acceptSession(session);
+
+            // Awaiting this task here would serialize all clients behind the slowest one.
+            let task = spawn(
+                session,
+                fn() {
+                    // Return the permit even if a read, handler or write fails.
+                    defer slots.release();
+
+                    // Isolate per-client errors from the listener and the other sessions.
+                    let outcome = try(server.serve(socket, maxRequests, plain, secure));
+                }
+            );
+        }
+    }
+
+    /// Serve one connection on its accepting loop, including any subsequent requests.
+    exclusive fn serve(
+        this,
+        socket: TcpConnection,
+        maxRequests: int,
+        plain: fn(HttpServer, TcpConnection, int),
+        secure: fn(HttpServer, TlsConnection, int)
+    ): Unit {
+        /*
+         * Both transports use the same request reader and response policy.
+         * Their ownership and shutdown rules differ. Once the TLS handshake
+         * starts, only the TLS stream may use the socket. A plain connection
+         * remains the responsibility of this function.
+         *
+         * Give each I/O phase its own time budget. Handshake and shutdown
+         * each get five seconds. The reader allows ten seconds for the whole
+         * header section and the write gets another ten seconds. These bounds
+         * limit how long a slow peer can occupy a permit. They do not impose
+         * an overall deadline on the handler or the entire session.
+         */
+        if this.tls.isSome() {
+            // TLS closes the transport on handshake failure. Never retry as plain HTTP.
+            let stream = await this.tls.unwrap().accept(__local, socket).timeout(__local, 5000);
+            defer stream.close();
+
+            // All I/O stays inside TLS, including reads of pipelined requests.
+            secure(this, stream, maxRequests);
+
+            // Send close_notify before the deferred close releases the TLS session.
+            await stream.shutdown(__local).timeout(__local, 5000);
+        } else {
+            // Plain TCP has no wrapper to release the socket on failure.
+            defer socket.close();
+            plain(this, socket, maxRequests);
+
+            // All replies have completed. Signal EOF and close in one operation.
+            // The deferred close also covers early returns and is safe to repeat.
+            socket.finishSession(monotonicMilliseconds() + 5000);
+        }
+        return Unit::default();
+    }
+
+    /// Serialize exchanges on one connection. The reader can hold a partial
+    /// next request, but only one application handler runs at a time.
+    internal fn requests[type S == TimedStream](this, stream: S, maxRequests: int, input: HttpInput) {
+        let mut session = HttpSession { input: input, limit: this.bodyLimit, handler: this.handler };
+        let mut remaining = maxRequests;
+        while remaining > 0 {
+            remaining -= 1;
+            if !session.exchange(stream, remaining > 0) {
+                break;
+            }
+        }
+    }
+    /// Pass the same handler and per-request budget to each independent stream.
+    internal fn multiplex[type S == TimedStream](this, stream: S, maxRequests: int, bytes: Array[byte], count: int) {
+        Http2Session::run(stream, bytes, count, maxRequests, this.bodyLimit, this.handler);
+    }
+}
+
+/// Keep the HTTP/1-only path free of protocol detection and provider setup.
+internal fn plainHttp(server: HttpServer, socket: TcpConnection, cap: int) {
+    server.requests(socket, cap, HttpInput::new(__local));
+}
+
+/// Reject ALPN selections for which this listener has no decoder.
+internal fn secureHttp(server: HttpServer, stream: TlsConnection, cap: int) {
+    let protocol = stream.protocol(__local);
+    if protocol != "" && protocol != "http/1.1" {
+        raise(Error::new("Unexpected application protocol", "HTTP_PROTOCOL"));
+    }
+    server.requests(stream, cap, HttpInput::new(__local));
+}
+
+/// TLS never sniffs plaintext. Only negotiated h2 starts a binary session.
+internal fn secureDual(server: HttpServer, stream: TlsConnection, cap: int) {
+    if stream.protocol(__local) == "h2" {
+        server.multiplex(stream, cap, Array[byte]::ofSize(__local, 16384), 0);
+    } else {
+        secureHttp(server, stream, cap);
+    }
+}
+
+/// Compare the cleartext preface across fragmented reads. A mismatch
+/// immediately returns every byte, including read-ahead, to the HTTP/1 reader.
+internal fn plainDual(server: HttpServer, socket: TcpConnection, cap: int) {
+    let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let bytes = Array[byte]::ofSize(__local, 8193);
+    let deadline = monotonicMilliseconds() + 10000;
+    let mut n = 0;
+    let mut i = 0;
+    while i < preface.byteLength() {
+        let read = socket.readUntil(bytes, n, deadline);
+        if read == 0 {
+            return;
+        }
+        n += read;
+        while i < n && i < preface.byteLength() {
+            if bytes[i] != preface.byteAt(i) {
+                server.requests(socket, cap, HttpInput::buffered(bytes, n));
+                return;
+            }
+            i += 1;
+        }
+    }
+    server.multiplex(socket, cap, bytes, n);
+}
+
+/// Keep only the input buffer and handler between exchanges. Per-request
+/// strings and tasks belong to the exchange frame and can retire after write.
+internal class HttpSession {
+    public input: HttpInput;
+    public limit: int;
+    public handler: fn(HttpRequest) => HttpResponse;
+
+    /// Process one request and return true only after a complete reusable reply.
+    internal fn exchange[type S == TimedStream](mut this, stream: S, allowMore: boolean): boolean {
+        /*
+         * Use a fresh frame for every request. Reading the next message only
+         * after the write completes preserves pipelined response order and
+         * bounds the number of application responses buffered per client.
+         *
+         * Protocol errors get a final response and close. A transport error
+         * or timeout propagates to the session cleanup because the stream
+         * may no longer be writable. Clean EOF needs no response.
+         */
+        let parsed = try(this.input.next(stream, this.limit));
+        let mut keep = false;
+        let mut reply = "";
+        if parsed.isErr() {
+            let error = parsed.unwrapErr();
+            let code = error.code();
+            let mut status = 400;
+            if code == "HTTP_BODY" {
+                status = 413;
+            } else if code == "HTTP_HEADERS" {
+                status = 431;
+            } else if code == "HTTP_EXPECT" {
+                status = 417;
+            } else if code == "HTTP_TUNNEL" {
+                status = 501;
+            } else if code != "HTTP_REQUEST" {
+                raise(error);
+            }
+            reply = HttpResponse::empty(status).render(__local, false, false);
+        } else {
+            let incoming = parsed.unwrap();
+            if incoming.isNone() {
+                return false;
+            }
+            let request = incoming.unwrap();
+            keep = allowMore && request.canReuse();
+            let handle = this.handler;
+            let rendered = try(handle(request).render(__local, request.verb() == "HEAD", keep));
+            if rendered.isErr() {
+                // Never expose a handler failure or emit a partially validated response.
+                keep = false;
+                reply = HttpResponse::empty(500).render(__local, false, false);
+            } else {
+                reply = rendered.unwrap();
+            }
+        }
+        let sent = stream.writeUntil(reply, monotonicMilliseconds() + 10000);
+        if parsed.isErr() {
+            stream.discardPending();
+        }
+        return keep && sent == reply.byteLength();
+    }
+}

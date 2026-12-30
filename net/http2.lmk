@@ -1,0 +1,207 @@
+import "std:lmk/core";
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/memory";
+import "std:lmk/result";
+import "std:lmk/string";
+import "std:io/io";
+import "std:async/task";
+import "std:async/group";
+import "std:async/sync";
+import "std:net/http/request";
+import "std:net/http/response";
+
+/// One connection, many independently scheduled requests. Only the session
+/// owner feeds frames and writes the socket. Handler tasks submit complete
+/// responses synchronously and wake the owner when output becomes available.
+__library__ final class Http2Session {
+    exclusive wire: any;
+    exclusive wake: Condition;
+    exclusive handle: fn(HttpRequest) => HttpResponse;
+
+    /// Start with any bytes read while selecting the protocol. The reader
+    /// borrows one buffer at a time. It cannot overwrite input until the
+    /// owner has consumed it and released the permit. A handler finishing
+    /// while the reader is parked wakes the writer independently.
+    public fn run[type S == TimedStream](
+        stream: S,
+        input: Array[byte],
+        count: int,
+        maxRequests: int,
+        limit: int,
+        handle: fn(HttpRequest) => HttpResponse
+    ) {
+        let mut wire: any;
+        unsafe {
+            wire = h2Open(__local, maxRequests, limit);
+        }
+        let session = Http2Session { wire: wire, wake: Condition::new(__local), handle: handle };
+        defer session.close();
+        let free = Semaphore::new(__local, 0);
+        let available = copy(__local, count);
+        let reader = spawn(
+            __local,
+            fn() {
+                defer session.wake.notifyAll();
+                forever {
+                    free.acquire();
+                    let mut deadline = 0;
+                    unsafe {
+                        deadline = h2Deadline(wire);
+                    }
+                    let size = stream.readUntil(input, 0, deadline);
+                    if size == 0 {
+                        break;
+                    }
+                    available.set(size);
+                    session.wake.notifyAll();
+                }
+            }
+        );
+        defer reader.cancel();
+        let mut pending = false;
+        forever {
+            // Observe before checking shared state to avoid losing a completion
+            // between the final write and the next wait.
+            let ticket = session.wake.generation();
+            let size = available.deref().unwrap();
+            if size > 0 {
+                unsafe {
+                    h2Feed(wire, input, size);
+                }
+                available.set(0);
+                pending = false;
+                session.dispatch();
+            }
+            session.flush(stream);
+            if reader.isCompleted() {
+                break;
+            }
+            unsafe {
+                if !h2Live(wire) {
+                    break;
+                }
+            }
+            if !pending {
+                pending = true;
+                free.release();
+            }
+            session.wake.wait(ticket);
+        }
+    }
+
+    /// Each stream gets a short-lived task and a cancellation token tied
+    /// to peer resets. No list of completed tasks accumulates on the session.
+    exclusive fn dispatch(this) {
+        let session = this;
+        forever {
+            lifetime job;
+            let mut id = 0;
+            unsafe {
+                id = h2Ready(this.wire);
+            }
+            if id == 0 {
+                break;
+            }
+            unsafe {
+                let request = HttpRequest::decoded(h2Take(job, this.wire, id));
+                let token = h2Token(this.wire, id);
+                let task = spawn(job, fn() {
+                    session.respond(id, request);
+                }).withCancellation(token);
+            }
+        }
+    }
+
+    /// Report an application failure only to its own stream. The provider
+    /// copies response bytes that must survive flow-control suspension.
+    exclusive fn respond(this, id: int, request: HttpRequest) {
+        defer this.wake.notifyAll();
+        let handler = this.handle;
+        let outcome = try(handler(request));
+        let response = outcome.unwrapOr(HttpResponse::empty(500));
+        unsafe {
+            h2Reply(
+                this.wire,
+                id,
+                response.status(),
+                response.contentType(),
+                response.fields(),
+                response.body()
+            );
+        }
+    }
+
+    /// Release each output buffer after its write. Only this task writes,
+    /// so an interleaved handler can never splice bytes into a frame.
+    exclusive fn flush[type S == TimedStream](this, stream: S) {
+        let deadline = monotonicMilliseconds() + 10000;
+        forever {
+            lifetime batch;
+            let mut bytes = "";
+            unsafe {
+                bytes = h2Drain(batch, this.wire);
+            }
+            if bytes.isEmpty() {
+                break;
+            }
+            if stream.writeUntil(bytes, deadline) != bytes.byteLength() {
+                raise(Error::new("Incomplete HTTP/2 frame", "EIO"));
+            }
+        }
+    }
+
+    /// Cancel outstanding handlers and release provider state exactly once.
+    exclusive fn close(this) {
+        unsafe {
+            h2Close(this.wire);
+        }
+    }
+}
+
+/// Construct a server-side HTTP/2 session and queue its initial SETTINGS.
+#native("lm_h2_open")
+internal unsafe fn h2Open(ctx: Context, requests: int, limit: int): any;
+
+/// Feed a fragment of the client preface or frame sequence.
+#native("lm_h2_feed")
+internal unsafe fn h2Feed(wire: any, bytes: Array[byte], count: int);
+
+/// Return one complete, undispatched stream ID or zero.
+#native("lm_h2_ready")
+internal unsafe fn h2Ready(wire: any): int;
+
+/// Keep a completed request alive in the application task.
+#native("lm_h2_take")
+internal unsafe fn h2Take(ctx: Context, wire: any, id: int): any;
+
+/// Observe resets and connection shutdown for this stream.
+#native("lm_h2_token")
+internal unsafe fn h2Token(wire: any, id: int): CancellationToken;
+
+/// Queue response headers and any flow-controlled DATA.
+#native("lm_h2_reply")
+internal unsafe fn h2Reply(
+    wire: any,
+    id: int,
+    status: int,
+    media: string,
+    fields: Array[string],
+    body: string
+);
+
+/// Copy the next batch of outgoing bytes before yielding.
+#native("lm_h2_drain")
+internal unsafe fn h2Drain(ctx: Context, wire: any): string;
+
+/// Check whether a draining session still needs transport I/O.
+#native("lm_h2_live")
+internal unsafe fn h2Live(wire: any): boolean;
+
+/// Bound the next read by the oldest incomplete stream or idle deadline.
+#native("lm_h2_deadline")
+internal unsafe fn h2Deadline(wire: any): int;
+
+/// Release the session and all outstanding stream references.
+#native("lm_h2_close")
+internal unsafe fn h2Close(wire: any);

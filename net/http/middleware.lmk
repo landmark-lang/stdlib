@@ -1,0 +1,57 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:net/http/request";
+import "std:net/http/response";
+
+/// Middleware receives the current request and a continuation. Return a
+/// response directly to stop the chain, or call next(request) and inspect
+/// or replace the response it returns. Both functions may suspend.
+internal class HttpLayer {
+    /// One application-defined interceptor.
+    public invoke: fn(HttpRequest, fn(HttpRequest) => HttpResponse) => HttpResponse;
+
+    /// Bind a continuation once when building the handler. Each call has
+    /// its own stack, with no shared cursor between concurrent streams.
+    public fn wrap(this, next: fn(HttpRequest) => HttpResponse): fn(HttpRequest) => HttpResponse {
+        let invoke = this.invoke;
+        return fn(request: HttpRequest): HttpResponse {
+            return invoke(request, next);
+        };
+    }
+}
+
+/// Compose handlers independently of a router. A pipeline can wrap one
+/// route, a group of routes or the top-level handler of another framework.
+final class HttpPipeline {
+    exclusive layers: Array[HttpLayer];
+
+    /// Append a layer. Existing handlers retain the chain they were built with.
+    public fn use(
+        mut this,
+        ctx: Context,
+        layer: fn(HttpRequest, fn(HttpRequest) => HttpResponse) => HttpResponse
+    ) {
+        let n = this.layers.size();
+        let mut layers = Array[HttpLayer]::ofSize(ctx, n + 1);
+        let mut i = 0;
+        while i < n {
+            layers[i] = this.layers[i];
+            i += 1;
+        }
+        layers[n] = HttpLayer { invoke: layer };
+        this.layers = layers;
+    }
+
+    /// Compose in reverse so requests enter in registration order and
+    /// responses pass back through the same layers in reverse order.
+    public fn wrap(this, terminal: fn(HttpRequest) => HttpResponse): fn(HttpRequest) => HttpResponse {
+        let mut handler = terminal;
+        let mut i = this.layers.size();
+        while i > 0 {
+            i -= 1;
+            handler = this.layers[i].wrap(handler);
+        }
+        return handler;
+    }
+}

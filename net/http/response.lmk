@@ -1,0 +1,110 @@
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/array";
+import "std:lmk/string";
+import "std:lmk/result";
+import "std:net/http/fields";
+
+/// A complete representation shared by HTTP/1 and HTTP/2. The protocol
+/// writer owns framing and suppresses content when the status or HEAD requires it.
+final class HttpResponse {
+    exclusive code: int;
+    exclusive media: string;
+    exclusive content: string;
+    exclusive extra: Array[string];
+
+    /// Construct a final response with an explicit media type and raw bytes.
+    /// Use an empty media type to omit Content-Type.
+    public fn new(status: int, media: string, body: string): Self {
+        return Self { code: status, media: media, content: body };
+    }
+
+    /// Construct a successful UTF-8 text reply.
+    public fn text(content: string): Self {
+        return HttpResponse::text(200, content);
+    }
+
+    /// Construct a UTF-8 text reply with a custom status.
+    public fn text(status: int, content: string): Self {
+        return HttpResponse::new(status, "text/plain; charset=utf-8", content);
+    }
+
+    /// Send already serialized JSON.
+    public fn json(status: int, content: string): Self {
+        return HttpResponse::new(status, "application/json", content);
+    }
+
+    /// Return an empty response, for example 204 or 304.
+    public fn empty(status: int): Self {
+        return HttpResponse::new(status, "", "");
+    }
+
+    /// Append a field to a new response, preserving repeated Set-Cookie lines.
+    /// The writer rejects invalid names, control bytes and reserved framing fields.
+    public fn withHeader(this, ctx: Context, name: string, value: string): Self {
+        let n = this.extra.size();
+        if n >= 200 {
+            raise(Error::new("Too many response fields", "HTTP_RESPONSE"));
+        }
+        let mut fields = Array[string]::ofSize(ctx, n + 2);
+        let mut i = 0;
+        while i < n {
+            fields[i] = this.extra[i];
+            i += 1;
+        }
+        unsafe {
+            fields[n] = httpLower(ctx, name);
+        }
+        fields[n + 1] = value;
+        return Self {
+            code: this.code,
+            media: this.media,
+            content: this.content,
+            extra: fields
+        };
+    }
+
+    /// Read the final response status.
+    public fn status(this): int {
+        return this.code;
+    }
+
+    /// Read the media type supplied to the constructor.
+    public fn contentType(this): string {
+        return this.media;
+    }
+
+    /// Access the representation before HEAD suppression.
+    public fn body(this): string {
+        return this.content;
+    }
+
+    /// Index application fields without synthesizing transport headers.
+    public fn headers(this, ctx: Context): HttpFields {
+        return HttpFields::from(ctx, this.extra, true);
+    }
+
+    /// Borrow ordered application pairs for the HTTP/2 encoder.
+    __library__ public fn fields(this): Array[string] {
+        return this.extra;
+    }
+
+    /// Serialize a complete HTTP/1 response for a single transport write.
+    __library__ public fn render(this, ctx: Context, head: boolean, keepAlive: boolean): string {
+        unsafe {
+            return httpRender(ctx, this.code, this.media, this.extra, this.content, head, keepAlive);
+        }
+    }
+}
+
+/// Validate all application metadata before producing observable bytes.
+#native("lm_http_render")
+internal unsafe fn httpRender(
+    ctx: Context,
+    status: int,
+    media: string,
+    fields: Array[string],
+    body: string,
+    head: boolean,
+    keep: boolean
+): string;
