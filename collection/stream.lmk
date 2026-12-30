@@ -72,6 +72,22 @@ impl Slice {
             return Some(items[i]);
         });
     }
+
+    /// Traverse the slice from its last element to its first without copying. The cursor lives
+    /// in `ctx`; writes to unread elements remain visible. An empty slice yields no elements.
+    public fn streamReversed(this, ctx: Context): Stream[T] {
+        let items = this;
+        let position = copy(ctx, items.size() - 1);
+        return LazyIterator[T]::from(fn(): Option[T] {
+            let i = position.deref().unwrap();
+            if i < 0 {
+                return None;
+            }
+            let result = Some(items[i]);
+            position.set(i - 1);
+            return result;
+        });
+    }
 }
 
 impl Array {
