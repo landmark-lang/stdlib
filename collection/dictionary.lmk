@@ -255,7 +255,7 @@ class HashSet[type K == HashKey] {
 
     /// Test whether an equal key is present.
     public fn contains(this, key: K): boolean {
-        return this.items.get(key).isSome();
+        return this.items.tryGet(key).isSome();
     }
 
     /// Add `key` and return `true` only if it was absent.
@@ -293,7 +293,7 @@ class OwnedHashMap[type K == HashKey, type V != ReferenceType] {
 
     /// Check membership without exposing an alias to the stored resource.
     public fn contains(this, key: K): boolean {
-        return this.items.get(key).isSome();
+        return this.items.tryGet(key).isSome();
     }
 
     /// Consume a live, unlocked box and invalidate all previous aliases.
@@ -349,7 +349,7 @@ impl Droppable for OwnedHashMap {
 impl IndexedCollection[K, V] for HashMap {
     /// Return whether an equal key is present in the map.
     public fn contains(this, key: K): boolean {
-        return this.get(key).isSome();
+        return this.tryGet(key).isSome();
     }
 
     /// Read the value associated with `key` using `collection[key]`.
@@ -365,6 +365,6 @@ impl IndexedCollection[K, V] for HashMap {
 
     /// Store `value` using `collection[key] = value`.
     public fn set(mut this, key: K, value: V) {
-        return this.insert(key, value);
+        this.insert(key, value);
     }
 }

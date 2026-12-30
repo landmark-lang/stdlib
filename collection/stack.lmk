@@ -80,7 +80,7 @@ final class Stack[type T] {
         this.data = next;
     }
 
-	/// Traverse the stack in reverse index order without.
+    /// Traverse the stack in reverse index order without.
     public fn stream(this, ctx: Context): Stream[T] {
         return this.data.slice(0, this.count).streamReversed(ctx);
     }

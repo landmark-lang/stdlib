@@ -43,10 +43,10 @@ final class HttpFields {
         }
         if this.folded {
             unsafe {
-                return this.index.get(httpLower(__local, name)).unwrapOr(-1);
+                return this.index.tryGet(httpLower(__local, name)).unwrapOr(-1);
             }
         }
-        return this.index.get(name).unwrapOr(-1);
+        return this.index.tryGet(name).unwrapOr(-1);
     }
 
     /// Read the first value, distinguishing an absent key from an empty string.
