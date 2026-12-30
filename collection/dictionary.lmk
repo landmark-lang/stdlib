@@ -7,6 +7,7 @@ import "std:lmk/string";
 import "std:lmk/result";
 import "std:collection/stream";
 import "std:crypto/random";
+import "std:lmk/collection";
 
 import "std:lmk/compare";
 
@@ -108,7 +109,7 @@ class HashMap[type K == HashKey, type V] {
     }
 
     /// Return the value associated with `key`, or `None` if absent.
-    public fn get(this, key: K): Option[V] {
+    public fn tryGet(this, key: K): Option[V] {
         let data = this.table.deref().unwrap();
         let code = this.hash(key);
         let mut link = data.buckets[code % data.buckets.size()];
@@ -220,6 +221,22 @@ class HashMap[type K == HashKey, type V] {
         }
         return keys.stream(ctx);
     }
+
+    /// Call `visit` once for each key-value pair in unspecified order. Do not modify the map
+    /// from the callback.
+    public fn forEach(this, visit: fn(K, V)) {
+        let data = this.table.deref().unwrap();
+        let mut bucket = 0;
+        while bucket < data.buckets.size() {
+            let mut link = data.buckets[bucket];
+            while link != 0 {
+                let slot = data.slots[link - 1];
+                visit(slot.key, slot.value);
+                link = slot.link;
+            }
+            bucket += 1;
+        }
+    }
 }
 
 /// A set of distinct keys backed by a seeded hash table. Copies share membership changes.
@@ -326,5 +343,28 @@ impl Droppable for OwnedHashMap {
     /// Release all entries that were neither removed nor replaced.
     internal fn drop(this) {
         this.drain();
+    }
+}
+
+impl IndexedCollection[K, V] for HashMap {
+    /// Return whether an equal key is present in the map.
+    public fn contains(this, key: K): boolean {
+        return this.get(key).isSome();
+    }
+
+    /// Read the value associated with `key` using `collection[key]`.
+    public fn get(this, key: K): V {
+        let item = this.tryGet(key);
+
+        if item.isNone() {
+            panic("No such key inside of this collection");
+        }
+
+        return item.unwrap();
+    }
+
+    /// Store `value` using `collection[key] = value`.
+    public fn set(mut this, key: K, value: V) {
+        return this.insert(key, value);
     }
 }

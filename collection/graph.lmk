@@ -1,0 +1,628 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/array";
+import "std:lmk/string";
+
+import "std:lmk/memory";
+import "std:math/util";
+
+import "std:collection/linear";
+import "std:collection/stream";
+import "std:collection/dictionary";
+import "std:collection/deque";
+import "std:collection/stack";
+
+/// Error raised when a graph operation requires a missing vertex or valid graph structure.
+final class GraphException {
+    exclusive detail: string;
+
+    public fn new(message: string): Self {
+        return Self { detail: message };
+    }
+}
+
+impl RuntimeError for GraphException {
+    public fn message(this): string {
+        return this.detail;
+    }
+
+    public fn stackTrace(this): string {
+        return "";
+    }
+
+    public fn code(this): string {
+        return "GRAPH";
+    }
+}
+
+internal class GraphTraversal[type T == HashKey] {
+    exclusive adjacency: HashMap[T, HashMap[T, float64]];
+    exclusive breadthFirst: boolean;
+    exclusive queue: VecDeque[T];
+    exclusive stack: Stack[T];
+    exclusive visited: HashSet[T];
+
+    public fn new(adjacency: HashMap[T, HashMap[T, float64]], start: T, breadthFirst: boolean): Self {
+        let mut queue: VecDeque[T];
+        let mut stack = Stack[T]::new(0, 2);
+        let mut visited = HashSet[T]::new(__object);
+        if breadthFirst {
+            visited.insert(start);
+            queue.pushBack(start);
+        } else {
+            stack.push(start);
+        }
+        return Self {
+            adjacency: adjacency,
+            breadthFirst: breadthFirst,
+            queue: queue,
+            stack: stack,
+            visited: visited,
+        };
+    }
+
+    public fn next(mut this): Option[T] {
+        if this.breadthFirst {
+            if this.queue.size() == 0 {
+                return None;
+            }
+            let current = this.queue.popFront().unwrap();
+            let neighbors = this.adjacency.get(current).unwrap();
+            let mut keys = neighbors.keys(__object);
+            let mut item = keys.next();
+            while item.isSome() {
+                let next = item.unwrap();
+                if this.visited.insert(next) {
+                    this.queue.pushBack(next);
+                }
+                item = keys.next();
+            }
+            return Some(current);
+        }
+
+        while this.stack.size() > 0 {
+            let current = this.stack.pop().unwrap();
+            if this.visited.insert(current) {
+                let neighbors = this.adjacency.get(current).unwrap();
+                let mut keys = neighbors.keys(__object);
+                let mut item = keys.next();
+                let mut pending: List[T];
+                while item.isSome() {
+                    pending.add(item.unwrap());
+                    item = keys.next();
+                }
+                let mut i = pending.size();
+                while i > 0 {
+                    i -= 1;
+                    let next = pending[i].unwrap();
+                    if !this.visited.contains(next) {
+                        this.stack.push(next);
+                    }
+                }
+                return Some(current);
+            }
+        }
+        return None;
+    }
+
+    public fn stream(this, ctx: Context): Stream[T] {
+        let state: Ref[GraphTraversal[T]] = copy(ctx, this);
+        return LazyIterator[T]::from(fn(): Option[T] {
+            let mut traversal = state.deref().unwrap();
+            let item = traversal.next();
+            state.set(traversal);
+            return item;
+        });
+    }
+}
+
+/// Represents a weighted directed edge to a target vertex.
+final class Edge[type T] {
+    exclusive rawTarget: T;
+    exclusive rawWeight: float64;
+
+    public fn new(data: T, weight: float64): Self {
+        return Self {
+            rawTarget: data,
+            rawWeight: weight,
+        };
+    }
+
+    public fn new(data: T): Self {
+        return new(data, 1.0);
+    }
+
+    /// Return the destination vertex.
+    public fn target(this): T {
+        return this.rawTarget;
+    }
+
+    /// Return the edge weight.
+    public fn weight(this): float64 {
+        return this.rawWeight;
+    }
+}
+
+impl Comparable for Edge {
+    /// Test whether `this > other`.
+    #operator(">")
+    public fn greater(this, other: Self): boolean {
+        return this.rawWeight > other.rawWeight;
+    }
+
+    /// Test whether `this < other`.
+    #operator("<")
+    public fn lesser(this, other: Self): boolean {
+        return this.rawWeight < other.rawWeight;
+    }
+
+    /// Test whether `this == other`.
+    #operator("==")
+    public fn equals(this, other: Self): boolean {
+        return this.rawWeight == other.rawWeight && this.rawTarget == other.rawTarget;
+    }
+}
+
+/// Result of a shortest path query containing the ordered vertices and total cost.
+final class PathResult[type T] {
+    exclusive rawPath: List[T];
+    exclusive rawCost: float64;
+
+    internal public fn new(path: List[T], cost: float64): Self {
+        return Self {
+            rawPath: path,
+            rawCost: cost,
+        };
+    }
+
+    /// Return the vertices in the shortest path, from start to goal.
+    public fn path(this): List[T] {
+        return this.rawPath;
+    }
+
+    /// Return the total cost of the path.
+    public fn totalCost(this): float64 {
+        return this.rawCost;
+    }
+}
+
+class Graph[type T == HashKey] {
+    exclusive directed: boolean;
+    exclusive adj: HashMap[T, HashMap[T, float64]];
+
+    public fn new(ctx: Context, directed: boolean): Self {
+        let data = HashMap[T, HashMap[T, float64]]::new(ctx);
+        return Self {
+            adj: data,
+            directed: directed,
+        };
+    }
+
+    public fn new(ctx: Context): Self {
+        return Graph[T]::new(ctx, true);
+    }
+
+    public fn vertices(this): Stream[T] {
+        return this.adj.keys(__object);
+    }
+
+    public fn vertexCount(this): int {
+        return this.adj.size();
+    }
+
+    public fn edgeCount(this): int {
+        let mut total: Ref[int] = copy(__object, 0);
+        let mut selfLoops: Ref[int] = copy(__object, 0);
+
+        this.adj.forEach(fn(source: T, neighbors: HashMap[T, float64]) {
+            total.set(total.deref().unwrap() + neighbors.size());
+            if (!this.directed && neighbors.contains(source)) {
+                selfLoops.set(selfLoops.deref().unwrap() + 1);
+            }
+        });
+
+        if this.directed {
+            return total.deref().unwrap();
+        }
+
+        let floatTotal = total.deref().unwrap() as float64;
+        let looped = selfLoops.deref().unwrap() as float64;
+        return floor((floatTotal + looped) / 2) as int;
+    }
+
+    /// Add `vertex` if the graph does not already contain it.
+    public fn addVertex(mut this, vertex: T) {
+        if !this.adj.contains(vertex) {
+            this.adj.insert(vertex, HashMap[T, float64]::new(__object));
+        }
+    }
+
+    /// Add or replace the directed edge from `source` to `target`.
+    /// Missing endpoints are added automatically. Weights must be finite.
+    public fn addEdge(mut this, source: T, target: T, weight: float64) {
+        if !isFinite(weight) {
+            raise(GraphException::new("Edge weight must be finite"));
+        }
+        this.addVertex(source);
+        this.addVertex(target);
+
+        let mut neighbors = this.adj.get(source).unwrap();
+        neighbors.insert(target, weight);
+        this.adj.insert(source, neighbors);
+        if !this.directed {
+            let mut reverse = this.adj.get(target).unwrap();
+            reverse.insert(source, weight);
+            this.adj.insert(target, reverse);
+        }
+    }
+
+    /// Add or replace an edge with weight `1.0`.
+    public fn addEdge(mut this, source: T, target: T) {
+        this.addEdge(source, target, 1.0);
+    }
+
+    /// Remove the edge from `source` to `target`, returning whether it existed.
+    public fn removeEdge(mut this, source: T, target: T): boolean {
+        let maybeNeighbors = this.adj.get(source);
+        if maybeNeighbors.isNone() {
+            return false;
+        }
+        let mut neighbors = maybeNeighbors.unwrap();
+        let removed = neighbors.remove(target).isSome();
+        if !this.directed {
+            let maybeReverse = this.adj.get(target);
+            if maybeReverse.isSome() {
+                let mut reverse = maybeReverse.unwrap();
+                reverse.remove(source);
+            }
+        }
+        return removed;
+    }
+
+    /// Remove `vertex` and all edges entering or leaving it.
+    public fn removeVertex(mut this, vertex: T): boolean {
+        if !this.adj.contains(vertex) {
+            return false;
+        }
+        this.adj.remove(vertex);
+        let mut vertices = this.adj.keys(__object);
+        let mut item = vertices.next();
+        while item.isSome() {
+            let mut neighbors = this.adj.get(item.unwrap()).unwrap();
+            neighbors.remove(vertex);
+            item = vertices.next();
+        }
+        return true;
+    }
+
+    /// Test whether `vertex` is present.
+    public fn hasVertex(this, vertex: T): boolean {
+        return this.adj.contains(vertex);
+    }
+
+    /// Test whether the directed edge from `source` to `target` is present.
+    public fn hasEdge(this, source: T, target: T): boolean {
+        let neighbors = this.adj.get(source);
+        return neighbors.isSome() && neighbors.unwrap().contains(target);
+    }
+
+    /// Return the weight of an edge, or `None` when the edge is absent.
+    public fn getEdgeWeight(this, source: T, target: T): Option[float64] {
+        let neighbors = this.adj.get(source);
+        if neighbors.isNone() {
+            return None;
+        }
+        return neighbors.unwrap().get(target);
+    }
+
+    /// Return the outgoing edges from `vertex`. Raise GraphException if it is absent.
+    public fn getNeighbors(this, vertex: T): List[Edge[T]] {
+        let maybeNeighbors = this.adj.get(vertex);
+        if maybeNeighbors.isNone() {
+            raise(GraphException::new("Vertex does not exist in the graph"));
+        }
+        let neighbors = maybeNeighbors.unwrap();
+        let mut edges: List[Edge[T]];
+        let mut keys = neighbors.keys(__object);
+        let mut item = keys.next();
+        while item.isSome() {
+            let target = item.unwrap();
+            edges.add(Edge[T]::new(target, neighbors.get(target).unwrap()));
+            item = keys.next();
+        }
+        return edges;
+    }
+
+    /// Return a breadth-first traversal beginning at `start`.
+    /// Raises GraphException if the start vertex is absent.
+    public fn bfs(this, start: T): Stream[T] {
+        if !this.adj.contains(start) {
+            raise(GraphException::new("Start vertex not found"));
+        }
+        return GraphTraversal[T]::new(this.adj, start, true).stream(__object);
+    }
+
+    /// Return an iterative depth-first traversal beginning at `start`.
+    /// Raises GraphException if the start vertex is absent.
+    public fn dfs(this, start: T): Stream[T] {
+        if !this.adj.contains(start) {
+            raise(GraphException::new("Start vertex not found"));
+        }
+        return GraphTraversal[T]::new(this.adj, start, false).stream(__object);
+    }
+
+    /// Find a shortest path using Dijkstra's algorithm. Returns `None` when the goal is unreachable.
+    /// Raises GraphException if either endpoint is absent or a reachable negative edge is found.
+    public fn shortestPath(this, start: T, goal: T): Option[PathResult[T]] {
+        if !this.adj.contains(start) || !this.adj.contains(goal) {
+            raise(GraphException::new("Both start and goal vertices must exist"));
+        }
+
+        let mut vertices: List[T];
+        let mut keys = this.adj.keys(__object);
+        let mut item = keys.next();
+        while item.isSome() {
+            vertices.add(item.unwrap());
+            item = keys.next();
+        }
+
+        let mut distances = HashMap[T, float64]::new(__object);
+        let mut previous = HashMap[T, T]::new(__object);
+        let mut unvisited = HashSet[T]::new(__object);
+        let mut reached = HashSet[T]::new(__object);
+        let mut i = 0;
+        while i < vertices.size() {
+            let vertex = vertices[i].unwrap();
+            distances.insert(vertex, float64::max());
+            unvisited.insert(vertex);
+            i += 1;
+        }
+        distances.insert(start, 0.0);
+        reached.insert(start);
+
+        while unvisited.size() > 0 {
+            let mut best: Option[T] = None;
+            let mut bestDistance = float64::max();
+            i = 0;
+            while i < vertices.size() {
+                let vertex = vertices[i].unwrap();
+                if unvisited.contains(vertex) && reached.contains(vertex) {
+                    let distance = distances.get(vertex).unwrap();
+                    if best.isNone() || distance < bestDistance {
+                        best = Some(vertex);
+                        bestDistance = distance;
+                    }
+                }
+                i += 1;
+            }
+            if best.isNone() {
+                break;
+            }
+            let current = best.unwrap();
+            unvisited.remove(current);
+            if current.keyEquals(goal) {
+                break;
+            }
+
+            let neighbors = this.adj.get(current).unwrap();
+            let mut targets = neighbors.keys(__object);
+            let mut targetItem = targets.next();
+            while targetItem.isSome() {
+                let target = targetItem.unwrap();
+                let weight = neighbors.get(target).unwrap();
+                if weight < 0.0 {
+                    raise(GraphException::new("Dijkstra's algorithm does not support negative edge weights"));
+                }
+                if unvisited.contains(target) {
+                    let nextDistance = bestDistance + weight;
+                    if isFinite(nextDistance) && (!reached.contains(target) || nextDistance < distances.get(target).unwrap()) {
+                        distances.insert(target, nextDistance);
+                        reached.insert(target);
+                        previous.insert(target, current);
+                    }
+                }
+                targetItem = targets.next();
+            }
+        }
+
+        if !reached.contains(goal) {
+            return None;
+        }
+        let mut reversed: List[T];
+        let mut current = goal;
+        reversed.add(current);
+        while !current.keyEquals(start) {
+            let parent = previous.get(current);
+            if parent.isNone() {
+                return None;
+            }
+            current = parent.unwrap();
+            reversed.add(current);
+        }
+        let mut path: List[T];
+        i = reversed.size();
+        while i > 0 {
+            i -= 1;
+            path.add(reversed[i].unwrap());
+        }
+        return Some(PathResult[T]::new(path, distances.get(goal).unwrap()));
+    }
+
+    /// Return a topological order, raising GraphException if the graph is undirected or cyclic.
+    public fn topologicalSort(this): List[T] {
+        if !this.directed {
+            raise(GraphException::new("Topological sort is only valid for directed graphs"));
+        }
+        let order = this.topologicalOrder();
+        if order.size() != this.vertexCount() {
+            raise(GraphException::new("Graph contains a cycle; topological sort is impossible"));
+        }
+        return order;
+    }
+
+    exclusive fn topologicalOrder(this): List[T] {
+        let mut indegree = HashMap[T, int]::new(__object);
+        let mut vertices = this.adj.keys(__object);
+        let mut item = vertices.next();
+        while item.isSome() {
+            indegree.insert(item.unwrap(), 0);
+            item = vertices.next();
+        }
+
+        vertices = this.adj.keys(__object);
+        item = vertices.next();
+        while item.isSome() {
+            let source = item.unwrap();
+            let neighbors = this.adj.get(source).unwrap();
+            let mut targets = neighbors.keys(__object);
+            let mut target = targets.next();
+            while target.isSome() {
+                let key = target.unwrap();
+                indegree.insert(key, indegree.get(key).unwrap() + 1);
+                target = targets.next();
+            }
+            item = vertices.next();
+        }
+
+        let mut queue: VecDeque[T];
+        vertices = this.adj.keys(__object);
+        item = vertices.next();
+        while item.isSome() {
+            let vertex = item.unwrap();
+            if indegree.get(vertex).unwrap() == 0 {
+                queue.pushBack(vertex);
+            }
+            item = vertices.next();
+        }
+        let mut order: List[T];
+        while queue.size() > 0 {
+            let source = queue.popFront().unwrap();
+            order.add(source);
+            let neighbors = this.adj.get(source).unwrap();
+            let mut targets = neighbors.keys(__object);
+            let mut target = targets.next();
+            while target.isSome() {
+                let key = target.unwrap();
+                let degree = indegree.get(key).unwrap() - 1;
+                indegree.insert(key, degree);
+                if degree == 0 {
+                    queue.pushBack(key);
+                }
+                target = targets.next();
+            }
+        }
+        return order;
+    }
+
+    /// Return whether the graph contains a cycle.
+    public fn hasCycle(this): boolean {
+        if this.directed {
+            return this.topologicalOrder().size() != this.vertexCount();
+        }
+        let mut visited = HashSet[T]::new(__object);
+        let mut parents = HashMap[T, T]::new(__object);
+        let mut vertices = this.adj.keys(__object);
+        let mut item = vertices.next();
+        while item.isSome() {
+            let start = item.unwrap();
+            if !visited.contains(start) {
+                let mut stack = Stack[T]::new(0, 2);
+                visited.insert(start);
+                stack.push(start);
+                while stack.size() > 0 {
+                    let current = stack.pop().unwrap();
+                    let neighbors = this.adj.get(current).unwrap();
+                    let mut targets = neighbors.keys(__object);
+                    let mut target = targets.next();
+                    while target.isSome() {
+                        let next = target.unwrap();
+                        if next.keyEquals(current) {
+                            return true;
+                        }
+                        if !visited.contains(next) {
+                            visited.insert(next);
+                            parents.insert(next, current);
+                            stack.push(next);
+                        } else {
+                            let parent = parents.get(current);
+                            if parent.isNone() || !next.keyEquals(parent.unwrap()) {
+                                return true;
+                            }
+                        }
+                        target = targets.next();
+                    }
+                }
+            }
+            item = vertices.next();
+        }
+        return false;
+    }
+
+    /// Return connected components, treating directed edges as undirected connections.
+    public fn connectedComponents(this): List[List[T]] {
+        let mut components: List[List[T]];
+        let mut visited = HashSet[T]::new(__object);
+        let mut vertices: List[T];
+        let mut vertexStream = this.adj.keys(__object);
+        let mut vertexItem = vertexStream.next();
+
+		while vertexItem.isSome() {
+            vertices.add(vertexItem.unwrap());
+            vertexItem = vertexStream.next();
+        }
+
+        let mut i = 0;
+        while i < vertices.size() {
+            let start = vertices[i].unwrap();
+            
+			if !visited.contains(start) {
+                let mut component: List[T];
+                let mut stack = Stack[T]::new(0, 2);
+                
+				visited.insert(start);
+                stack.push(start);
+                
+				while stack.size() > 0 {
+                    let current = stack.pop().unwrap();
+                    component.add(current);
+                    let neighbors = this.adj.get(current).unwrap();
+                    let mut targets = neighbors.keys(__object);
+                    let mut target = targets.next();
+                    
+					while target.isSome() {
+                        let next = target.unwrap();
+                        if visited.insert(next) {
+                            stack.push(next);
+                        }
+                        target = targets.next();
+                    }
+
+					if this.directed {
+                        let mut candidates = vertices.stream(__object);
+                        let mut candidate = candidates.next();
+                        while candidate.isSome() {
+                            let incoming = candidate.unwrap();
+                            if this.hasEdge(incoming, current) && visited.insert(incoming) {
+                                stack.push(incoming);
+                            }
+                            candidate = candidates.next();
+                        }
+                    }
+                }
+                components.add(component);
+            }
+            i += 1;
+        }
+        return components;
+    }
+
+    /// Describe whether the graph is directed and report its vertex and edge counts.
+    public fn toString(this): string {
+        let mut kind = "Undirected";
+        if this.directed {
+            kind = "Directed";
+        }
+        return "<{0} Graph: {1} vertices, {2} edges>".format(__local, [kind, this.vertexCount(), this.edgeCount()]);
+    }
+}
