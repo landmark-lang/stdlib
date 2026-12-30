@@ -1,0 +1,87 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/array";
+
+import "std:collection/stream";
+
+/// A last-in, first-out collection backed by a growable array.
+final class Stack[type T] {
+    exclusive data: Array[T];
+    exclusive count: int;
+    exclusive growthFactor: int;
+
+    /// Create a stack with the requested initial capacity and growth factor.
+    /// @param initialCapacity Number of elements the stack can hold before growing.
+    /// @param growthFactor Growth factor setting retained by the stack.
+    public fn new(initialCapacity: int, growthFactor: int): Stack[T] {
+        let data = Array[T]::ofSize(__local, initialCapacity);
+        return Stack[T] {
+            data: data,
+            count: 0,
+            growthFactor: growthFactor,
+        };
+    }
+
+    /// Return the number of items currently in the stack, excluding spare capacity.
+    public fn size(this): int {
+        return this.count;
+    }
+
+    /// Add `item` to the top of the stack, growing the backing array when full.
+    public fn push(mut this, item: T) {
+        if this.count == this.data.size() {
+            let mut next = Array[T]::ofSize(__object, this.count * 2 + 4);
+            let mut i = 0;
+            while i < this.count {
+                next[i] = this.data[i];
+                i += 1;
+            }
+            this.data = next;
+        }
+        this.data[this.count] = item;
+        this.count += 1;
+    }
+
+    /// Remove and return the top item, or `None` when the stack is empty.
+    public fn pop(mut this): Option[T] {
+        if this.count == 0 {
+            return None;
+        }
+
+        this.count -= 1;
+        let element = this.data[this.count];
+        return Some(element);
+    }
+
+    /// Preview and return the top item, or `None` when the stack is empty.
+    public fn peek(mut this): Option[T] {
+        if this.count == 0 {
+            return None;
+        }
+
+        let element = this.data[this.count - 1];
+        return Some(element);
+    }
+
+    /// Resize the backing array to exactly the number of items currently in the stack.
+    /// The items remain in stack order. Does nothing when capacity already matches the item count.
+    public fn compact(mut this) {
+        if this.count == this.data.size() {
+            return;
+        }
+
+        let mut next = Array[T]::ofSize(__object, this.count);
+        let mut i = 0;
+        while i < this.count {
+            next[i] = this.data[i];
+            i += 1;
+        }
+        this.data = next;
+    }
+
+	/// Traverse the stack in reverse index order without.
+    public fn stream(this, ctx: Context): Stream[T] {
+        return this.data.slice(0, this.count).streamReversed(ctx);
+    }
+}
