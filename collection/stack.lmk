@@ -12,16 +12,26 @@ final class Stack[type T] {
     exclusive growthFactor: int;
 
     /// Create a stack with the requested initial capacity and growth factor.
-    /// @param initialCapacity Number of elements the stack can hold before growing.
+    ///
+	/// @param ctx The memory context we are operating from
+	/// @param initialCapacity Number of elements the stack can hold before growing.
     /// @param growthFactor Growth factor setting retained by the stack.
-    public fn new(initialCapacity: int, growthFactor: int): Stack[T] {
+    public fn new(ctx: Context, initialCapacity: int, growthFactor: int): Self {
         let data = Array[T]::ofSize(__local, initialCapacity);
-        return Stack[T] {
+        return Self {
             data: data,
             count: 0,
             growthFactor: growthFactor,
         };
     }
+
+	public fn new(ctx: Context, initialCapacity: int, growthFactor: int): Self {
+		return Self::new(ctx, initialCapacity, 2);
+	}
+
+	public fn new(ctx: Context) {
+		return Self::new(ctx, 16);
+	}
 
     /// Return the number of items currently in the stack, excluding spare capacity.
     public fn size(this): int {
@@ -31,7 +41,7 @@ final class Stack[type T] {
     /// Add `item` to the top of the stack, growing the backing array when full.
     public fn push(mut this, item: T) {
         if this.count == this.data.size() {
-            let mut next = Array[T]::ofSize(__object, this.count * 2 + 4);
+            let mut next = Array[T]::ofSize(__object, this.count * this.growthFactor + 4);
             let mut i = 0;
             while i < this.count {
                 next[i] = this.data[i];

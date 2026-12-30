@@ -1,14 +1,27 @@
 // The default hosted prelude extends the same core used by small libraries.
 import "std:core";
+
+// For foundational utilities
 import "std:lmk/env";
+import "std:lmk/reflection";
+
+// The reusable async 
 import "std:async/task";
 import "std:async/timer";
+import "std:async/event";
+import "std:async/group";
+import "std:async/worker";
+import "std:async/thread";
+
+// Collections
 import "std:collection/linear";
 import "std:collection/dictionary";
 import "std:collection/ordered";
 import "std:collection/stream";
+
+// For I/O programming
 import "std:io/io";
-import "std:lmk/reflection";
-import "std:async/group";
-import "std:async/worker";
-import "std:async/thread";
+import "std:io/buffer";
+import "std:io/process";
+import "std:io/path";
+import "std:io/library";

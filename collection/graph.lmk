@@ -49,7 +49,7 @@ internal class GraphTraversal[type T == HashKey] {
 
     public fn new(adjacency: HashMap[T, HashMap[T, float64]], start: T, breadthFirst: boolean): Self {
         let mut queue: VecDeque[T];
-        let mut stack = Stack[T]::new(0, 2);
+        let mut stack = Stack[T]::new(__object, 0, 2);
         let mut visited = HashSet[T]::new(__object);
         if breadthFirst {
             visited.insert(start);
@@ -539,7 +539,7 @@ class Graph[type T == HashKey] {
         while item.isSome() {
             let start = item.unwrap();
             if !visited.contains(start) {
-                let mut stack = Stack[T]::new(0, 2);
+                let mut stack = Stack[T]::new(__object, 0, 2);
                 visited.insert(start);
                 stack.push(start);
                 while stack.size() > 0 {
@@ -590,7 +590,7 @@ class Graph[type T == HashKey] {
 
             if !visited.contains(start) {
                 let mut component: List[T];
-                let mut stack = Stack[T]::new(0, 2);
+                let mut stack = Stack[T]::new(__object, 0, 2);
 
                 visited.insert(start);
                 stack.push(start);
