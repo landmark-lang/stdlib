@@ -1,0 +1,17 @@
+import "std:lmk/core";
+import "std:lmk/string";
+
+/// Build target selected by lmc. All three queries are constants even at -O0.
+final class Target {
+    /// Operating system of the generated program, for example "macos", "linux" or "windows".
+    #intrinsic("target_os")
+    public fn os(): string;
+
+    /// Instruction set of the generated program, for example "aarch64" or "x86_64".
+    #intrinsic("target_arch")
+    public fn arch(): string;
+
+    /// True when compiling a freestanding image without hosted runtime services.
+    #intrinsic("target_freestanding")
+    public fn freestanding(): boolean;
+}
