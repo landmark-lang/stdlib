@@ -26,6 +26,7 @@ A Landmark program starts in `main`. Functions describe work, classes group data
   - [Middleware and catch-all routes](#middleware-and-catch-all-routes)
   - [Serving HTTP/1.1 and HTTP/2 together](#serving-http11-and-http2-together)
   - [TLS streams](#tls-streams)
+- [Compression and decompression](#compression-and-decompression)
 - [Randomness, encoding and cryptography](#randomness-encoding-and-cryptography)
   - [Hashing a message in parts](#hashing-a-message-in-parts)
   - [Encapsulating a shared key](#encapsulating-a-shared-key)
@@ -204,6 +205,31 @@ fn main() {
 
 `Train` carries a line name and a duration. The pattern `Train(_, duration)` ignores the name and binds the second field. Each variant has an arm, and all three arms produce an `int`. The program prints `18`.
 
+A match evaluates the subject once. Cover every variant or finish with a catch-all. Use `_` to ignore the remaining values. Use a lowercase name to bind the whole enum value when another operation needs it.
+
+```landmark
+fn distance(value: Option[int]): int {
+    return match value {
+        Some(n) => n,
+        _ => 0,
+    };
+}
+
+fn describe(value: Option[int]): string {
+    return match value {
+        None => "unknown",
+        available => available.unwrap() as string,
+    };
+}
+
+fn main() {
+    let trip = Option[int]::Some(18);
+    Console::printLine(describe(trip));
+}
+```
+
+In `Some(n)`, the binding `n` has type `int`. In the second match, `available` has type `Option[int]`. Each binding is immutable and lives only inside its arm. A declared variant name takes precedence over a binding. An unknown uppercase constructor is an error. The compiler rejects duplicate variants, missing cases and arms after a catch-all. The same pattern rules apply during `comptime` evaluation.
+
 ## Optional values and errors
 
 `Option[T]` describes a value that may be absent. `Some(value)` carries a `T` and `None` represents absence. A zero-initialized option is `None`.
@@ -280,7 +306,7 @@ fn main() {
 }
 ```
 
-`Self` stands for `Odometer` inside the class. The constructor builds a value with a field initializer. The caller can read the distance through `reading()`, which returns `14` after the trip.
+`Self` stands for `Odometer` inside the class and its implementations. A method can call `Self::new(10)` to invoke the static constructor. Inside a generic type such as `Box[T]`, `Self` retains the type arguments, so `Option[Self]` means `Option[Box[T]]`. Use `this` to read the current instance. The constructor builds a value with a field initializer. The caller can read the distance through `reading()`, which returns `14` after the trip.
 
 | Declaration | Where it can be used |
 | --- | --- |
@@ -1164,6 +1190,35 @@ The variants are `Linux`, `Darwin`, `Windows`, `FreeBSD`, `OpenBSD`, `NetBSD`, `
 `System::name(ctx)` returns the original system name. `OperatingSystem::fromName(name)` classifies that string, and `os.name()` gives the canonical spelling. For example, both `Windows_NT` and `MINGW32_NT-10.0` map to `OperatingSystem::Windows`. Unrecognized names yield `Unknown`. A failed system query raises an error.
 
 Import `std:io/process` to read `Process::id()`, `parentId()` and `usage(ctx)`. Send a signal to a live child with `child.sendSignal(number)` or to a positive process ID with `Signal::send(pid, number)`. Signal zero checks reachability. An open terminal reports its window size with `columns()` and `rows()`.
+
+## Compression and decompression
+
+Import `std:compression` to compress binary data. Choose the same format at both ends of a transfer. Each format has a `compress(ctx, data)` function returning `Array[byte]` and a `decompress(ctx, data, maxBytes)` function returning `Result[Array[byte], Error]`.
+
+| Type | Data format | Integrity check |
+| --- | --- | --- |
+| `Deflate` | Raw DEFLATE blocks (RFC 1951) | The surrounding protocol supplies any checksum |
+| `Zlib` | Zlib header and DEFLATE stream (RFC 1950) | Adler-32 |
+| `Gzip` | One or more gzip members (RFC 1952) | CRC-32 and uncompressed size per member |
+
+```landmark
+import "std:compression";
+
+fn main() {
+    let message = "Landmark 🌊 Landmark 🌊 Landmark 🌊";
+    let packed = Gzip::compress(__local, message.bytes(__local));
+    let result = Gzip::decompress(__local, packed, 4096);
+    let text = match result {
+        Okay(bytes) => string::fromUtf8(__local, bytes).unwrapOr("Invalid UTF-8"),
+        Err(problem) => problem.message(),
+    };
+    Console::printLine(text);
+}
+```
+
+The example allows at most 4096 bytes of output. Choose a limit appropriate to the message you are expecting. For concatenated gzip members, the limit applies to their combined output. A negative limit or a stream that would exceed the limit returns an error with code `COMPRESSION_LIMIT`. A limit of zero accepts only an empty decoded message.
+
+Invalid headers, truncated blocks, bad checksums and trailing garbage return `COMPRESSION_DATA`. Zlib streams that require a preset dictionary are unsupported. The decoder accepts stored blocks and both fixed and dynamic Huffman trees. The encoder chooses between stored blocks and fixed Huffman codes. These functions process complete buffers and allocate the returned bytes in `ctx`. Compressed bytes can contain zeroes and invalid UTF-8. Decode them before interpreting them as text.
 
 ## Randomness, encoding and cryptography
 

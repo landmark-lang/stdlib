@@ -1,0 +1,742 @@
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/core";
+import "std:lmk/integer";
+import "std:lmk/result";
+import "std:lmk/string";
+
+/// Raw DEFLATE streams (RFC 1951). Supply framing separately when a protocol requires it.
+final class Deflate {
+    /// Encode one complete stream using a 32 KiB history and fixed Huffman or stored blocks.
+    public fn compress(ctx: Context, data: Array[byte]): Array[byte] {
+        return packDeflate(ctx, data, 0);
+    }
+
+    /// Decode exactly one stream. Reject trailing bytes or output beyond maxBytes.
+    public fn decompress(ctx: Context, data: Array[byte], maxBytes: int): Result[Array[byte], Error] {
+        return unpackDeflate(ctx, data, maxBytes, 0);
+    }
+}
+
+/// A zlib stream with a DEFLATE payload and Adler-32 checksum (RFC 1950).
+final class Zlib {
+    /// Write a zlib header, one compressed stream and a big-endian Adler-32 trailer.
+    public fn compress(ctx: Context, data: Array[byte]): Array[byte] {
+        return packDeflate(ctx, data, 1);
+    }
+
+    /// Validate the window, checksum and output limit. Preset dictionaries are unsupported.
+    public fn decompress(ctx: Context, data: Array[byte], maxBytes: int): Result[Array[byte], Error] {
+        return unpackDeflate(ctx, data, maxBytes, 1);
+    }
+}
+
+/// Gzip files and concatenated gzip members (RFC 1952).
+final class Gzip {
+    /// Write one reproducible member with no timestamp, filename or comment.
+    public fn compress(ctx: Context, data: Array[byte]): Array[byte] {
+        return packDeflate(ctx, data, 2);
+    }
+
+    /// Verify each member's CRC and length. maxBytes limits their combined output.
+    public fn decompress(ctx: Context, data: Array[byte], maxBytes: int): Result[Array[byte], Error] {
+        return unpackDeflate(ctx, data, maxBytes, 2);
+    }
+}
+
+/// Copy only the live prefix into the caller's arena. Scratch space stays local.
+internal fn codecBytes(ctx: Context, data: Array[byte], size: int): Array[byte] {
+    let mut result = Array[byte]::ofSize(ctx, size);
+    let mut i = 0;
+    while i < size {
+        result[i] = data[i];
+        i += 1;
+    }
+    return result;
+}
+
+/// Adler-32 uses two sums modulo the largest prime below 65536.
+internal fn codecAdler(data: Array[byte], size: int): int {
+    let mut a = 1;
+    let mut b = 0;
+    let mut i = 0;
+    while i < size {
+        a = (a + (data[i] as int)) % 65521;
+        b = (b + a) % 65521;
+        i += 1;
+    }
+    return (b << 16) | a;
+}
+
+/// Build the reflected CRC-32 table once per gzip operation, including multi-member reads.
+internal fn codecTable(ctx: Context): Array[int] {
+    let mut table = Array[int]::ofSize(ctx, 256);
+    let mut i = 0;
+    while i < 256 {
+        let mut n = i;
+        let mut j = 0;
+        while j < 8 {
+            if (n & 1) == 1 {
+                n = (n >> 1) ^ 3988292384;
+            } else {
+                n = n >> 1;
+            }
+            j += 1;
+        }
+        table[i] = n;
+        i += 1;
+    }
+    return table;
+}
+
+/// Check the half-open byte range of a header or uncompressed member.
+internal fn codecCrc(table: Array[int], data: Array[byte], start: int, end: int): int {
+    let mut crc = 4294967295;
+    let mut i = start;
+    while i < end {
+        crc = (crc >> 8) ^ table[(crc ^ (data[i] as int)) & 255];
+        i += 1;
+    }
+    return crc ^ 4294967295;
+}
+
+/// DEFLATE packs ordinary fields low bit first, but each Huffman code high bit first.
+internal class DeflateWriter {
+    public data: Array[byte];
+    public used: int;
+    public bits: int;
+    public pending: int;
+
+    /// Append the low width bits, flushing whole bytes immediately.
+    public fn write(mut this, value: int, width: int) {
+        this.bits = this.bits | ((value & ((1 << width) - 1)) << this.pending);
+        this.pending += width;
+        while this.pending >= 8 {
+            this.data[this.used] = (this.bits & 255) as byte;
+            this.used += 1;
+            this.bits = this.bits >> 8;
+            this.pending -= 8;
+        }
+    }
+
+    /// Pad the end of the final block with zero bits.
+    public fn align(mut this) {
+        if this.pending > 0 {
+            this.write(0, 8 - this.pending);
+        }
+    }
+
+    /// Reverse a canonical code before passing it to the little-endian writer.
+    public fn code(mut this, value: int, width: int) {
+        let mut reversed = 0;
+        let mut i = 0;
+        while i < width {
+            reversed = (reversed << 1) | ((value >> i) & 1);
+            i += 1;
+        }
+        this.write(reversed, width);
+    }
+
+    /// Map literal, end and length symbols to the four fixed-code ranges.
+    public fn symbol(mut this, value: int) {
+        if value < 144 {
+            this.code(48 + value, 8);
+        } else {
+            if value < 256 {
+                this.code(400 + value - 144, 9);
+            } else {
+                if value < 280 {
+                    this.code(value - 256, 7);
+                } else {
+                    this.code(192 + value - 280, 8);
+                }
+            }
+        }
+    }
+
+    /// Encode a match. Length buckets double every four codes and distance
+    /// buckets every two. Length 258 has a dedicated code without extra bits.
+    public fn pair(mut this, length: int, distance: int) {
+        if length == 258 {
+            this.symbol(285);
+        } else {
+            if length <= 10 {
+                this.symbol(254 + length);
+            } else {
+                let mut extra = 1;
+                while length - 3 >= (8 << extra) {
+                    extra += 1;
+                }
+                this.symbol(257 + extra * 4 + ((length - 3) >> extra));
+                this.write(length - 3, extra);
+            }
+        }
+        if distance <= 4 {
+            this.code(distance - 1, 5);
+        } else {
+            let mut extra = 1;
+            while distance - 1 >= (4 << extra) {
+                extra += 1;
+            }
+            this.code(extra * 2 + ((distance - 1) >> extra), 5);
+            this.write(distance - 1, extra);
+        }
+    }
+
+    /// One candidate per hash bounds work even on deliberately repetitive
+    /// inputs. Compare actual bytes before emitting any back-reference.
+    public fn fixed(mut this, input: Array[byte]) {
+        this.write(3, 3);
+        let mut slots = 16;
+        while slots < input.size() && slots < 32768 {
+            slots *= 2;
+        }
+        let mut last = Array[int]::ofSize(__local, slots);
+        let mut i = 0;
+        while i < input.size() {
+            let mut length = 0;
+            let mut distance = 0;
+            if input.size() - i >= 3 {
+                let key = ((input[i] as int) * 251 * 251 + (input[i + 1] as int) * 251 + (input[i + 2] as int)) & (slots - 1);
+                let candidate = last[key] - 1;
+                last[key] = i + 1;
+                distance = i - candidate;
+                if candidate >= 0 && distance <= 32768 {
+                    while length < 258 && length < input.size() - i && input[candidate + length] == input[i + length] {
+                        length += 1;
+                    }
+                }
+            }
+            if length >= 3 {
+                this.pair(length, distance);
+                i += length;
+            } else {
+                this.symbol(input[i] as int);
+                i += 1;
+            }
+        }
+        this.symbol(256);
+        this.align();
+    }
+
+    /// Stored blocks cap expansion for incompressible input. Each LEN field
+    /// is 16 bits and is followed by its one's complement.
+    public fn stored(mut this, input: Array[byte]) {
+        let mut i = 0;
+        forever {
+            let mut count = input.size() - i;
+            if count > 65535 {
+                count = 65535;
+            }
+            let end = i + count;
+            if end == input.size() {
+                this.write(1, 8);
+            } else {
+                this.write(0, 8);
+            }
+            this.write(count, 16);
+            this.write(65535 - count, 16);
+            while i < end {
+                this.data[this.used] = input[i];
+                this.used += 1;
+                i += 1;
+            }
+            if i == input.size() {
+                break;
+            }
+        }
+    }
+}
+
+/// Use one scratch buffer for either block representation. Nine bits per
+/// literal bounds the fixed encoding. Reserve the largest wrapper as well.
+internal fn packDeflate(ctx: Context, data: Array[byte], format: int): Array[byte] {
+    let mut writer = DeflateWriter {
+        data: Array[byte]::ofSize(__local, data.size() + data.size() / 8 + 32)
+    };
+    // Framing selectors are private to the three public codecs. Raw
+    // streams (0) start directly at the first DEFLATE block.
+    if format == 1 {
+        // CMF selects method 8 and a 32 KiB window. FCHECK makes the
+        // two-byte header divisible by 31 without setting FDICT.
+        writer.write(120, 8);
+        writer.write(1, 8);
+    }
+    if format == 2 {
+        // Little-endian 1f 8b, method 8, no flags, zero MTIME and XFL,
+        // and OS 255 for platform-independent gzip output.
+        writer.write(35615, 16);
+        writer.write(8, 16);
+        writer.write(0, 32);
+        writer.write(65280, 16);
+    }
+    let start = writer.used;
+    writer.fixed(data);
+    if writer.used - start > data.size() + ((data.size() + 65534) / 65535) * 5 && data.size() > 0 {
+        writer.used = start;
+        writer.stored(data);
+    }
+    if format == 1 {
+        let sum = codecAdler(data, data.size());
+        let mut shift = 24;
+        while shift >= 0 {
+            writer.write(sum >> shift, 8);
+            shift -= 8;
+        }
+    }
+    if format == 2 {
+        writer.write(codecCrc(codecTable(__local), data, 0, data.size()), 32);
+        writer.write(data.size(), 32);
+    }
+    return codecBytes(ctx, writer.data, writer.used);
+}
+
+/// Canonical Huffman alphabet sorted by length, then by symbol number.
+/// The decoder uses at most 15 levels regardless of the input.
+internal class DeflateTree {
+    public counts: Array[int];
+    public symbols: Array[int];
+    public valid: boolean;
+    public longest: int;
+
+    /// Count unused prefixes to reject oversubscribed and incomplete trees.
+    /// Literal and distance trees may have one one-bit code. An empty distance
+    /// alphabet is usable only when the block contains no back-references.
+    public fn build(ctx: Context, widths: Array[int], start: int, count: int, strict: boolean): Self {
+        let mut tree = Self {
+            counts: Array[int]::ofSize(ctx, 16),
+            symbols: Array[int]::ofSize(ctx, count),
+        };
+        let mut i = 0;
+        while i < count {
+            let width = widths[start + i];
+            if width > 0 {
+                tree.counts[width] = tree.counts[width] + 1;
+                if width > tree.longest {
+                    tree.longest = width;
+                }
+            }
+            i += 1;
+        }
+        let mut slots = 1;
+        let mut offsets = Array[int]::ofSize(__local, 16);
+        i = 1;
+        while i <= 15 {
+            slots = slots * 2 - tree.counts[i];
+            if slots < 0 {
+                return tree;
+            }
+            offsets[i] = offsets[i - 1] + tree.counts[i - 1];
+            i += 1;
+        }
+        if slots != 0 && (strict || tree.longest > 1) {
+            return tree;
+        }
+        i = 0;
+        while i < count {
+            let width = widths[start + i];
+            if width > 0 {
+                tree.symbols[offsets[width]] = i;
+                offsets[width] = offsets[width] + 1;
+            }
+            i += 1;
+        }
+        tree.valid = true;
+        return tree;
+    }
+}
+
+/// A bounded bit reader and sliding history over the output prefix. Each
+/// gzip member starts a new history while retaining the global byte limit.
+internal class DeflateReader {
+    public data: Array[byte];
+    public limit: int;
+    public output: Array[byte];
+    public written: int;
+    public origin: int;
+    public window: int;
+    public at: int;
+    public bits: int;
+    public left: int;
+    public failed: boolean;
+    public exceeded: boolean;
+
+    /// Read at most 32 bits. A short read sets a sticky error. Never prefetch
+    /// a byte beyond the requested field, including at a member boundary.
+    public fn read(mut this, width: int): int {
+        while this.left < width {
+            if this.at >= this.data.size() {
+                this.failed = true;
+                return 0;
+            }
+            this.bits = this.bits | ((this.data[this.at] as int) << this.left);
+            this.left += 8;
+            this.at += 1;
+        }
+        let value = this.bits & ((1 << width) - 1);
+        this.bits = this.bits >> width;
+        this.left -= width;
+        return value;
+    }
+
+    /// Discard padding up to the next byte boundary.
+    public fn align(mut this) {
+        this.left = 0;
+        this.bits = 0;
+    }
+
+    /// Check capacity by subtraction before allocating or copying. The caller
+    /// can set a large upper bound without paying for it on small messages.
+    public fn reserve(mut this, count: int): boolean {
+        if count > this.limit - this.written {
+            this.exceeded = true;
+            return false;
+        }
+        let needed = this.written + count;
+        if needed <= this.output.size() {
+            return true;
+        }
+        let mut capacity = this.output.size() * 2 + 256;
+        if capacity < needed {
+            capacity = needed;
+        }
+        if capacity > this.limit {
+            capacity = this.limit;
+        }
+        let mut data = Array[byte]::ofSize(__object, capacity);
+        let mut i = 0;
+        while i < this.written {
+            data[i] = this.output[i];
+            i += 1;
+        }
+        this.output = data;
+        return true;
+    }
+
+    /// Reconstruct a canonical prefix one bit at a time. Only index the
+    /// sorted symbol list after confirming that the current range contains it.
+    public fn symbol(mut this, tree: DeflateTree): int {
+        let mut first = 0;
+        let mut index = 0;
+        let mut code = 0;
+        let mut width = 1;
+        while width <= tree.longest {
+            code = (code << 1) | this.read(1);
+            let count = tree.counts[width];
+            if code < first + count {
+                return tree.symbols[index + code - first];
+            }
+            first = (first + count) << 1;
+            index += count;
+            width += 1;
+        }
+        this.failed = true;
+        return -1;
+    }
+
+    /// Recover a length and distance pair. Copy forward one byte at a time
+    /// because the match may overlap the bytes it is currently producing.
+    public fn copyMatch(mut this, symbol: int, distances: DeflateTree): boolean {
+        let mut length = symbol - 254;
+        if symbol == 285 {
+            length = 258;
+        } else {
+            if symbol >= 265 {
+                let extra = (symbol - 261) / 4;
+                length = 3 + ((4 + ((symbol - 265) % 4)) << extra) + this.read(extra);
+            }
+        }
+        let code = this.symbol(distances);
+        if this.failed || code < 0 || code > 29 {
+            return false;
+        }
+        let mut distance = code + 1;
+        if code >= 4 {
+            let extra = code / 2 - 1;
+            distance = 1 + ((2 + (code & 1)) << extra) + this.read(extra);
+        }
+        if this.failed || distance > this.window || distance > this.written - this.origin || !this.reserve(length) {
+            return false;
+        }
+        let end = this.written + length;
+        while this.written < end {
+            this.output[this.written] = this.output[this.written - distance];
+            this.written += 1;
+        }
+        return true;
+    }
+
+    /// Decode one Huffman block, stopping at the mandatory end-of-block code.
+    public fn compressed(mut this, literals: DeflateTree, distances: DeflateTree): boolean {
+        if !literals.valid || !distances.valid {
+            return false;
+        }
+        while !this.failed {
+            let symbol = this.symbol(literals);
+            if this.failed || symbol < 0 || symbol > 285 {
+                return false;
+            }
+            if symbol == 256 {
+                return true;
+            }
+            if symbol < 256 {
+                if !this.reserve(1) {
+                    return false;
+                }
+                this.output[this.written] = symbol as byte;
+                this.written += 1;
+            } else {
+                if !this.copyMatch(symbol, distances) {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Fill the predefined alphabets. Reserved symbols still occupy code
+    /// space, although the payload decoder rejects them when encountered.
+    public fn fixed(mut this): boolean {
+        let mut widths = Array[int]::ofSize(__local, 320);
+        let mut i = 0;
+        while i < 144 {
+            widths[i] = 8;
+            i += 1;
+        }
+        while i < 256 {
+            widths[i] = 9;
+            i += 1;
+        }
+        while i < 280 {
+            widths[i] = 7;
+            i += 1;
+        }
+        while i < 288 {
+            widths[i] = 8;
+            i += 1;
+        }
+        while i < 320 {
+            widths[i] = 5;
+            i += 1;
+        }
+        return this.compressed(
+            DeflateTree::build(__local, widths, 0, 288, true),
+            DeflateTree::build(__local, widths, 288, 32, true)
+        );
+    }
+
+    /// Read the code-length alphabet in wire order. Repeat runs may straddle
+    /// the literal/distance boundary but must fit the combined alphabet.
+    public fn dynamic(mut this): boolean {
+        let literalCount = this.read(5) + 257;
+        let distanceCount = this.read(5) + 1;
+        let codeCount = this.read(4) + 4;
+        if this.failed || literalCount > 286 {
+            return false;
+        }
+        let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+        let mut codes = Array[int]::ofSize(__local, 19);
+        let mut i = 0;
+        while i < codeCount {
+            codes[order[i]] = this.read(3);
+            i += 1;
+        }
+        let alphabet = DeflateTree::build(__local, codes, 0, 19, true);
+        if this.failed || !alphabet.valid {
+            return false;
+        }
+        let total = literalCount + distanceCount;
+        let mut widths = Array[int]::ofSize(__local, total);
+        i = 0;
+        while i < total {
+            let symbol = this.symbol(alphabet);
+            if this.failed {
+                return false;
+            }
+            let mut width = symbol;
+            let mut count = 1;
+            if symbol == 16 {
+                if i == 0 {
+                    return false;
+                }
+                width = widths[i - 1];
+                count = this.read(2) + 3;
+            }
+            if symbol == 17 {
+                width = 0;
+                count = this.read(3) + 3;
+            }
+            if symbol == 18 {
+                width = 0;
+                count = this.read(7) + 11;
+            }
+            if this.failed || count > total - i {
+                return false;
+            }
+            let end = i + count;
+            while i < end {
+                widths[i] = width;
+                i += 1;
+            }
+        }
+        if widths[256] == 0 {
+            return false;
+        }
+        return this.compressed(
+            DeflateTree::build(__local, widths, 0, literalCount, false),
+            DeflateTree::build(__local, widths, literalCount, distanceCount, false)
+        );
+    }
+
+    /// Check both 16-bit length fields before copying a byte-aligned block.
+    public fn stored(mut this): boolean {
+        this.align();
+        let count = this.read(16);
+        let inverse = this.read(16);
+        if this.failed || count + inverse != 65535 || count > this.data.size() - this.at || !this.reserve(count) {
+            return false;
+        }
+        let end = this.at + count;
+        while this.at < end {
+            this.output[this.written] = this.data[this.at];
+            this.written += 1;
+            this.at += 1;
+        }
+        return true;
+    }
+
+    /// Process blocks until BFINAL. History persists across block boundaries.
+    public fn stream(mut this): boolean {
+        this.origin = this.written;
+        let mut last = 0;
+        while last == 0 {
+            last = this.read(1);
+            let kind = this.read(2);
+            if this.failed || kind == 3 {
+                return false;
+            }
+            if kind == 0 && !this.stored() {
+                return false;
+            }
+            if kind == 1 && !this.fixed() {
+                return false;
+            }
+            if kind == 2 && !this.dynamic() {
+                return false;
+            }
+        }
+        this.align();
+        return !this.failed;
+    }
+
+    /// Check CMF/FLG and honor the advertised window even for a smaller stream.
+    public fn zlib(mut this): boolean {
+        let method = this.read(8);
+        let flags = this.read(8);
+        if (method & 15) != 8 || method > 120 || (flags & 32) != 0 || (method * 256 + flags) % 31 != 0 {
+            return false;
+        }
+        this.window = 1 << (8 + (method >> 4));
+        if !this.stream() {
+            return false;
+        }
+        let mut check = 0;
+        let mut i = 0;
+        while i < 4 {
+            check = (check << 8) | this.read(8);
+            i += 1;
+        }
+        return !this.failed && check == codecAdler(this.output, this.written);
+    }
+
+    /// Skip an optional zero-terminated gzip name or comment without allocating.
+    public fn skipText(mut this): boolean {
+        while this.at < this.data.size() {
+            this.at += 1;
+            if this.data[this.at - 1] == 0 {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Validate optional header fields, then check the uncompressed member
+    /// against the trailer. The size field wraps modulo 2^32.
+    public fn member(mut this, table: Array[int]): boolean {
+        let start = this.at;
+        if this.read(16) != 35615 || this.read(8) != 8 {
+            return false;
+        }
+        let flags = this.read(8);
+        if (flags & 224) != 0 || this.data.size() - this.at < 6 {
+            return false;
+        }
+        this.at += 6;
+        if (flags & 4) != 0 {
+            let count = this.read(16);
+            if this.failed || count > this.data.size() - this.at {
+                return false;
+            }
+            this.at += count;
+        }
+        if (flags & 8) != 0 && !this.skipText() {
+            return false;
+        }
+        if (flags & 16) != 0 && !this.skipText() {
+            return false;
+        }
+        if (flags & 2) != 0 {
+            let crc = codecCrc(table, this.data, start, this.at) & 65535;
+            if this.read(16) != crc {
+                return false;
+            }
+        }
+        if !this.stream() {
+            return false;
+        }
+        let crc = this.read(32);
+        let size = this.read(32);
+        return !this.failed && size == ((this.written - this.origin) & 4294967295) && crc == codecCrc(table, this.output, this.origin, this.written);
+    }
+
+    /// Concatenate complete members. Never accept empty input or garbage
+    /// following a valid member.
+    public fn gzip(mut this): boolean {
+        let table = codecTable(__local);
+        if this.data.size() == 0 {
+            return false;
+        }
+        while this.at < this.data.size() {
+            if !this.member(table) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+/// Decode into scratch storage. Invalid data cannot leave a partial result in
+/// the destination arena. The limit is checked before each literal or match.
+internal fn unpackDeflate(ctx: Context, data: Array[byte], maxBytes: int, format: int): Result[Array[byte], Error] {
+    if maxBytes < 0 {
+        return Err(Error::new("Negative decompression limit", "COMPRESSION_LIMIT"));
+    }
+    let mut reader = DeflateReader { data: data, limit: maxBytes, window: 32768 };
+    let mut valid = false;
+    if format == 0 {
+        valid = reader.stream();
+    }
+    if format == 1 {
+        valid = reader.zlib();
+    }
+    if format == 2 {
+        valid = reader.gzip();
+    }
+    if reader.exceeded {
+        return Err(Error::new("Decompressed data exceeds maxBytes", "COMPRESSION_LIMIT"));
+    }
+    if !valid || reader.at != data.size() {
+        return Err(Error::new("Invalid or truncated compressed data", "COMPRESSION_DATA"));
+    }
+    return Okay(codecBytes(ctx, reader.output, reader.written));
+}
