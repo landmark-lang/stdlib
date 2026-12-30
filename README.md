@@ -16,6 +16,7 @@ A Landmark program starts in `main`. Functions describe work, classes group data
 - [Unicode strings](#unicode-strings)
 - [Lifetimes and references](#lifetimes-and-references)
 - [Compile-time evaluation](#compile-time-evaluation)
+  - [Selecting a build target](#selecting-a-build-target)
 - [Tasks and shared state](#tasks-and-shared-state)
   - [OS threads and shared channels](#os-threads-and-shared-channels)
 - [Timers and the event loop](#timers-and-the-event-loop)
@@ -31,6 +32,8 @@ A Landmark program starts in `main`. Functions describe work, classes group data
   - [Signing with a context](#signing-with-a-context)
 - [Failure, cancellation and ownership](#failure-cancellation-and-ownership)
 - [Calling C](#calling-c)
+  - [Inline assembly](#inline-assembly)
+  - [Target-specific dependencies](#target-specific-dependencies)
 - [Writing tests](#writing-tests)
 
 ## Your first program
@@ -404,12 +407,12 @@ fn main() {
     let mut minutes = HashMap[string, int]::new(__local);
     minutes.insert("Central", 12);
     minutes.insert("Market", 8);
-    let time = minutes.get("Market").unwrapOr(0);
+    let time = minutes.tryGet("Market").unwrapOr(0);
     Console::printLine("{0} minutes".format(__local, [time]));
 }
 ```
 
-`get` returns an option. `insert` returns the previous value when it replaces an entry, and `remove` returns the value it took out. Copies of the map share one table.
+`tryGet` returns an option. `get` and `minutes[key]` require an existing key. `insert` returns the previous value when it replaces an entry, and `remove` returns the value it took out. Copies of the map share one table.
 
 | Import | Collection | Operation |
 | --- | --- | --- |
@@ -616,6 +619,24 @@ fn main() {
 Landmark evaluates `minutes(1)` and selects the branch for a block size of `15`. The program prints `4`. A `comptime { … }` block can run a sequence of statements, including loops. A `comptime let mut` binding can change during that evaluation.
 
 Compile-time code follows Landmark's type, visibility, and mutation rules. It can compute values from known inputs. It cannot wait on tasks, perform host I/O, call unsafe foreign functions or pass a live compile-time pointer into a running program.
+
+### Selecting a build target
+
+`Target::os()` and `Target::arch()` return lowercase strings for the program being built. `Target::freestanding()` returns a boolean. All three are available in the core and hosted preludes. Use `if comptime(...)` to send only the selected branch to the C compiler, even with optimizations disabled.
+
+```landmark
+fn main() {
+    if comptime(Target::os() == "linux" && Target::arch() == "aarch64") {
+        Console::printLine("Linux on ARM64");
+    } else {
+        Console::printLine(Target::arch());
+    }
+}
+```
+
+A hosted build reads the predefined macros of the compiler selected by `CC`, which defaults to `cc`. Common operating system names include `macos`, `linux`, `windows`, `android` and `freebsd`. Architecture names include `aarch64`, `x86_64`, `x86`, `arm`, `riscv32` and `riscv64`. The architecture identifies an instruction set family. Check optional CPU extensions separately before using them. A build with `--freestanding=aarch64-linux` always reports `linux`, `aarch64` and `true`.
+
+Imports are resolved before function bodies. To choose which package or native files provide a platform implementation, use [target-specific dependencies](#target-specific-dependencies) in `config.json`.
 
 ## Tasks and shared state
 
@@ -1392,6 +1413,85 @@ fn main() {
 The string argument is a temporary NUL-terminated copy valid only for the call. Embedded NULs trap. An `Array[byte]` argument passes a pointer and a length, so it can carry embedded zeroes. By default the C argument pair is `const uint8_t *, size_t`. When C fills an output array, use `#cMutable("output")` on the declaration to pass the named array as `uint8_t *, size_t`. C must stay within the supplied length. A scalar `Ref[T]` argument passes a `T*` and an empty reference passes `NULL`.
 
 Unsafe code is responsible for native ownership, pointer validity, synchronization and release. C code must leave borrowed Landmark storage under Landmark's control. Each native resource uses the release operation specified by its C API. A nested closure needs its own unsafe scope to call a foreign function.
+
+### Inline assembly
+
+Use `asm` inside an `unsafe` block or an `unsafe fn`. A basic statement such as `asm("nop");` sends one literal template to the target assembler. Extended assembly uses the GNU order of template, outputs, inputs and clobbers. This example adds two to a register on ARM64 or x86-64 and uses ordinary arithmetic elsewhere.
+
+```landmark
+fn main() {
+    let mut value = 40;
+    unsafe {
+        if comptime(Target::arch() == "aarch64") {
+            asm("add %[v], %[v], %1" : [v] "+r"(value) : "r"(2));
+        } else {
+            if comptime(Target::arch() == "x86_64") {
+                asm("addq %1, %0" : "+r"(value) : "r"(2) : "cc");
+            } else {
+                value += 2;
+            }
+        }
+    }
+    Console::printLine(value as string);
+}
+```
+
+Outputs come first in the numbering. `%0` names the first output, `%1` the next operand and `%[v]` the operand labeled `[v]`. Use `%%` for a literal percent sign in an extended template. Double quotes and multiline backtick strings both work.
+
+- `"=r"(result)` writes a register to mutable runtime storage. `"+r"(value)` also reads its previous value. Use `"=&r"` when an output is written before all inputs have been consumed.
+- `"r"(expression)` supplies an input register. Use a scalar or pointer such as `Ref[T]`. A reference passes its pointer value. Its pointee must remain valid for the operation.
+- List every other changed register and use `"cc"` for changed condition codes. Declare `"memory"` for memory effects outside the operands. The empty template `asm("" ::: "memory");` is a compiler memory barrier and emits no CPU fence.
+
+Both `asm` and `asm volatile` emit volatile assembly. The target toolchain validates instructions, registers and machine constraints. Preserve the calling convention and stack pointer, and let control return to the following statement. Assembly cannot execute during `comptime` evaluation or in an isolated `parallel` job.
+
+### Target-specific dependencies
+
+Declare native inputs under `c` in the package's `config.json`. The following application compiles one C file on hosted builds and selects a different library for each supported platform.
+
+```json
+{
+  "name": "media",
+  "type": "app",
+  "targets": [
+    {
+      "freestanding": false,
+      "c": {
+        "sources": ["src/adapter.c"],
+        "includeDirs": ["src/include"]
+      }
+    },
+    {
+      "os": "macos",
+      "arch": "aarch64",
+      "c": {
+        "libraryDirs": ["vendor/macos"],
+        "libraries": [{ "kind": "static", "name": "codec" }]
+      }
+    },
+    {
+      "os": "linux",
+      "freestanding": false,
+      "c": {
+        "libraries": [{ "kind": "dynamic", "path": "vendor/linux/libcodec.so.2" }, "m"]
+      }
+    }
+  ]
+}
+```
+
+Each entry needs at least one of `os`, `arch` or `freestanding`. All the specified conditions must match. The compiler starts with the package's unconditional lists, then appends every matching entry in order. Entries may also contain `dependencies` and `devDependencies` using the same declarations as the package root. For instance, two platforms can supply different versions of a package that exports the same imported module. A dependency name must be unique among the active declarations. Inactive paths and packages can be absent.
+
+Run `lmc get` to lock the selected dependency graph. If switching targets changes that graph, regenerate the lock for the new target. Use `lmc get --freestanding=aarch64-linux` for a freestanding build. That target accepts Landmark dependencies and inline assembly, but cannot link hosted C inputs.
+
+Each item in `c.libraries` has one of three forms.
+
+| Entry | Link behavior |
+| --- | --- |
+| `"m"` | Pass `-lm` and use the toolchain's normal selection. |
+| `{"kind":"static","name":"codec"}` | Search this package's `libraryDirs` in order, then ask the C compiler for `libcodec.a`. Use `dynamic` to request a shared library instead. |
+| `{"kind":"dynamic","path":"vendor/libcodec.so.2"}` | Pass the exact file. Use `static` for an archive such as `vendor/libcodec.a`. |
+
+Place libraries that supply symbols after the objects or archives that need them. Use a path for versioned names, macOS `.dylib` files or Windows import libraries. The root project can use absolute include directories, library directories and library files. Relative paths start at the owning package directory. Keep installed package inputs under `src`. On Unix, explicit local shared libraries add their directory to the executable's loader search path. Keep those libraries available at deployment and use trusted directories. Linking a library still requires a typed `unsafe foreign fn` declaration to call a C function.
 
 ### Native handles and shared libraries
 

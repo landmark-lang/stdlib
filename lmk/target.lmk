@@ -5,13 +5,13 @@ import "std:lmk/string";
 final class Target {
     /// Operating system of the generated program, for example "macos", "linux" or "windows".
     #intrinsic("target_os")
-    public fn os(): string;
+    public comptime fn os(): string;
 
     /// Instruction set of the generated program, for example "aarch64" or "x86_64".
     #intrinsic("target_arch")
-    public fn arch(): string;
+    public comptime fn arch(): string;
 
     /// True when compiling a freestanding image without hosted runtime services.
     #intrinsic("target_freestanding")
-    public fn freestanding(): boolean;
+    public comptime fn freestanding(): boolean;
 }
