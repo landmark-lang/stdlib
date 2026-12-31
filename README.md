@@ -11,6 +11,7 @@ A Landmark program starts in `main`. Functions describe work, classes group data
 - [Classes and methods](#classes-and-methods)
 - [Generics, bases and operators](#generics-bases-and-operators)
 - [Arrays, slices and collections](#arrays-slices-and-collections)
+  - [Using a stack](#using-a-stack)
 - [Arbitrary-precision numbers](#arbitrary-precision-numbers)
 - [SIMD vectors](#simd-vectors)
 - [Unicode strings](#unicode-strings)
@@ -18,6 +19,7 @@ A Landmark program starts in `main`. Functions describe work, classes group data
 - [Compile-time evaluation](#compile-time-evaluation)
   - [Selecting a build target](#selecting-a-build-target)
 - [Tasks and shared state](#tasks-and-shared-state)
+  - [Delivering named events](#delivering-named-events)
   - [OS threads and shared channels](#os-threads-and-shared-channels)
 - [Timers and the event loop](#timers-and-the-event-loop)
 - [Files and networking](#files-and-networking)
@@ -403,6 +405,32 @@ The program prints `4 stops, second stop 6`. The binding `stops` still refers to
 
 A `List[T]` grows as you add elements. `let mut names: List[string];` starts empty. `names.add("Central")` appends a name, and `names.pop()` removes the last one as an `Option[string]`. A view from `names.view()` keeps the original storage if the list grows into a larger allocation. `names.toArray(ctx)` takes a snapshot.
 
+### Using a stack
+
+`Stack[T]` returns the most recently pushed value first. Both `peek()` and `pop()` return `None` on an empty stack. Only `pop()` removes the value.
+
+```landmark
+import "std:collection/stack";
+
+fn main() {
+    let mut pages = Stack[string]::new(__local, 8, 2);
+    pages.push("Home");
+    pages.push("Settings");
+    Console::printLine(pages.peek().unwrap());
+    let printed = pages.stream(__local).forEach(fn(page: string) {
+        Console::printLine(page);
+    });
+    printed.unwrap();
+    pages.pop();
+    pages.compact();
+    Console::printLine(pages.peek().unwrap());
+}
+```
+
+The stream prints `Settings` followed by `Home` without removing either page. Its range is fixed when you create it. A later push can overwrite an unread slot if you pop an item first. If the action raises an error, `forEach` returns that error and leaves the remaining items unread.
+
+The example reserves eight slots in `__local`. When full, the stack multiplies its capacity by two and adds four slots. Use `new(ctx)` to start without reserving space, or `new()` to grow in the enclosing object's lifetime. `compact()` copies the live items into an exact-sized array. The old storage remains in its original arena until that lifetime ends.
+
 ### Transforming a sequence
 
 ```landmark
@@ -713,6 +741,54 @@ fn main() {
 Creating a completer schedules no work. The first call to `complete(value)`, `completeError(error)` or `cancel()` returns `true` and wakes all waiters. Later attempts return `false`. Copies share this decision. A `TaskCompleter[Unit]` accepts `complete()` without an argument.
 
 The producer and consumers share one event loop. Every await receives a copy of the result. A resource with a destructor can be shared through a `Ref[T]`. If the loop runs out of work while a consumer is still waiting for a result, the program reports unfinished work.
+
+### Delivering named events
+
+An `EventSource[Payload, Message]` sends a value of type `Message` to callbacks on the calling task. The message implements `Event[Payload]` and supplies its payload, name and timestamp.
+
+```landmark
+import "std:async/event";
+
+class Reading {
+    public degrees: int;
+    public at: int;
+}
+
+impl Event[int] for Reading {
+    public fn data(this): int {
+        return this.degrees;
+    }
+
+    public fn name(this): string {
+        return "temperature";
+    }
+
+    public fn timestamp(this): int {
+        return this.at;
+    }
+}
+
+fn main() {
+    let mut sensor = EventSource[int, Reading]::new(__local);
+    sensor.once("temperature", fn(value: Reading): boolean {
+        Console::printLine("First reading at {0}".format(__local, [value.timestamp()]));
+        return true;
+    });
+    sensor.subscribe("temperature", fn(value: Reading): boolean {
+        Console::printLine("{0} degrees".format(__local, [value.data()]));
+        return true;
+    });
+    let first = Reading { degrees: 20, at: 10 };
+    sensor.notify(first);
+    sensor.notify(Reading { degrees: 21, at: 15 });
+}
+```
+
+This prints `First reading at 10`, `20 degrees` and `21 degrees`. Supply the name when registering a callback. Each notification takes only the event and reads `event.name()` once. Here, `Reading.name()` returns `"temperature"`, so only callbacks registered for that exact name receive the reading.
+
+One-shot callbacks run newest first, then persistent callbacks run in registration order. The source removes the one-shot batch before invoking it. A callback can register another listener for the next notification, even if that notification happens inside the callback.
+
+Use `notifyConsumers(event)` to deliver only one-shot callbacks or `notifyListeners(event)` to deliver only persistent ones. Each returns the number of callbacks that finished normally. Both `true` and `false` count. A raised error skips that callback's count and delivery continues. An unknown name delivers nothing. Keep the source on one event loop and serialize access from separate tasks.
 
 ### Channels and locks
 

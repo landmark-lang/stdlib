@@ -1,0 +1,184 @@
+import "std:lmk/core";
+import "std:lmk/string";
+import "std:lmk/array";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/memory";
+import "std:collection/dictionary";
+import "std:collection/stack";
+import "std:collection/linear";
+
+/// A synchronous callback for events of type `T`. Both boolean results
+/// count as a completed call. Returning false does not stop delivery or
+/// unsubscribe the callback. A raised error skips the count for that call.
+type EventListener[type TData, type T == Event[TData]] = fn(T) => boolean;
+
+/// An event carrying a payload of type `T`. The producer supplies the
+/// event's name and timestamp when it creates the value.
+base Event[type T] {
+    /// Return the payload supplied by the producer.
+    public fn data(this): T;
+
+    /// Return the exact, case-sensitive name used for every delivery of this event.
+    public fn name(this): string;
+
+    /// Return the producer's timestamp. The event type defines its clock and unit.
+    public fn timestamp(this): int;
+}
+
+/// Registrations for one name. The map stores a reference so changes to
+/// collection lengths and backing arrays survive a lookup by value.
+internal final class EventNotifier[type TData, type T == Event[TData]] {
+    /// Pending one-shot callbacks, most recently registered first.
+    public consumers: Stack[EventListener[TData, T]];
+
+    /// Persistent callbacks in registration order. New entries only append.
+    public listeners: List[EventListener[TData, T]];
+}
+
+/// Dispatch events synchronously on the calling task. Every notification
+/// reads `event.name()` once and delivers only to that name. Copies of the
+/// source share registrations. Registering the same callback twice creates
+/// two independent registrations.
+///
+/// Each notification uses the registrations present when delivery begins.
+/// One-shot callbacks run newest first, followed by persistent callbacks
+/// in registration order. A callback may register more listeners or issue
+/// a nested notification. New registrations apply to subsequent notifications,
+/// including nested ones. A persistent listener that re-emits its own event
+/// must bound the recursion. Serialize access from different tasks on the
+/// same event loop and use a channel to communicate between threads.
+final class EventSource[type TData, type T == Event[TData]] {
+    exclusive ctx: Context;
+    exclusive listeners: HashMap[string, Ref[EventNotifier[TData, T]]];
+
+    /// Create an empty source. The map and listener storage grow in `ctx`.
+    /// Stored callbacks retain their captures. Removing a one-shot callback
+    /// does not reclaim arena storage, so choose a lifetime that matches the
+    /// source's use. Map initialization can raise an error if the operating
+    /// system cannot supply a random seed.
+    public fn new(ctx: Context): Self {
+        return Self {
+            ctx: ctx,
+            listeners: HashMap[string, Ref[EventNotifier[TData, T]]]::new(ctx),
+        };
+    }
+
+    /// Give the local collection descriptors the source's allocation context.
+    /// Publish the updated descriptor after every append, including resizes.
+    exclusive fn register(
+        mut this,
+        ctx: Context,
+        name: string,
+        listener: EventListener[TData, T],
+        single: boolean
+    ) {
+        let found = this.listeners.tryGet(name);
+        let mut group: EventNotifier[TData, T];
+
+        // Reuse both lists when another callback joins an existing name.
+        if found.isSome() {
+            group = found.unwrap().deref().unwrap();
+        }
+
+        // Consumers form a stack. Subscribers keep their insertion order.
+        if single {
+            group.consumers.push(listener);
+        } else {
+            group.listeners.add(listener);
+        }
+
+        // Preserve the group's identity for other copies of the source.
+        if found.isSome() {
+            found.unwrap().set(group);
+        } else {
+            this.listeners.insert(name, copy(ctx, group));
+        }
+    }
+
+    /// Register a one-shot callback. It is removed before invocation, even
+    /// if it raises an error or recursively notifies the same name.
+    /// @param name Exact, case-sensitive event name.
+    /// @param listener Callback to invoke once, newest registration first.
+    public fn once(mut this, name: string, listener: EventListener[TData, T]) {
+        this.register(this.ctx, name, listener, true);
+    }
+
+    /// Register a persistent callback. Each notification invokes it once
+    /// after the callbacks registered before it.
+    /// @param name Exact, case-sensitive event name.
+    /// @param listener Callback retained for the lifetime of the source.
+    public fn subscribe(mut this, name: string, listener: EventListener[TData, T]) {
+        this.register(this.ctx, name, listener, false);
+    }
+
+    /// Isolate each callback's raised errors so later callbacks still run.
+    /// Task cancellation and panics follow the normal Landmark rules.
+    exclusive fn invoke(listener: EventListener[TData, T], event: T): int {
+        let outcome = try(listener(event));
+        if outcome.isOkay() {
+            return 1;
+        }
+        return 0;
+    }
+
+    /// Resolve the group from the event itself before invoking user code.
+    /// Never write back a stale group after a callback, since the callback
+    /// may have registered more listeners.
+    exclusive fn dispatch(this, event: T, consumers: boolean, listeners: boolean): int {
+        let found = this.listeners.tryGet(event.name());
+        if found.isNone() {
+            return 0;
+        }
+        let state = found.unwrap();
+        let mut group = state.deref().unwrap();
+        let mut affected = 0;
+
+        // Drain into local storage before invoking user code. A reentrant
+        // push can reuse the stack's slots without changing this batch.
+        if consumers && group.consumers.size() > 0 {
+            let mut batch = Array[EventListener[TData, T]]::ofSize(__local, group.consumers.size());
+            let mut i = 0;
+            while i < batch.size() {
+                batch[i] = group.consumers.pop().unwrap();
+                i += 1;
+            }
+            state.set(group);
+            i = 0;
+            while i < batch.size() {
+                affected += Self::invoke(batch[i], event);
+                i += 1;
+            }
+        }
+
+        // The copied list holds the original length. Its prefix is
+        // stable across appends, even when the live list grows.
+        if listeners {
+            let mut i = 0;
+            while i < group.listeners.size() {
+                affected += Self::invoke(group.listeners[i], event);
+                i += 1;
+            }
+        }
+        return affected;
+    }
+
+    /// Deliver only the pending one-shot callbacks for `event.name()`, newest first.
+    /// @returns The number that returned normally, or zero if none did.
+    public fn notifyConsumers(this, event: T): int {
+        return this.dispatch(event, true, false);
+    }
+
+    /// Deliver only the persistent callbacks for `event.name()`, oldest first.
+    /// Pending one-shot registrations remain available for a later notification.
+    /// @returns The number that returned normally, or zero if none did.
+    public fn notifyListeners(this, event: T): int {
+        return this.dispatch(event, false, true);
+    }
+
+    /// Deliver to the callbacks registered for `event.name()`, one-shot
+    /// callbacks first. An unknown name leaves the source unchanged.
+    public fn notify(this, event: T) {
+        this.dispatch(event, true, true);
+    }
+}
