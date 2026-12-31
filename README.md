@@ -965,7 +965,7 @@ The OS selects the receiving listener for each new connection. TCP sessions stay
 Each worker creates the handler and any TLS configuration locally. This example starts three independent event loops. The first worker to exit ends the task group and the other monitors request cancellation of their threads.
 
 ```landmark
-import "std:net/http1";
+import "std:net/http";
 import "std:net/http/request";
 import "std:net/http/response";
 
@@ -1011,7 +1011,7 @@ Each worker can now serve 64 connections with up to 1,000 requests each. Both ar
 An HTTP handler is an ordinary function from `HttpRequest` to `HttpResponse`. It can await other tasks. A single handler can process every path, or you can register handlers on an `HttpRouter`. This example exposes a health check and accepts JSON documents.
 
 ```landmark
-import "std:net/http1";
+import "std:net/http";
 import "std:net/http/router";
 import "std:net/http/request";
 import "std:net/http/response";
@@ -1069,7 +1069,7 @@ The default body limit is 1 MiB. Set a limit from zero to 8 MiB before starting 
 A middleware function takes a request and a continuation. It can return a response immediately, pass the request to `next`, or change the response on the way back. The first registered layer sees the request first and the response last. Each invocation has its own continuation, so one stream can await a task while other requests run. Call `next` once to avoid repeating a handler's side effects.
 
 ```landmark
-import "std:net/http1";
+import "std:net/http";
 import "std:net/http/router";
 import "std:net/http/middleware";
 import "std:net/http/request";
