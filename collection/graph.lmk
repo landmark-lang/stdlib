@@ -40,6 +40,7 @@ impl RuntimeError for GraphException {
     }
 }
 
+/// Traversal state shared by the pulls of one graph stream.
 internal class GraphTraversal[type T == HashKey] {
     exclusive adjacency: HashMap[T, HashMap[T, float64]];
     exclusive breadthFirst: boolean;
@@ -47,10 +48,16 @@ internal class GraphTraversal[type T == HashKey] {
     exclusive stack: Stack[T];
     exclusive visited: HashSet[T];
 
-    public fn new(adjacency: HashMap[T, HashMap[T, float64]], start: T, breadthFirst: boolean): Self {
+    /// Keep the pending vertices and visited set in the traversal's lifetime.
+    public fn new(
+        ctx: Context,
+        adjacency: HashMap[T, HashMap[T, float64]],
+        start: T,
+        breadthFirst: boolean
+    ): Self {
         let mut queue: VecDeque[T];
-        let mut stack = Stack[T]::new(__object, 0, 2);
-        let mut visited = HashSet[T]::new(__object);
+        let mut stack = Stack[T]::new(ctx);
+        let mut visited = HashSet[T]::new(ctx);
         if breadthFirst {
             visited.insert(start);
             queue.pushBack(start);
@@ -66,6 +73,8 @@ internal class GraphTraversal[type T == HashKey] {
         };
     }
 
+    /// Visit the next unseen vertex, using a queue for breadth-first order
+    /// and a stack for depth-first order.
     public fn next(mut this): Option[T] {
         if this.breadthFirst {
             if this.queue.size() == 0 {
@@ -99,7 +108,7 @@ internal class GraphTraversal[type T == HashKey] {
                 let mut i = pending.size();
                 while i > 0 {
                     i -= 1;
-                    let next = pending[i].unwrap();
+                    let next = pending[i];
                     if !this.visited.contains(next) {
                         this.stack.push(next);
                     }
@@ -110,6 +119,7 @@ internal class GraphTraversal[type T == HashKey] {
         return None;
     }
 
+    /// Persist traversal progress between pulls from the returned stream.
     public fn stream(this, ctx: Context): Stream[T] {
         let state: Ref[GraphTraversal[T]] = copy(ctx, this);
         return LazyIterator[T]::from(fn(): Option[T] {
@@ -352,16 +362,24 @@ class Graph[type T == HashKey] {
         if !this.adj.contains(start) {
             raise(GraphException::new("Start vertex not found"));
         }
-        return GraphTraversal[T]::new(this.adj, start, true).stream(__object);
+        return GraphTraversal[T]::new(__object, this.adj, start, true).stream(__object);
     }
 
     /// Return an iterative depth-first traversal beginning at `start`.
-    /// Raises GraphException if the start vertex is absent.
+    /// The stream keeps its pending stack between pulls and visits each
+    /// reachable vertex once. Raises GraphException if the start vertex is absent.
+    /// ```landmark
+    /// let mut graph = Graph[int]::new(__local, false);
+    /// graph.addEdge(1, 2);
+    /// let walk = graph.dfs(1);
+    /// let first = walk.next().unwrap();
+    /// let second = walk.next().unwrap();
+    /// ```
     public fn dfs(this, start: T): Stream[T] {
         if !this.adj.contains(start) {
             raise(GraphException::new("Start vertex not found"));
         }
-        return GraphTraversal[T]::new(this.adj, start, false).stream(__object);
+        return GraphTraversal[T]::new(__object, this.adj, start, false).stream(__object);
     }
 
     /// Find a shortest path using Dijkstra's algorithm. Returns `None` when the goal is unreachable.
@@ -539,7 +557,7 @@ class Graph[type T == HashKey] {
         while item.isSome() {
             let start = item.unwrap();
             if !visited.contains(start) {
-                let mut stack = Stack[T]::new(__object, 0, 2);
+                let mut stack = Stack[T]::new(__local);
                 visited.insert(start);
                 stack.push(start);
                 while stack.size() > 0 {
@@ -586,11 +604,11 @@ class Graph[type T == HashKey] {
 
         let mut i = 0;
         while i < vertices.size() {
-            let start = vertices[i].unwrap();
+            let start = vertices[i];
 
             if !visited.contains(start) {
                 let mut component: List[T];
-                let mut stack = Stack[T]::new(__object, 0, 2);
+                let mut stack = Stack[T]::new(__local);
 
                 visited.insert(start);
                 stack.push(start);

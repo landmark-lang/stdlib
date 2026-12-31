@@ -2,86 +2,73 @@ import "std:lmk/core";
 import "std:lmk/context";
 import "std:lmk/result";
 import "std:lmk/array";
-
 import "std:collection/stream";
 
-/// A last-in, first-out collection backed by a growable array.
+/// A last-in, first-out stack of copyable values. The default value is empty
+/// and grows in the enclosing object's lifetime. A constructor taking a
+/// context keeps using that context for growth and compaction.
+///
+/// Copies have independent sizes but share the current backing array. Use
+/// one mutable owner when pushing and popping, just as for a List.
 final class Stack[type T] {
     exclusive data: Array[T];
     exclusive count: int;
     exclusive growthFactor: int;
+    exclusive storage: Option[Context];
 
-    /// Create a stack with the requested initial capacity and growth factor.
-    ///
-	/// @param ctx The memory context we are operating from
-	/// @param initialCapacity Number of elements the stack can hold before growing.
-    /// @param growthFactor Growth factor setting retained by the stack.
-    public fn new(ctx: Context, initialCapacity: int, growthFactor: int): Self {
-        let data = Array[T]::ofSize(__local, initialCapacity);
-        return Self {
-            data: data,
-            count: 0,
-            growthFactor: growthFactor,
-        };
+    /// Start empty and allocate the first four slots on the first push.
+    /// Subsequent growth doubles the capacity and adds four slots.
+    public fn new(): Self {
+        return Self::new(2);
     }
 
-	public fn new(ctx: Context, initialCapacity: int, growthFactor: int): Self {
-		return Self::new(ctx, initialCapacity, 2);
-	}
+    /// Grow a full stack to `capacity * growthFactor + 4` slots in its
+    /// object's lifetime. A factor of one adds four slots at a time.
+    /// @param growthFactor Multiplier of at least one. Zero and negative values panic.
+    public fn new(growthFactor: int): Self {
+        if growthFactor < 1 {
+            panic("Stack growth factor must be positive");
+        }
+        return Self { growthFactor: growthFactor };
+    }
 
-	public fn new(ctx: Context) {
-		return Self::new(ctx, 16);
-	}
+    /// Start empty with the default growth factor. Allocate backing arrays
+    /// in `ctx`, starting on the first push.
+    public fn new(ctx: Context): Self {
+        return Self::new(ctx, 0, 2);
+    }
 
-    /// Return the number of items currently in the stack, excluding spare capacity.
+    /// Reserve space for an empty stack. Reserved slots are never returned
+    /// by peek, pop or stream until a value has been pushed into them.
+    /// @param ctx Lifetime for the initial array and all later resizes.
+    /// @param capacity Initial number of slots. A negative value panics.
+    /// @param growthFactor Positive multiplier used when the stack fills.
+    public fn new(ctx: Context, capacity: int, growthFactor: int): Self {
+        if capacity < 0 {
+            panic("Stack capacity cannot be negative");
+        }
+        let mut stack = Self::new(growthFactor);
+        stack.storage = Some(ctx);
+        if capacity > 0 {
+            stack.data = Array[T]::ofSize(ctx, capacity);
+        }
+        return stack;
+    }
+
+    /// Return the number of live items, excluding spare capacity.
     public fn size(this): int {
         return this.count;
     }
 
-    /// Add `item` to the top of the stack, growing the backing array when full.
-    public fn push(mut this, item: T) {
-        if this.count == this.data.size() {
-            let mut next = Array[T]::ofSize(__object, this.count * this.growthFactor + 4);
-            let mut i = 0;
-            while i < this.count {
-                next[i] = this.data[i];
-                i += 1;
-            }
-            this.data = next;
-        }
-        this.data[this.count] = item;
-        this.count += 1;
+    /// Return the number of items that fit without growing the array.
+    public fn capacity(this): int {
+        return this.data.size();
     }
 
-    /// Remove and return the top item, or `None` when the stack is empty.
-    public fn pop(mut this): Option[T] {
-        if this.count == 0 {
-            return None;
-        }
-
-        this.count -= 1;
-        let element = this.data[this.count];
-        return Some(element);
-    }
-
-    /// Preview and return the top item, or `None` when the stack is empty.
-    public fn peek(mut this): Option[T] {
-        if this.count == 0 {
-            return None;
-        }
-
-        let element = this.data[this.count - 1];
-        return Some(element);
-    }
-
-    /// Resize the backing array to exactly the number of items currently in the stack.
-    /// The items remain in stack order. Does nothing when capacity already matches the item count.
-    public fn compact(mut this) {
-        if this.count == this.data.size() {
-            return;
-        }
-
-        let mut next = Array[T]::ofSize(__object, this.count);
+    /// Copy the live prefix in bottom-to-top order before replacing storage.
+    /// The previous array stays valid for any views that still refer to it.
+    exclusive fn resize(mut this, capacity: int) {
+        let mut next = Array[T]::ofSize(this.storage.unwrapOr(__object), capacity);
         let mut i = 0;
         while i < this.count {
             next[i] = this.data[i];
@@ -90,7 +77,51 @@ final class Stack[type T] {
         this.data = next;
     }
 
-    /// Traverse the stack in reverse index order without.
+    /// Push one item. A zero-initialized stack uses the same growth policy
+    /// as `new()`. Panic if the new capacity cannot be represented by an int.
+    public fn push(mut this, item: T) {
+        if this.count == this.capacity() {
+            if this.growthFactor == 0 {
+                this.growthFactor = 2;
+            }
+            if this.count > (int::max() - 4) / this.growthFactor {
+                panic("Stack capacity overflow");
+            }
+            this.resize(this.count * this.growthFactor + 4);
+        }
+        this.data[this.count] = item;
+        this.count += 1;
+    }
+
+    /// Remove the newest item without shrinking storage. Return `None` if empty.
+    public fn pop(mut this): Option[T] {
+        if this.count == 0 {
+            return None;
+        }
+        this.count -= 1;
+        return Some(this.data[this.count]);
+    }
+
+    /// Read the newest item without removing it. Return `None` if empty.
+    public fn peek(this): Option[T] {
+        if this.count == 0 {
+            return None;
+        }
+        return Some(this.data[this.count - 1]);
+    }
+
+    /// Retain exactly enough slots for the live items, preserving their order.
+    /// The arena reclaims the old array when its lifetime ends. A subsequent
+    /// push grows the stack again.
+    public fn compact(mut this) {
+        if this.count != this.capacity() {
+            this.resize(this.count);
+        }
+    }
+
+    /// Visit the current items from top to bottom without popping or copying.
+    /// The cursor lives in `ctx`. Its range is fixed, but overwriting an unread
+    /// slot in the same backing array changes the value the cursor will see.
     public fn stream(this, ctx: Context): Stream[T] {
         return this.data.slice(0, this.count).streamReversed(ctx);
     }
