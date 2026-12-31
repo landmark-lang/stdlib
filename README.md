@@ -45,6 +45,8 @@ A Landmark program starts in `main`. Functions describe work, classes group data
 
 ## Your first program
 
+After installing the compiler, run `lmc doctor` to download missing standard library and runtime sources, configure your shell and check the C toolchain. Reopen your terminal to load the new settings. Use `lmc doctor --check` for an offline check and `lmc doctor --update` to update the installed SDK.
+
 With `lmc` on your command path, create and run a small application.
 
 ```sh
