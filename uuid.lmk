@@ -1,0 +1,349 @@
+import "std:lmk/core";
+import "std:lmk/base";
+import "std:lmk/context";
+import "std:lmk/array";
+import "std:lmk/string";
+import "std:lmk/result";
+import "std:lmk/ext/string";
+import "std:lmk/compare";
+import "std:time";
+import "std:util/date";
+import "std:encoding/hex";
+import "std:crypto/words";
+import "std:crypto/digest";
+import "std:crypto/random";
+import "std:crypto/siphash";
+
+/// The RFC namespace for fully qualified domain names.
+let namespaceDns = Uuid::parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8");
+
+/// The RFC namespace for URLs.
+let namespaceUrl = Uuid::parse("6ba7b811-9dad-11d1-80b4-00c04fd430c8");
+
+/// The RFC namespace for ISO object identifiers.
+let namespaceOid = Uuid::parse("6ba7b812-9dad-11d1-80b4-00c04fd430c8");
+
+/// The RFC namespace for X.500 distinguished names.
+let namespaceX500 = Uuid::parse("6ba7b814-9dad-11d1-80b4-00c04fd430c8");
+
+/// The all-zero UUID. This is also the default value of Uuid.
+let nilUuid = Uuid::nil();
+
+/// The all-ones UUID, the greatest value in UUID byte order.
+let max = Uuid::max();
+
+/// Number of 100 ns intervals between 1582-10-15 and 1970-01-01.
+internal let gregorianOffset = 122192928000000000;
+
+/// Last Gregorian tick issued by this event loop, including logical advances.
+internal let mut lastV6Timestamp = 0;
+
+/// The current 14-bit sequence for this loop's synthetic node.
+internal let mut v6ClockSeq = 0;
+
+/// Zero until the first v6 request. A generated node always has its
+/// multicast bit set, so zero cannot be mistaken for a live node.
+internal let mut v6Node = 0 as uint;
+
+/// The loop's last Unix millisecond and counter packed into 60 bits.
+/// Start below zero so the Unix epoch is a valid first timestamp.
+internal let mut lastV7Prefix = -1;
+
+/// An immutable RFC 9562 identifier. Two unsigned words in network order
+/// keep comparisons independent of host endianness. No input storage is
+/// retained, so a UUID can outlive the arena used to parse it.
+final class Uuid {
+    exclusive high: uint;
+    exclusive low: uint;
+
+    /// Test whether the identifiers differ.
+    #operator("!=")
+    public fn differs(this, other: Self): boolean {
+        return !this.equals(other);
+    }
+
+    /// Test whether this identifier sorts before or equals the other.
+    #operator("<=")
+    public fn lesserOrEqual(this, other: Self): boolean {
+        return this.compareTo(other) <= 0;
+    }
+
+    /// Test whether this identifier sorts after or equals the other.
+    #operator(">=")
+    public fn greaterOrEqual(this, other: Self): boolean {
+        return this.compareTo(other) >= 0;
+    }
+
+    /// Return the smallest identifier.
+    public fn nil(): Self {
+        return Self {};
+    }
+
+    /// Return the largest identifier.
+    public fn max(): Self {
+        return Self { high: uint::max(), low: uint::max() };
+    }
+
+    /// Snapshot exactly sixteen bytes in network order.
+    public fn fromBytes(bytes: Array[byte]): Self {
+        let len = bytes.size();
+        if len != 16 {
+            raise(Error::new(
+                "Unexpected size of raw UUID byte sequence. Expected 16 bytes but found {0} bytes".format(__local, [len]),
+                "UUID_INVALID_BYTES"
+            ));
+        }
+        return Self { high: loadBE(bytes, 0, 8), low: loadBE(bytes, 8, 8) };
+    }
+
+    /// Accept an explicit context for callers constructing values in an arena.
+    /// The two words are stored inline and need no allocation in ctx.
+    public fn from(ctx: Context, bytes: Array[byte]): Self {
+        return Self::fromBytes(bytes);
+    }
+
+    /// Read 32 hexadecimal digits, either contiguous or grouped 8-4-4-4-12.
+    /// Accept ASCII letters of either case. Reject stray separators, prefixes,
+    /// whitespace and non-ASCII digits without constructing an error.
+    public fn tryParse(value: string): Option[Self] {
+        let size = value.byteLength();
+        if size != 32 && size != 36 {
+            return None;
+        }
+        let mut high = 0 as uint;
+        let mut low = 0 as uint;
+        let mut i = 0;
+        let mut digits = 0;
+        while i < size {
+            let code = value.byteAt(i) as int;
+            if size == 36 && (i == 8 || i == 13 || i == 18 || i == 23) {
+                if code != 45 {
+                    return None;
+                }
+            } else {
+                let digit = hexDigit(code);
+                if digit < 0 {
+                    return None;
+                }
+                if digits < 16 {
+                    high = (high << 4) | (digit as uint);
+                } else {
+                    low = (low << 4) | (digit as uint);
+                }
+                digits += 1;
+            }
+            i += 1;
+        }
+        return Some(Self { high: high, low: low });
+    }
+
+    /// Parse a canonical or compact UUID, raising UUID_INVALID_FORMAT on failure.
+    public fn parse(value: string): Self {
+        let id = Self::tryParse(value);
+        if id.isNone() {
+            raise(Error::new("Expected a canonical or compact UUID", "UUID_INVALID_FORMAT"));
+        }
+        return id.unwrap();
+    }
+
+    /// Parse with an explicit context. The returned value is independent of ctx.
+    public fn parse(ctx: Context, value: string): Self {
+        return Self::parse(value);
+    }
+
+    /// Return a fresh copy of all sixteen bytes in network order.
+    public fn bytes(this, ctx: Context): Array[byte] {
+        let data = Array[byte]::ofSize(ctx, 16);
+        storeBE(data, 0, this.high, 8);
+        storeBE(data, 8, this.low, 8);
+        return data;
+    }
+
+    /// Extract the four version bits, including for an unrecognized version.
+    public fn version(this): int {
+        return ((this.high >> 12) & 15) as int;
+    }
+
+    /// Test for the RFC variant, whose two most significant variant bits are 10.
+    public fn isRfcVariant(this): boolean {
+        return (this.low >> 62) == (2 as uint);
+    }
+
+    /// Return a UTC instant for a v6 or v7 identifier. A v6 timestamp loses
+    /// its final 100 ns digit when converted to whole microseconds.
+    public fn timestamp(this): Option[DateTime] {
+        let upper = (this.high >> 16) as int;
+        if this.version() == 7 {
+            return Some(DateTime::fromMillisecondsSinceEpoch(upper));
+        }
+        if this.version() == 6 {
+            let ticks = (upper << 12) | ((this.high & 4095) as int);
+            return Some(DateTime::fromMicrosecondsSinceEpoch((ticks - gregorianOffset) / 10));
+        }
+        return None;
+    }
+
+    /// Set only the version nibble and the two variant bits.
+    exclusive fn flagged(high: uint, low: uint, version: int): Self {
+        return Self {
+            high: (high & 0xffffffffffff0fff) | ((version as uint) << 12),
+            low: (low & 0x3fffffffffffffff) | ((2 as uint) << 62)
+        };
+    }
+
+    /// Generate a v4 identifier with 122 random bits from the OS.
+    public fn v4(): Self {
+        let data = Random::secure().nextBytes(__local, 16);
+        return Self::flagged(loadBE(data, 0, 8), loadBE(data, 8, 8), 4);
+    }
+
+    /// Hash the namespace bytes followed by the exact UTF-8 name, without
+    /// normalization or a terminator. SHA-1 is required by the v5 format.
+    public fn v5(namespace: Self, name: string): Self {
+        let digest = Sha1::start(__local);
+        digest.update(namespace.bytes(__local));
+        digest.update(name.bytes(__local));
+        let data = digest.finish(__local);
+        return Self::flagged(loadBE(data, 0, 8), loadBE(data, 8, 8), 5);
+    }
+
+    /// Split a nonnegative 60-bit timestamp or timestamp/counter pair
+    /// around the four-bit version field.
+    exclusive fn timeHigh(value: int): uint {
+        if value < 0 || value > 1152921504606846975 {
+            raise(Error::new("UUID timestamp out of range", "ERANGE"));
+        }
+        return (((value >> 12) as uint) << 16) | ((value & 4095) as uint);
+    }
+
+    /// Generate a Gregorian-time v6 UUID. Each event loop chooses a random
+    /// 14-bit sequence and 48-bit node. The multicast bit marks a synthetic
+    /// node. Advance logical time and sequence on repeated or regressing ticks.
+    public fn v6(): Self {
+        if v6Node == (0 as uint) {
+            let seed = Random::secure().nextUint();
+            // Reading the seed includes a loop over the bytes. A task can
+            // yield there, so another caller may already have set the node.
+            if v6Node == (0 as uint) {
+                v6Node = (seed & 0xffffffffffff) | ((1 as uint) << 40);
+                v6ClockSeq = ((seed >> 48) & 16383) as int;
+            }
+        }
+        let mut ticks = unixNanoseconds() / 100 + gregorianOffset;
+        if ticks <= lastV6Timestamp {
+            ticks = lastV6Timestamp + 1;
+            v6ClockSeq = (v6ClockSeq + 1) & 16383;
+        }
+        let high = Self::timeHigh(ticks);
+        lastV6Timestamp = ticks;
+        return Self::flagged(high, ((v6ClockSeq as uint) << 48) | v6Node, 6);
+    }
+
+    /// Generate a Unix-time v7 UUID with a random 62-bit tail. Seed the
+    /// 12-bit counter in its lower half for each new millisecond. Increment
+    /// the combined prefix on ties or clock rollback, carrying overflow into
+    /// the next logical millisecond to preserve order within this event loop.
+    public fn v7(): Self {
+        let data = Random::secure().nextBytes(__local, 10);
+        let seed = (loadBE(data, 0, 2) & 2047) as int;
+        let tail = loadBE(data, 2, 8);
+        let baseTime = unixMilliseconds() * 4096;
+        let mut prefix = baseTime + seed;
+        if baseTime <= lastV7Prefix {
+            prefix = lastV7Prefix + 1;
+        }
+        let high = Self::timeHigh(prefix);
+        lastV7Prefix = prefix;
+        return Self::flagged(high, tail, 7);
+    }
+
+    /// Return all 32 lowercase hexadecimal digits without separators.
+    public fn toHex(this, ctx: Context): string {
+        return encodeHex(ctx, this.bytes(__local));
+    }
+
+    /// Format the canonical lowercase 8-4-4-4-12 representation.
+    public fn toString(this, ctx: Context): string {
+        let alphabet = "0123456789abcdef";
+        let mut out = Array[byte]::ofSize(__local, 36);
+        let mut i = 0;
+        let mut pos = 0;
+        let mut word = this.high;
+        while i < 16 {
+            if i == 4 || i == 6 || i == 8 || i == 10 {
+                out[pos] = 45 as byte;
+                pos += 1;
+            }
+            if i == 8 {
+                word = this.low;
+            }
+            let octet = (word >> 56) as int;
+            out[pos] = alphabet.byteAt(octet >> 4);
+            out[pos + 1] = alphabet.byteAt(octet & 15);
+            word = word << 8;
+            pos += 2;
+            i += 1;
+        }
+        return string::fromUtf8(ctx, out).unwrap();
+    }
+
+    /// Compare in network byte order, returning -1, 0 or 1.
+    public fn compareTo(this, other: Self): int {
+        if this.high != other.high {
+            return this.high.compare(other.high);
+        }
+        return this.low.compare(other.low);
+    }
+
+    /// Return a repeatable nonnegative hash. Hash maps use their own private
+    /// seed and hashBytes instead of depending on this fixed public seed.
+    public fn hashCode(this): int {
+        let hash = SipState::new(Array[byte]::ofSize(__local, 16));
+        return (hash.bytes(this.bytes(__local)) & 9223372036854775807) as int;
+    }
+}
+
+impl Eq for Uuid {}
+
+impl Ord for Uuid {
+    /// Compare the most significant bytes first.
+    public fn compare(this, other: Self): int {
+        return this.compareTo(other);
+    }
+}
+
+impl Comparable for Uuid {
+    /// Test equality of all 128 bits.
+    public fn equals(this, other: Self): boolean {
+        return this.high == other.high && this.low == other.low;
+    }
+
+    /// Test strict ascending byte order.
+    public fn lesser(this, other: Self): boolean {
+        return this.compareTo(other) < 0;
+    }
+
+    /// Test strict descending byte order.
+    public fn greater(this, other: Self): boolean {
+        return this.compareTo(other) > 0;
+    }
+}
+
+impl HashKey for Uuid {
+    /// Encode this key for the table's seeded hash function.
+    public fn hashBytes(this, ctx: Context): Array[byte] {
+        return this.bytes(ctx);
+    }
+
+    /// Resolve hash collisions with full UUID equality.
+    public fn keyEquals(this, other: Self): boolean {
+        return this.equals(other);
+    }
+}
+
+impl Into[string] for Uuid {
+    /// Use the canonical representation in casts and format strings.
+    public fn into(this): string {
+        return this.toString(__local);
+    }
+}

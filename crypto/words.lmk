@@ -37,6 +37,29 @@ __library__ fn storeLE(data: Array[byte], offset: int, value: uint, count: int) 
     }
 }
 
+/// Read up to eight network-order bytes without requiring alignment.
+__library__ fn loadBE(data: Array[byte], offset: int, count: int): uint {
+    let mut x = 0 as uint;
+    let mut i = 0;
+    while i < count {
+        x = (x << 8) | (data[offset + i] as uint);
+        i += 1;
+    }
+    return x;
+}
+
+/// Store the low count bytes of a word, most significant byte first.
+__library__ fn storeBE(data: Array[byte], offset: int, value: uint, count: int) {
+    let mut target = data;
+    let mut x = value;
+    let mut i = count;
+    while i > 0 {
+        i -= 1;
+        target[offset + i] = (x & 255) as byte;
+        x = x >> 8;
+    }
+}
+
 /// Copy a bounded range of bytes into a disjoint destination.
 __library__ fn transfer(dest: Array[byte], pos: int, src: Array[byte], start: int, count: int) {
     let mut region = dest.slice(pos, pos + count);

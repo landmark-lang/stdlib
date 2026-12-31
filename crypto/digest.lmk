@@ -5,6 +5,161 @@ import "std:lmk/integer";
 import "std:lmk/result";
 import "std:crypto/words";
 
+/// Return the 20-byte SHA-1 digest in network order. Use for protocols
+/// that require SHA-1, such as UUIDv5. Prefer SHA-256 for new digest uses.
+fn sha1(ctx: Context, data: Array[byte]): Array[byte] {
+    let digest = Sha1::start(__local);
+    digest.update(data);
+    return digest.finish(ctx);
+}
+
+/// Incremental SHA-1 for legacy wire formats. Copies share the message,
+/// including its completion state. Finish once or discard with destroy().
+final class Sha1 {
+    exclusive state: Array[uint];
+    exclusive schedule: Array[uint];
+    exclusive position: Array[int];
+
+    /// Start an empty message. The same 80-word schedule serves all blocks.
+    public fn start(ctx: Context): Self {
+        let mut h = Array[uint]::ofSize(ctx, 5);
+        h[0] = 0x67452301 as uint;
+        h[1] = 0xefcdab89 as uint;
+        h[2] = 0x98badcfe as uint;
+        h[3] = 0x10325476 as uint;
+        h[4] = 0xc3d2e1f0 as uint;
+        return Self {
+            state: h,
+            schedule: Array[uint]::ofSize(ctx, 80),
+            position: Array[int]::ofSize(ctx, 1)
+        };
+    }
+
+    /// Rotate within the low 32 bits of a wider, unsigned accumulator.
+    exclusive fn rotate(word: uint, shift: uint): uint {
+        return ((word << shift) | (word >> ((32 as uint) - shift))) & 4294967295;
+    }
+
+    /// Expand sixteen big-endian words and mix four groups of twenty
+    /// rounds. Intermediate sums fit in uint. Only the low 32 bits carry
+    /// over into the next round and the chaining state.
+    exclusive fn compress(this) {
+        let mut w = this.schedule;
+        let mut h = this.state;
+        let mut i = 16;
+        while i < 80 {
+            w[i] = Self::rotate(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1 as uint);
+            i += 1;
+        }
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        i = 0;
+        while i < 80 {
+            let mut f = b ^ c ^ d;
+            let mut k = 0xca62c1d6 as uint;
+            if i < 20 {
+                f = d ^ (b & (c ^ d));
+                k = 0x5a827999 as uint;
+            } else if i < 40 {
+                k = 0x6ed9eba1 as uint;
+            } else if i < 60 {
+                f = (b & c) | (d & (b | c));
+                k = 0x8f1bbcdc as uint;
+            }
+            let next = (Self::rotate(a, 5 as uint) + f + e + k + w[i]) & 4294967295;
+            e = d;
+            d = c;
+            c = Self::rotate(b, 30 as uint);
+            b = a;
+            a = next;
+            i += 1;
+        }
+        h[0] = (h[0] + a) & 4294967295;
+        h[1] = (h[1] + b) & 4294967295;
+        h[2] = (h[2] + c) & 4294967295;
+        h[3] = (h[3] + d) & 4294967295;
+        h[4] = (h[4] + e) & 4294967295;
+    }
+
+    /// Assemble each input word from most to least significant byte. The
+    /// first byte overwrites whatever the previous block left in the slot.
+    exclusive fn put(this, pos: int, value: uint) {
+        let mut w = this.schedule;
+        let index = (pos / 4) % 16;
+        if pos % 4 == 0 {
+            w[index] = value;
+        } else {
+            w[index] = (w[index] << 8) | value;
+        }
+        if pos % 64 == 63 {
+            this.compress();
+        }
+    }
+
+    /// Return the number of message bytes already absorbed.
+    exclusive fn length(this): int {
+        if this.position.size() == 0 || this.position[0] < 0 {
+            raise(Error::new("Inactive SHA-1 digest", "EBADF"));
+        }
+        return this.position[0];
+    }
+
+    /// Absorb a segment of arbitrary length without retaining the input.
+    /// The final bit count must fit in the algorithm's 64-bit length field.
+    public fn update(this, data: Array[byte]) {
+        let start = this.length();
+        if data.size() > 2305843009213693951 - start {
+            raise(Error::new("SHA-1 message too long", "EOVERFLOW"));
+        }
+        let mut i = 0;
+        while i < data.size() {
+            this.put(start + i, data[i] as uint);
+            i += 1;
+        }
+        let mut position = this.position;
+        position[0] = start + data.size();
+    }
+
+    /// Append the one bit, zero padding and big-endian bit count. Return
+    /// twenty bytes in ctx and invalidate all handles to this digest.
+    public fn finish(this, ctx: Context): Array[byte] {
+        let size = this.length();
+        defer this.destroy();
+        let bits = (size as uint) << 3;
+        this.put(size, 128 as uint);
+        let mut i = size + 1;
+        while i % 64 != 56 {
+            this.put(i, 0 as uint);
+            i += 1;
+        }
+        let mut j = 0;
+        while j < 8 {
+            this.put(i + j, (bits >> (((7 - j) * 8) as uint)) & 255);
+            j += 1;
+        }
+        let out = Array[byte]::ofSize(ctx, 20);
+        j = 0;
+        while j < 5 {
+            storeBE(out, 4 * j, this.state[j], 4);
+            j += 1;
+        }
+        return out;
+    }
+
+    /// Discard the message and clear its state. Repeated calls are safe.
+    public fn destroy(this) {
+        if this.position.size() != 0 {
+            let mut position = this.position;
+            position[0] = -1;
+            erase(this.state);
+            erase(this.schedule);
+        }
+    }
+}
+
 /// SHA-256 digest of a binary message, including embedded zero bytes.
 fn sha256(ctx: Context, data: Array[byte]): Array[byte] {
     return sha2(ctx, data, false);

@@ -6,6 +6,7 @@ A Landmark program starts in `main`. Functions describe work, classes group data
 - [Bindings, types and control flow](#bindings-types-and-control-flow)
 - [Functions and closures](#functions-and-closures)
 - [Modules and imports](#modules-and-imports)
+  - [Installing packages](#installing-packages)
 - [Enums and pattern matching](#enums-and-pattern-matching)
 - [Optional values and errors](#optional-values-and-errors)
 - [Classes and methods](#classes-and-methods)
@@ -22,6 +23,7 @@ A Landmark program starts in `main`. Functions describe work, classes group data
   - [Delivering named events](#delivering-named-events)
   - [OS threads and shared channels](#os-threads-and-shared-channels)
 - [Timers and the event loop](#timers-and-the-event-loop)
+  - [UTC instants](#utc-instants)
 - [Files and networking](#files-and-networking)
   - [Requests, routes and responses](#requests-routes-and-responses)
   - [How the server reaches a route](#how-the-server-reaches-a-route)
@@ -30,6 +32,8 @@ A Landmark program starts in `main`. Functions describe work, classes group data
   - [TLS streams](#tls-streams)
 - [Compression and decompression](#compression-and-decompression)
 - [Randomness, encoding and cryptography](#randomness-encoding-and-cryptography)
+  - [Random streams](#random-streams)
+  - [UUIDs](#uuids)
   - [Hashing a message in parts](#hashing-a-message-in-parts)
   - [Encapsulating a shared key](#encapsulating-a-shared-key)
   - [Signing with a context](#signing-with-a-context)
@@ -51,6 +55,8 @@ lmc build --debug
 ```
 
 The program prints `Hello, Landmark!`. The package name in `config.json` gives the executable its name. The source of the program is `src/main.lmk`.
+
+`lmc new` includes a `.gitignore` for both applications and libraries. It excludes generated files in `build/` and `dist/`, local `.env` files and editor backups. You can commit `config.json`, `lmk.lock` and a sample `.env.example` alongside your source.
 
 The generated `main` takes an `Environment` argument. A program that doesn't need its command-line arguments can use `fn main()`. Replace the contents of `src/main.lmk` with this program to see how Landmark represents text.
 
@@ -179,6 +185,90 @@ After rebuilding with `lmc build --debug`, running `./build/debug/hello 12` prin
 `self:route` selects a module under this package's `src` directory. `std:parse/number` selects a standard library module. A relative import such as `import "./route";` starts in the importing file's directory.
 
 The **prelude** supplies names available without an import. The default prelude includes `Option`, `Result`, `Array`, `List`, `Console`, `File` and `Task`. With `"prelude": "core"` in `config.json`, the automatic imports cover core types and operations. Other modules can still be imported explicitly.
+
+### Installing packages
+
+A Landmark library has a `config.json` and a `src` directory. The library's name supplies the prefix in an import. For a local example, create a library and an application next to each other.
+
+```sh
+lmc new --lib arithmetic
+lmc new calculator
+cd calculator
+lmc add ../arithmetic
+```
+
+The generated library defines `add` in `src/lib.lmk`. In the application, use the package name and the module path relative to `src`.
+
+```landmark
+import "arithmetic:lib" as arithmetic;
+
+fn main() {
+    Console::printLine(arithmetic::add(20, 22) as string);
+}
+```
+
+Run `lmc build --debug` and then `./build/debug/calculator` to print `42`. A path dependency reads the original directory. After changing the library, run `lmc get` to record the new contents. To install an immutable local copy instead, use `lmc get ../arithmetic` in a project that has yet to declare this dependency.
+
+#### Adding a Git dependency
+
+A Git server can host a package directly. Supply the repository with a version, a range or a Git selector. Each line below is a separate way to add the same example package. Replace the example host and namespace with your own.
+
+```sh
+lmc add forge.example/team/arithmetic
+lmc add forge.example/team/arithmetic@v1.2.3
+lmc add 'forge.example/team/arithmetic@^1.2'
+lmc add --git=ssh://git@forge.example/team/arithmetic.git --branch=main
+lmc add --git=forge.example/team/arithmetic --tag=release-2026
+lmc add --git=forge.example/team/arithmetic --rev="$COMMIT"
+```
+
+The short host form uses HTTPS. SSH and HTTPS use the Git credentials configured on your machine. Keep authentication tokens out of the repository address. `--rev` takes a full commit ID. To use a local Git repository, pass its directory to `--git`. Add `--dev` for a development dependency.
+
+Without a selector, Landmark chooses the highest stable SemVer release tagged `1.2.3` or `v1.2.3`. If there is no stable release, it uses the default branch's current commit. A version requirement restricts the search to matching releases. A complete version is exact. For example, `^1.2` accepts `1.9.0` and excludes `2.0.0`. A release tag must agree with the version in the selected manifest.
+
+A dependency can also be declared directly in `config.json`. Run `lmc get` after editing the manifest.
+
+```json
+{
+  "name": "calculator",
+  "type": "app",
+  "version": "0.1.0",
+  "dependencies": [
+    {
+      "name": "arithmetic",
+      "git": "https://forge.example/team/arithmetic",
+      "version": "^1.2"
+    }
+  ]
+}
+```
+
+Use at most one of `branch`, `tag` and `rev` on a Git declaration. A separate `version` constraint checks the selected package. A local declaration uses `"path": "../arithmetic"` relative to its own manifest. A package fetched from Git cannot request local files as dependencies.
+
+Both package authors and consumers can omit `versionCode`. An explicit code, including zero, requires the matching code in the selected package. For installed releases it selects the numeric directory directly. Without it, Landmark searches installed versions for the highest match. Each importing package has its own selection, so two dependencies can use different releases of the same library.
+
+#### Restoring and updating
+
+`lmc get` records the resolved graph in `lmk.lock`. Each Git entry pins the repository fingerprint and full commit. Every package has a SHA-256 digest covering `config.json`, the paths under `src` and their contents. A moved tag or branch leaves an existing pin unchanged. The lock checks the selected bytes. Choosing a trusted publisher for the first installation remains important.
+
+| Command | Effect |
+|---|---|
+| `lmc get --locked` | Restore missing packages using the existing selections and reject any change to the lock. |
+| `lmc get --locked --offline` | Verify the graph from local files without contacting a Git server. |
+| `lmc update arithmetic` | Reconsider matching releases or the branch tip for this name. |
+| `lmc update` | Refresh the graph within the declared constraints. |
+| `lmc remove arithmetic` | Remove the project declaration and its unused lock entries. Other projects retain their cached files. |
+
+Use `config.json` and `lmk.lock` together when sharing an application. A build verifies the locked graph locally. Git packages are cached by name, source fingerprint and commit under `$LMK_HOME/lib`. Set `LMK_LIB` to choose another cache.
+
+For a shared Git namespace, set `LMK_REGISTRY` to a repository prefix such as `https://forge.example/team`. Then `lmc add arithmetic@1.2.3` selects `arithmetic.git` under that prefix. Use `--registry=PREFIX` for a single command. A name-only manifest declaration without a code can also use that prefix if it has no matching installed release. Restoring such a dependency into an empty cache needs the same prefix. For a filesystem mirror, `lmc get --from=/opt/packages` reads directories such as `arithmetic/v1.2.3` or `arithmetic/7` for a release with code 7.
+
+#### Publishing a library
+
+Commit the library's `config.json` and `src` at the root of a Git repository. Run `lmc publish` there to create a local release tag from the manifest version. For example, version `1.2.3` produces `v1.2.3`. Landmark rejects private packages, uncommitted package contents and attempts to replace a different release at the same tag.
+
+To publish to a server, set the manifest's `repo` to the destination and run `lmc publish --push`. This pushes the release tag and the Git history it references. Consumers install only the manifest and regular files under `src`. Keep private data out of the repository history.
+
 
 ## Enums and pattern matching
 
@@ -910,6 +1000,23 @@ Each task stack has 256 KiB of usable space by default. Set `LMK_TASK_STACK_KB` 
 
 Use `EventLoop::activeHandleTypes(ctx)` to see which handles are active. This list includes the scheduler and timers that allow the loop to exit. `backendTimeout()` reports the current poll deadline in milliseconds. A result of `-1` means there is no deadline. Import `std:time` for `monotonicNanoseconds()` to measure elapsed time or `unixNanoseconds()` for wall-clock timestamps.
 
+### UTC instants
+
+`std:util/date` defines `DateTime`, which is also available through the prelude. Use `DateTime::now()` for the current UTC instant. To read a stored timestamp, choose the constructor that matches its unit.
+
+```landmark
+import "std:util/date";
+
+fn main() {
+    let instant = DateTime::fromMillisecondsSinceEpoch(1500);
+    let later = DateTime::fromMicrosecondsSinceEpoch(1500123);
+    let elapsed = later.microsecondsSinceEpoch() - instant.microsecondsSinceEpoch();
+    Console::printLine("{0} microseconds".format(__local, [elapsed]));
+}
+```
+
+This prints `123 microseconds`. Negative offsets represent instants before 1970-01-01 UTC. Comparisons use microsecond precision. Calling `millisecondsSinceEpoch()` discards fractional milliseconds toward zero.
+
 ## Files and networking
 
 File and socket operations return tasks. A `Reader` returns up to the requested number of bytes. An empty stream read means end of file. A `Writer` reports the number of bytes it accepted. A chunk may end inside a UTF-8 sequence, so byte counts and character counts can differ.
@@ -1313,6 +1420,51 @@ Import `std:crypto/random` for OS randomness. `randomBelow(upper)` samples unifo
 
 Use `std:crypto/digest` for `sha256(ctx, data)` and `hmacSha256(ctx, key, data)`. Use `std:crypto/kdf` to derive separate keys from high-entropy material. Distinct purpose labels give separate outputs. `hkdfSha256(ctx, salt, material, info, length)` combines `hkdfExtract` and `hkdfExpand` and produces up to 8,160 bytes. For passwords use the password API below.
 
+### Random streams
+
+Choose `Random::secure()` to draw directly from the operating system. `Random::new(ctx)` draws a fresh seed once and buffers a ChaCha20 stream. Use `Random::new(ctx, seed)` with an integer or `Random::seeded(ctx, key)` with exactly 32 bytes to reproduce an experiment. A seeded generator, its copies and its streams share a cursor. Consume them one at a time on the same event loop.
+
+```landmark
+import "std:crypto/random";
+
+fn main() {
+    let random = Random::new(__local, 42);
+    let rolls = random.ints(__local, 6, 6).map[int](fn(n: int): int {
+        return n + 1;
+    });
+    let total = rolls.fold[int](0, fn(sum: int, roll: int): int {
+        return sum + roll;
+    });
+    Console::printLine("Six dice total {0}".format(__local, [total]));
+}
+```
+
+Here the first `6` requests six draws and the second sets the exclusive upper bound. The stream draws only as `fold` consumes it. `nextInt(upper)` and `nextLong(upper)` sample uniformly from zero up to a positive bound. Without a bound they return 31 and 63 nonnegative bits respectively. `nextUint()` uses all 64 bits. `nextFloat()` and `nextDouble()` return values in `[0, 1)`. Use `nextBool()` for a coin flip.
+
+`nextByte()` reads one byte. `nextBytes(ctx, count)` returns a new array and `fill(array)` writes into existing storage. Both accept up to 1,048,576 bytes per call. The lazy counterparts are `bytes`, `bools`, `ints`, `uints`, `longs`, `floats` and `doubles`. Each takes a context and a count. `ints` and `longs` also accept an optional upper bound.
+
+### UUIDs
+
+Import `std:uuid` to create, parse and compare immutable 128-bit identifiers. Choose `Uuid::v4()` for a random identifier, `Uuid::v5(namespace, name)` for a repeatable name, `Uuid::v6()` for a reordered Gregorian timestamp or `Uuid::v7()` for a Unix millisecond timestamp.
+
+```landmark
+import "std:uuid";
+
+fn main() {
+    let id = Uuid::v5(namespaceDns, "www.example.com");
+    let mut sites = HashMap[Uuid, string]::new(__local);
+    sites.insert(id, "Example");
+    let key = Uuid::parse("2ED6657DE927568B95E12665A8AEA6A2");
+    Console::printLine("{0} {1}".format(__local, [sites.tryGet(key).unwrap(), id]));
+}
+```
+
+This prints `Example 2ed6657d-e927-568b-95e1-2665a8aea6a2`. The predefined namespaces are `namespaceDns`, `namespaceUrl`, `namespaceOid` and `namespaceX500`. Version 5 hashes the namespace bytes followed by the exact UTF-8 name. Normalize names consistently before generating an identifier if different spellings should identify the same resource.
+
+`Uuid::tryParse(text)` returns `Option[Uuid]` and accepts 32 hexadecimal digits or the canonical 8-4-4-4-12 grouping in either case. `Uuid::parse(text)` raises `UUID_INVALID_FORMAT` on failure. `id.toString(ctx)` includes hyphens and `id.toHex(ctx)` omits them. Both use lowercase. `Uuid::fromBytes(data)` reads exactly 16 bytes in network order or raises `UUID_INVALID_BYTES`. Each call to `id.bytes(ctx)` returns an independent copy. Values sort by their bytes, from `nilUuid` through `max`.
+
+Use `id.version()` and `id.isRfcVariant()` to inspect the bit layout. `id.timestamp()` returns an optional [UTC instant](#utc-instants) of type `Option[DateTime]`. Versions 6 and 7 carry a timestamp. Other versions return `None`. Version 6 discards fractions of a microsecond during conversion. Each time-based generator preserves order on its own event loop, even during clock rollback. If the version 7 counter fills, its logical timestamp advances by a millisecond. Independent threads and processes have separate clocks.
+
 ### Authenticated messages
 
 The following program uses `std:crypto/sodium`. This is a Landmark module. It requires no libsodium installation.
@@ -1355,9 +1507,10 @@ The crypto algorithms are implemented in Landmark. Their only platform input is 
 
 | Import | API | Purpose |
 | --- | --- | --- |
-| `std:crypto/random` | `deterministicBytes` | Reproduce a test stream from a 32-byte seed. Repeating a seed repeats every byte. |
+| `std:crypto/random` | `Random`, `deterministicBytes` | Draw values from the OS or reproduce a test stream from a seed. Repeating a seed repeats every byte. |
 | `std:crypto/blake` | `Blake2b::start`, `Blake2b::personalized` | Incremental keyed or unkeyed BLAKE2b, optionally with 16-byte salt and personalization fields. |
 | `std:crypto/bytes` | `LittleEndian`, `pad`, `unpad` | Fixed-width unsigned operations and ISO 7816-4 padding. Authenticate padded input before unpadding. |
+| `std:crypto/digest` | `sha1`, `Sha1::start` | Compute a 20-byte SHA-1 digest for formats that require it, including UUIDv5. |
 | `std:crypto/digest` | `sha256`, `hmacSha256`, `hmacSha512`, `hmacSha512256` | SHA-2 and message authentication. The last function truncates HMAC-SHA-512 to 32 bytes. |
 | `std:crypto/keccak` | `sha3_256`, `sha3_512`, `shake128`, `shake256`, `turboShake128`, `turboShake256` | SHA-3 digests and variable-length outputs. TurboSHAKE takes a final domain byte from 1 through 127. |
 | `std:crypto/kdf` | `hkdfSha256`, `hkdfSha512`, `deriveSubkey` | Extract and expand key material, or derive a 16–64 byte BLAKE2b subkey from a 32-byte key, a `uint` identifier and an eight-byte domain. |
@@ -1398,6 +1551,8 @@ fn main() {
     Console::printLine(encodeHex(__local, hash.finish(__local)));
 }
 ```
+
+For protocols that require SHA-1, `sha1(ctx, data)` hashes one array and `Sha1::start(ctx)` accepts multiple chunks. Use SHA-256 for new digest applications.
 
 The same `update` and `finish` pattern works with `Blake2b::start(ctx, key, length)`, `Hmac::start256(ctx, key)`, `Hmac::start512(ctx, key)`, `Hmac::start512256(ctx, key)` and `Poly1305::start(ctx, oneTimeKey)`. Use `verify(tag)` in place of `finish` to check an HMAC or Poly1305 tag. Copies share state. Finishing through one handle invalidates all of them.
 

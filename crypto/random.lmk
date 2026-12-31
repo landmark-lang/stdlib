@@ -1,3 +1,8 @@
+import "std:lmk/integer";
+import "std:lmk/float";
+import "std:lmk/memory";
+import "std:collection/stream";
+import "std:crypto/words";
 import "std:async/task";
 import "std:crypto/chacha";
 import "std:lmk/result";
@@ -19,37 +24,285 @@ fn randomBytes(ctx: Context, count: int): Array[byte];
 #native("lm_entropy")
 fn randomBytesAsync(ctx: Context, count: int): Task[Array[byte]];
 
-/// Draw uniformly from [0, upper). Reject nonpositive bounds. Mask off
-/// unnecessary high bits and retry out-of-range samples to avoid modulo bias.
-fn randomBelow(upper: int): int {
-    if upper < 1 {
-        raise(Error::new("Expected a positive random bound", "EINVAL"));
+/// A source of bytes and uniformly distributed values. The default value
+/// and secure() use the operating system. Seeded generators replay a
+/// ChaCha20 stream and are intended for simulations and repeatable tests.
+/// Copies of a seeded generator and its streams share one cursor. Keep that
+/// cursor on one event loop and serialize draws from separate tasks.
+final class Random {
+    exclusive key: Array[byte];
+    exclusive block: Array[byte];
+    exclusive position: Ref[int];
+
+    /// Read fresh OS entropy on each draw. Provider failures propagate to
+    /// the caller. There is no fallback to a predictable seed.
+    public fn secure(): Self {
+        return Self {};
     }
-    if upper == 1 {
-        return 0;
+
+    /// Start a buffered generator with a fresh 32-byte seed. For keys and
+    /// identifiers use secure() to request bytes directly from the OS.
+    public fn new(ctx: Context): Self {
+        let seed = randomBytes(__local, 32);
+        defer erase(seed);
+        return Self::seeded(ctx, seed);
     }
-    let mut top = upper - 1;
-    let mut bytes = 1;
-    while top > 255 {
-        bytes += 1;
-        top = top >> 8;
+
+    /// Encode a signed seed as eight little-endian two's-complement bytes
+    /// followed by 24 zeroes. Equal seeds reproduce the same draws.
+    public fn new(ctx: Context, seed: int): Self {
+        let key = Array[byte]::ofSize(__local, 32);
+        let bits = ((seed & 9223372036854775807) as uint) | ((((seed >> 63) & 1) as uint) << 63);
+        storeLE(key, 0, bits, 8);
+        return Self::seeded(ctx, key);
     }
-    let mut mask = 1;
-    while mask < top {
-        mask = (mask << 1) | 1;
+
+    /// Snapshot a 32-byte seed in ctx. Consecutive byte draws reproduce
+    /// deterministicBytes, including across 64-byte block boundaries.
+    /// The 32-bit block counter permits 256 GiB per seed. Further reads
+    /// raise ERANGE before the counter could repeat a block.
+    public fn seeded(ctx: Context, seed: Array[byte]): Self {
+        if seed.size() != 32 {
+            raise(Error::new("Expected a 32-byte random seed", "EINVAL"));
+        }
+        return Self {
+            key: portion(ctx, seed, 0, 32),
+            block: Array[byte]::ofSize(ctx, 64),
+            position: copy(ctx, 0)
+        };
     }
-    let mut value = upper;
-    while value >= upper {
-        lifetime attempt;
-        let data = randomBytes(attempt, bytes);
-        value = (data[0] as int) & mask;
-        let mut i = 1;
-        while i < bytes {
-            value = (value << 8) | (data[i] as int);
-            i += 1;
+
+    /// Materialize one IETF ChaCha20 block in a short-lived frame. The
+    /// persistent buffer is reused, so long streams keep a fixed footprint.
+    exclusive fn refill(this, offset: int) {
+        let data = chaCha20(
+            __local,
+            this.key,
+            "LibsodiumDRG".bytes(__local),
+            (offset / 64) as uint,
+            Array[byte]::ofSize(__local, 64)
+        );
+        defer erase(data);
+        transfer(this.block, 0, data, 0, 64);
+    }
+
+    /// Fill an existing array, starting at its first byte. A single call
+    /// accepts up to 1,048,576 bytes. Check exhaustion before writing.
+    public fn fill(this, dest: Array[byte]) {
+        let count = dest.size();
+        if count > 1048576 {
+            raise(Error::new("Random request exceeds 1 MiB", "EINVAL"));
+        }
+        if this.key.size() == 0 {
+            let data = randomBytes(__local, count);
+            defer erase(data);
+            transfer(dest, 0, data, 0, count);
+            return;
+        }
+        let mut pos = this.position.deref().unwrap();
+        if count > 274877906944 - pos {
+            raise(Error::new("Random stream exhausted", "ERANGE"));
+        }
+        let mut i = 0;
+        while i < count {
+            let index = pos % 64;
+            if index == 0 {
+                this.refill(pos);
+            }
+            let mut n = 64 - index;
+            if n > count - i {
+                n = count - i;
+            }
+            transfer(dest, i, this.block, index, n);
+            pos += n;
+            i += n;
+            this.position.set(pos);
         }
     }
-    return value;
+
+    /// Return a new independent array of zero through 1,048,576 bytes.
+    public fn nextBytes(this, ctx: Context, count: int): Array[byte] {
+        if count < 0 || count > 1048576 {
+            raise(Error::new("Invalid random byte count", "EINVAL"));
+        }
+        if this.key.size() == 0 {
+            return randomBytes(ctx, count);
+        }
+        let out = Array[byte]::ofSize(ctx, count);
+        this.fill(out);
+        return out;
+    }
+
+    /// Draw one octet, including both zero and 255.
+    public fn nextByte(this): byte {
+        if this.key.size() == 0 {
+            return randomBytes(__local, 1)[0];
+        }
+        let pos = this.position.deref().unwrap();
+        if pos >= 274877906944 {
+            raise(Error::new("Random stream exhausted", "ERANGE"));
+        }
+        if pos % 64 == 0 {
+            this.refill(pos);
+        }
+        this.position.set(pos + 1);
+        return this.block[pos % 64];
+    }
+
+    /// Draw a boolean from the low bit of one byte.
+    public fn nextBool(this): boolean {
+        return ((this.nextByte() as int) & 1) != 0;
+    }
+
+    /// Draw an unsigned 64-bit word in little-endian stream order.
+    public fn nextUint(this): uint {
+        return loadLE(this.nextBytes(__local, 8), 0, 8);
+    }
+
+    /// Return a nonnegative 31-bit integer.
+    public fn nextInt(this): int {
+        return (loadLE(this.nextBytes(__local, 4), 0, 4) & 2147483647) as int;
+    }
+
+    /// Draw uniformly from [0, upper). Reject the short prefix of the
+    /// 64-bit range so every remainder occurs equally often. The expression
+    /// for 2^64 modulo upper avoids forming 2^64 in a uint.
+    public fn nextInt(this, upper: int): int {
+        if upper <= 0 {
+            raise(Error::new("Expected a positive random bound", "EINVAL"));
+        }
+        if upper == 1 {
+            return 0;
+        }
+        let bound = upper as uint;
+        let threshold = ((uint::max() % bound) + 1) % bound;
+        let mut word = this.nextUint();
+        while word < threshold {
+            word = this.nextUint();
+        }
+        return (word % bound) as int;
+    }
+
+    /// Draw a nonnegative 63-bit integer.
+    public fn nextLong(this): int64 {
+        return (this.nextUint() >> 1) as int64;
+    }
+
+    /// Draw a nonnegative int64 below an exclusive positive bound.
+    public fn nextLong(this, upper: int64): int64 {
+        return this.nextInt(upper as int) as int64;
+    }
+
+    /// Draw one of 2^53 equally spaced float64 values in [0, 1).
+    public fn nextDouble(this): float64 {
+        return ((this.nextUint() >> 11) as float64) / 9007199254740992.0;
+    }
+
+    /// Draw one of 2^24 equally spaced float32 values in [0, 1).
+    public fn nextFloat(this): float32 {
+        return (((this.nextInt() >> 7) as float64) / 16777216.0) as float32;
+    }
+
+    /// Pull at most count samples, without materializing an array. A
+    /// failed draw leaves the remaining sample count unchanged.
+    exclusive fn draws[type T](ctx: Context, count: int, sample: fn() => T): Stream[T] {
+        if count < 0 {
+            raise(Error::new("Negative random stream length", "EINVAL"));
+        }
+        let remaining = copy(ctx, count);
+        return LazyIterator[T]::from(fn(): Option[T] {
+            let n = remaining.deref().unwrap();
+            if n == 0 {
+                return None;
+            }
+            let value = sample();
+            remaining.set(n - 1);
+            return Some(value);
+        });
+    }
+
+    /// Yield count individual bytes on demand.
+    public fn bytes(this, ctx: Context, count: int): Stream[byte] {
+        let source = this;
+        return Self::draws[byte](ctx, count, fn(): byte {
+            return source.nextByte();
+        });
+    }
+
+    /// Yield count booleans on demand.
+    public fn bools(this, ctx: Context, count: int): Stream[boolean] {
+        let source = this;
+        return Self::draws[boolean](ctx, count, fn(): boolean {
+            return source.nextBool();
+        });
+    }
+
+    /// Yield count nonnegative 31-bit integers on demand.
+    public fn ints(this, ctx: Context, count: int): Stream[int] {
+        let source = this;
+        return Self::draws[int](ctx, count, fn(): int {
+            return source.nextInt();
+        });
+    }
+
+    /// Yield count integers from zero up to the exclusive bound.
+    public fn ints(this, ctx: Context, count: int, upper: int): Stream[int] {
+        if upper <= 0 {
+            raise(Error::new("Expected a positive random bound", "EINVAL"));
+        }
+        let source = this;
+        return Self::draws[int](ctx, count, fn(): int {
+            return source.nextInt(upper);
+        });
+    }
+
+    /// Yield count nonnegative int64 values on demand.
+    public fn longs(this, ctx: Context, count: int): Stream[int64] {
+        let source = this;
+        return Self::draws[int64](ctx, count, fn(): int64 {
+            return source.nextLong();
+        });
+    }
+
+    /// Yield count int64 values from zero up to the exclusive bound.
+    public fn longs(this, ctx: Context, count: int, upper: int64): Stream[int64] {
+        if upper <= (0 as int64) {
+            raise(Error::new("Expected a positive random bound", "EINVAL"));
+        }
+        let source = this;
+        return Self::draws[int64](ctx, count, fn(): int64 {
+            return source.nextLong(upper);
+        });
+    }
+
+    /// Yield count unsigned 64-bit words on demand.
+    public fn uints(this, ctx: Context, count: int): Stream[uint] {
+        let source = this;
+        return Self::draws[uint](ctx, count, fn(): uint {
+            return source.nextUint();
+        });
+    }
+
+    /// Yield count float32 samples in [0, 1) on demand.
+    public fn floats(this, ctx: Context, count: int): Stream[float32] {
+        let source = this;
+        return Self::draws[float32](ctx, count, fn(): float32 {
+            return source.nextFloat();
+        });
+    }
+
+    /// Yield count float64 samples in [0, 1) on demand.
+    public fn doubles(this, ctx: Context, count: int): Stream[float64] {
+        let source = this;
+        return Self::draws[float64](ctx, count, fn(): float64 {
+            return source.nextDouble();
+        });
+    }
+}
+
+/// Draw uniformly from zero up to an exclusive positive bound using OS entropy.
+fn randomBelow(upper: int): int {
+    return Random::secure().nextInt(upper);
 }
 
 /// Generate an unpadded URL-safe token from the requested number of

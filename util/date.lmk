@@ -1,0 +1,84 @@
+import "std:lmk/core";
+import "std:lmk/base";
+import "std:lmk/compare";
+import "std:time";
+
+/// A UTC instant measured in microseconds from the Unix epoch. Negative
+/// values precede 1970-01-01. The default value represents the epoch.
+final class DateTime {
+    exclusive micros: int;
+
+    /// Test whether the instants differ.
+    #operator("!=")
+    public fn differs(this, other: Self): boolean {
+        return !this.equals(other);
+    }
+
+    /// Test whether this instant sorts before or equals the other.
+    #operator("<=")
+    public fn lesserOrEqual(this, other: Self): boolean {
+        return this.compare(other) <= 0;
+    }
+
+    /// Test whether this instant sorts after or equals the other.
+    #operator(">=")
+    public fn greaterOrEqual(this, other: Self): boolean {
+        return this.compare(other) >= 0;
+    }
+
+    /// Sample the system wall clock, discarding sub-microsecond precision.
+    public fn now(): Self {
+        return Self::fromMicrosecondsSinceEpoch(unixNanoseconds() / 1000);
+    }
+
+    /// Construct an instant from a signed count of Unix microseconds.
+    public fn fromMicrosecondsSinceEpoch(value: int): Self {
+        return Self { micros: value };
+    }
+
+    /// Construct an instant from milliseconds that fit in the microsecond range.
+    public fn fromMillisecondsSinceEpoch(value: int): Self {
+        return Self::fromMicrosecondsSinceEpoch(value * 1000);
+    }
+
+    /// Return the full signed epoch offset.
+    public fn microsecondsSinceEpoch(this): int {
+        return this.micros;
+    }
+
+    /// Return the signed epoch offset in whole milliseconds, truncating toward zero.
+    public fn millisecondsSinceEpoch(this): int {
+        return this.micros / 1000;
+    }
+
+    /// All DateTime values represent UTC, independent of the host time zone.
+    public fn isUtc(this): boolean {
+        return true;
+    }
+}
+
+impl Eq for DateTime {}
+
+impl Ord for DateTime {
+    /// Sort instants chronologically.
+    public fn compare(this, other: Self): int {
+        return this.micros.compare(other.micros);
+    }
+}
+
+impl Comparable for DateTime {
+    /// Test whether the instants coincide at microsecond precision.
+    public fn equals(this, other: Self): boolean {
+        return this.micros == other.micros;
+    }
+
+    /// Test whether this instant precedes the other.
+    public fn lesser(this, other: Self): boolean {
+        return this.micros < other.micros;
+    }
+
+    /// Test whether this instant follows the other.
+    public fn greater(this, other: Self): boolean {
+        return this.micros > other.micros;
+    }
+}

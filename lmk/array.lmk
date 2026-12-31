@@ -11,6 +11,19 @@ class Array[type T] {
     #intrinsic("array")
     public fn ofSize(ctx: Context, count: int): Array[T];
 
+    /// Allocate a fixed-size array of elements with a given initial value.
+    /// @param ctx Lifetime of the backing storage.
+    /// @param count Number of elements.
+    public fn ofSize(ctx: Context, count: int, value: T): Array[T] {
+        let mut initial = Self::ofSize(ctx, count);
+        let mut i = 0;
+        while i < count {
+            initial.set(i, value);
+            i += 1;
+        }
+        return initial;
+    }
+
     /// Return the number of elements in the array.
     #native("lm_count")
     public fn size(this): int;
