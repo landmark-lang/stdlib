@@ -574,6 +574,8 @@ This prints `Hill → Market → Central (3 stops)`. `split` preserves empty fie
 
 A mixed argument list passed directly to `format` or `string::formatArgs` converts each element to a string once, in source order. A user type participates through [`Into[string]`](#generics-bases-and-operators). `string::formatArgs(__local, [42, true, "ready"])` saves the converted values for reuse in multiple templates.
 
+Use a literal or an immutable binding when the template is fixed. Landmark can then parse the template at compile time and fill in the arguments at runtime. For example, `"worker {0} {1}\n".format(__local, [Thread::id(), target])` reads the current worker and target each time it runs. A template read from a file uses the same syntax and is parsed at runtime.
+
 ## Lifetimes and references
 
 A `Context` identifies an arena that owns storage. Functions that allocate take a context so the caller can choose the lifetime of the result. For example, in `copy(ctx, 42)`, `ctx` selects the arena that owns the integer.
@@ -643,6 +645,8 @@ fn main() {
 ```
 
 Landmark evaluates `minutes(1)` and selects the branch for a block size of `15`. The program prints `4`. A `comptime { … }` block can run a sequence of statements, including loops. A `comptime let mut` binding can change during that evaluation.
+
+A method can declare `comptime this` to use its receiver in compile-time expressions. The receiver must be known and the method cannot mutate it. When otherwise equivalent overloads accept `this` and `comptime this`, Landmark prefers the latter for known values. A runtime value uses the ordinary overload.
 
 Compile-time code follows Landmark's type, visibility, and mutation rules. It can compute values from known inputs. It cannot wait on tasks, perform host I/O, call unsafe foreign functions or pass a live compile-time pointer into a running program.
 

@@ -210,6 +210,35 @@ class StringBuilder {
     }
 }
 
+/// One scanner result. Copy [start, end), insert the indexed value if
+/// present, then resume scanning at next. A negative index means no value.
+internal final class FormatStep {
+    /// Exclusive byte offset of the literal run.
+    public end: int;
+    /// Byte offset after the escape or substitution.
+    public next: int;
+    /// Zero-based argument to insert, or -1 for a literal alone.
+    public index: int;
+}
+
+/// A hole in the join array and the argument that supplies its bytes.
+internal final class FormatSlot {
+    /// Field to fill before joining.
+    public position: int;
+    /// Zero-based position in the converted arguments.
+    public index: int;
+}
+
+/// Preparsed literal fields, substitutions and minimum argument count.
+internal final class FormatPlan {
+    /// Literal runs interleaved with empty fields for substitutions.
+    public parts: Array[string];
+    /// One entry per placeholder, including repetitions.
+    public slots: Array[FormatSlot];
+    /// The largest referenced index plus one, or zero without placeholders.
+    public required: int;
+}
+
 /// UTF-8 text. Byte operations preserve raw input. Scalar operations decode malformed sequences
 /// as U+FFFD.
 class string {}
@@ -491,11 +520,148 @@ impl string {
         return this.interpolate(ctx, string::formatArgs(__local, args));
     }
 
-    /// Expand preconverted values without interpreting their contents as template syntax.
+    /// Substitute zero-based placeholders such as `{0}`. Use `{{` and `}}` for literal braces.
+    /// Known templates can be parsed at compile time. Argument expressions still execute once
+    /// in source order, including unused arguments. Missing or malformed indices stay visible.
+    /// @param ctx Lifetime of the formatted string.
+    /// @param args Values convertible with `as string`. A literal array can mix types.
+    /// @returns The expanded text. Braces inside argument values remain literal.
+    /// ```landmark
+    /// let score = "{1} scored {0}".format(__local, [42, "Ada"]);
+    /// ```
+    #stringify
+    public fn format(comptime this, ctx: Context, args: Array[string]): string {
+        // Keep the worst-case scanner work inside the comptime branch quota.
+        if comptime(this.byteLength() <= 160) {
+            comptime let plan = this.formatPlan(__local);
+            // A missing index leaves its closing brace available to pair
+            // with the next brace. Re-scan with the actual bound in that case.
+            if comptime(plan.required > 0) {
+                if args.size() < comptime(plan.required) {
+                    return this.interpolate(ctx, args);
+                }
+            }
+            return string::renderFormat(__local, ctx, plan, args);
+        } else {
+            return this.interpolate(ctx, args);
+        }
+    }
+
+    /// Convert each element of a typed array once before applying the known template.
+    /// @param ctx Lifetime of the formatted string.
+    /// @param args Array of values convertible with `as string`.
+    /// @returns The expanded text with missing or malformed indices left visible.
+    #stringify
+    public fn format[type T](comptime this, ctx: Context, args: Array[T]): string {
+        return this.format(ctx, string::formatArgs(__local, args));
+    }
+
+    /// The first context owns materialized constants. Keep the temporary
+    /// fields and their argument references in scratch, even when the result
+    /// belongs to a long-lived arena. Only join writes to the caller's ctx.
+    exclusive fn renderFormat(scratch: Context, ctx: Context, comptime plan: FormatPlan, args: Array[string]): string {
+        let mut parts = comptime(plan.parts);
+        if comptime(plan.slots.size() > 0) {
+            let slots = comptime(plan.slots);
+            let mut i = 0;
+            while i < slots.size() {
+                let slot = slots[i];
+                parts[slot.position] = args[slot.index];
+                i += 1;
+            }
+        }
+        return "".join(ctx, parts);
+    }
+
+    /// Split a known template into the exact number of fields needed by join.
+    /// The scratch array and the byte offsets never leave the compiler.
+    exclusive fn formatPlan(this, ctx: Context): FormatPlan {
+        let size = this.byteLength();
+        let mut steps = Array[FormatStep]::ofSize(__local, size);
+        let mut count = 0;
+        let mut fields = 0;
+        let mut holes = 0;
+        let mut required = 0;
+        let mut start = 0;
+        while start < size {
+            let step = this.formatStep(start, int::max());
+            steps[count] = step;
+            count += 1;
+            if step.end > start {
+                fields += 1;
+            }
+            if step.index >= 0 {
+                holes += 1;
+                fields += 1;
+                if step.index >= required {
+                    required = step.index + 1;
+                }
+            }
+            start = step.next;
+        }
+        let mut parts = Array[string]::ofSize(ctx, fields);
+        let mut slots = Array[FormatSlot]::ofSize(ctx, holes);
+        let mut i = 0;
+        let mut pos = 0;
+        let mut slot = 0;
+        start = 0;
+        while i < count {
+            let step = steps[i];
+            if step.end > start {
+                parts[pos] = this.copyBytes(ctx, start, step.end);
+                pos += 1;
+            }
+            if step.index >= 0 {
+                slots[slot] = FormatSlot { position: pos, index: step.index };
+                slot += 1;
+                pos += 1;
+            }
+            start = step.next;
+            i += 1;
+        }
+        return FormatPlan { parts: parts, slots: slots, required: required };
+    }
+
+    /// Scan one literal run followed by an optional substitution. Braces and
+    /// digits are ASCII bytes, so every boundary also preserves UTF-8 scalars.
+    /// A malformed or unavailable index consumes only the opening brace.
+    exclusive fn formatStep(this, start: int, limit: int): FormatStep {
+        let size = this.byteLength();
+        let mut i = start;
+        while i < size {
+            let code = this.byteAt(i) as int;
+            i += 1;
+            if (code == 123 || code == 125) && i < size && (this.byteAt(i) as int) == code {
+                return FormatStep { end: i, next: i + 1, index: -1 };
+            }
+            if code == 123 {
+                let mut j = i;
+                let mut index = 0;
+                while j < size {
+                    let digit = (this.byteAt(j) as int) - 48;
+                    if digit < 0 || digit > 9 {
+                        break;
+                    }
+                    // Saturate at the exclusive bound before multiplying,
+                    // even when the template contains arbitrarily many digits.
+                    if index > limit / 10 || (index == limit / 10 && digit >= limit % 10) {
+                        index = limit;
+                        break;
+                    }
+                    index = index * 10 + digit;
+                    j += 1;
+                }
+                if j > i && index < limit && j < size && (this.byteAt(j) as int) == 125 {
+                    return FormatStep { end: i - 1, next: j + 1, index: index };
+                }
+            }
+        }
+        return FormatStep { end: size, next: size, index: -1 };
+    }
+
+    /// Decode malformed template bytes before scanning. Arguments are copied
+    /// verbatim, including embedded zeroes, braces and invalid UTF-8 bytes.
     exclusive fn interpolate(this, ctx: Context, values: Array[string]): string {
-        // Braces and digits are single-byte UTF-8 scalars. Copy literal runs
-        // as a whole, preserving the decoder's replacement policy for invalid
-        // templates. Argument bytes are always inserted verbatim.
         let mut text = this;
         if !text.isValidUtf8() {
             text.correct();
@@ -503,43 +669,18 @@ impl string {
         let size = text.byteLength();
         let mut output = StringBuilder::create(__local);
         let mut start = 0;
-        let mut i = 0;
-        while i < size {
-            let code = text.byteAt(i) as int;
-            i += 1;
-            if (code == 123 || code == 125) && i < size && (text.byteAt(i) as int) == code {
-                // Include the first brace in this literal and skip its twin.
-                output.add(text.copyBytes(__local, start, i));
-                i += 1;
-                start = i;
-            } else if code == 123 {
-                let mut j = i;
-                let mut index = 0;
-                while j < size {
-                    let digit = (text.byteAt(j) as int) - 48;
-                    if digit < 0 || digit > 9 {
-                        break;
-                    }
-                    if index <= values.size() {
-                        index = index * 10 + digit;
-                    }
-                    j += 1;
-                }
-                if j > i && j < size && (text.byteAt(j) as int) == 125 && index < values.size() {
-                    if start < i - 1 {
-                        output.add(text.copyBytes(__local, start, i - 1));
-                    }
-                    output.add(values[index]);
-                    i = j + 1;
-                    start = i;
-                }
+        while start < size {
+            let step = text.formatStep(start, values.size());
+            if start == 0 && step.end == size {
+                return text.copyBytes(ctx, 0, size);
             }
-        }
-        if start == 0 {
-            return text.copyBytes(ctx, 0, size);
-        }
-        if start < size {
-            output.add(text.copyBytes(__local, start, size));
+            if start < step.end {
+                output.add(text.copyBytes(__local, start, step.end));
+            }
+            if step.index >= 0 {
+                output.add(values[step.index]);
+            }
+            start = step.next;
         }
         return output.finish(ctx);
     }
