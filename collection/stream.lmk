@@ -190,6 +190,17 @@ impl string {
         });
         return transformed.toString(__local);
     }
+
+     /// Uppercase ASCII letters in a UTF-8 string. Preserve all other scalars and the input.
+    public fn toUpperCase(this): string {
+        let transformed = this.codePoints(__local).stream(__local).map(fn(code) {
+            if code >= 97 && code <= 122 {
+                return code - 32;
+            }
+            return code;
+        });
+        return transformed.toString(__local);
+    }
 }
 
 /// The stream type alias is a convenience for users who want to avoid the `LazyIterator` name.
