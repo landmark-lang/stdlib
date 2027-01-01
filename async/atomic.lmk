@@ -1,0 +1,196 @@
+import "std:lmk/core";
+import "std:lmk/base";
+import "std:lmk/context";
+import "std:lmk/memory";
+import "std:lmk/result";
+import "std:lmk/target";
+import "std:async/worker";
+import "std:async/group";
+
+/// A sequentially consistent flag. Copies share one synchronized word, including
+/// copies passed to Thread::start. Keep its lifetime alive until all threads join.
+/// Construct with new before use. Pool workers accept only built-in handles.
+final class AtomicBool {
+    // The runtime owns this handle's layout. Only zero and one are ever stored.
+    exclusive word: AtomicInt;
+
+    /// Allocate a shared flag in ctx with the supplied initial value.
+    public fn new(ctx: Context, value: boolean): Self {
+        return Self { word: AtomicInt::new(ctx, Self::bit(value)) };
+    }
+
+    /// Encode both states explicitly without depending on the C boolean layout.
+    exclusive fn bit(value: boolean): int {
+        if value {
+            return 1;
+        }
+        return 0;
+    }
+
+    /// Read a snapshot of the shared flag.
+    public fn load(this): boolean {
+        return this.word.load() != 0;
+    }
+
+    /// Publish a new value to all aliases.
+    public fn store(this, value: boolean) {
+        this.word.store(Self::bit(value));
+    }
+
+    /// Replace only on equality. A false result means the comparison failed.
+    public fn compareExchange(this, expected: boolean, replacement: boolean): boolean {
+        return this.word.compareExchange(Self::bit(expected), Self::bit(replacement));
+    }
+
+    /// Replace the flag and return the previous value.
+    public fn swap(this, value: boolean): boolean {
+        return this.update(value, value);
+    }
+
+    /// Atomically AND with value and return the previous value.
+    public fn fetchAnd(this, value: boolean): boolean {
+        return this.update(false, value);
+    }
+
+    /// Atomically OR with value and return the previous value.
+    public fn fetchOr(this, value: boolean): boolean {
+        return this.update(value, true);
+    }
+
+    /// Atomically XOR with value and return the previous value.
+    public fn fetchXor(this, value: boolean): boolean {
+        return this.update(value, !value);
+    }
+
+    /// Invert the flag and return its previous value.
+    public fn fetchNot(this): boolean {
+        return this.update(true, false);
+    }
+
+    /// Each boolean operation has two possible outputs. A failed strong exchange
+    /// observed the other bit, so retry with that bit without a separate load.
+    exclusive fn update(this, whenFalse: boolean, whenTrue: boolean): boolean {
+        let mut old = this.load();
+        while true {
+            let mut next = whenFalse;
+            if old {
+                next = whenTrue;
+            }
+            if this.compareExchange(old, next) {
+                return old;
+            }
+            // Hint only on contention. Neither instruction parks the event loop.
+            // AtomicInt supplies the ordering on every architecture.
+            unsafe {
+                if comptime(Target::arch() == "x86_64") {
+                    asm("pause");
+                }
+                if comptime(Target::arch() == "aarch64") {
+                    asm("yield");
+                }
+            }
+            old = !old;
+        }
+        return old;
+    }
+}
+
+/// A single-assignment reference shared by tasks on one event loop. Copies
+/// share both the payload and the initialization gate. T must be copyable.
+/// Readers receive a copy so they cannot replace or delete the private slot.
+/// References inside T retain their ordinary aliasing semantics.
+final class OnceCell[type T != ReferenceType] {
+    exclusive slot: Ref[T];
+    exclusive ready: Ref[int];
+    exclusive gate: Mutex;
+
+    /// Allocate an empty cell in ctx. No initializer runs during construction.
+    public fn new(ctx: Context): Self {
+        return Self {
+            slot: new[T](ctx),
+            ready: copy(ctx, 0),
+            gate: Mutex::new(ctx)
+        };
+    }
+
+    /// Check publication without waiting for an initializer. The private flag is
+    /// an aligned, live 64-bit word. Acquire pairs with publish's release store.
+    public fn isInitialized(this): boolean {
+        let flag = this.ready;
+        if flag.isNull() {
+            panic("Unassigned OnceCell");
+        }
+        let mut state = 0;
+        unsafe {
+            if comptime(Target::arch() == "aarch64") {
+                asm("ldar %0, [%1]" : "=r"(state) : "r"(flag) : "memory");
+                return state != 0;
+            }
+            if comptime(Target::arch() == "x86_64") {
+                // Aligned MOV already has acquire semantics under x86 TSO.
+                asm("movq (%1), %0" : "=r"(state) : "r"(flag) : "memory");
+                return state != 0;
+            }
+        }
+        // Tasks on this loop cannot interleave within a managed word read.
+        return flag.deref().unwrap() != 0;
+    }
+
+    /// Store only under the gate. Retain the payload's dependencies through
+    /// Ref.set before making the initialized state visible to readers.
+    exclusive fn publish(this, value: T) {
+        this.slot.set(value);
+        let flag = this.ready;
+        let state = 1;
+        unsafe {
+            if comptime(Target::arch() == "aarch64") {
+                asm("stlr %0, [%1]" :: "r"(state), "r"(flag) : "memory");
+                return;
+            }
+            if comptime(Target::arch() == "x86_64") {
+                asm("movq %0, (%1)" :: "r"(state), "r"(flag) : "memory");
+                return;
+            }
+        }
+        flag.set(state);
+    }
+
+    /// Return None while empty or initializing. This operation never waits.
+    public fn get(this): Option[T] {
+        if this.isInitialized() {
+            return this.slot.deref();
+        }
+        return None;
+    }
+
+    /// Wait for any pending initializer. Return true only if this call published.
+    public fn set(this, value: T): boolean {
+        if this.isInitialized() {
+            return false;
+        }
+        let cell = this;
+        return this.gate.withLock(fn(): boolean {
+            if cell.isInitialized() {
+                return false;
+            }
+            cell.publish(value);
+            return true;
+        });
+    }
+
+    /// Initialize at most once successfully. Concurrent callers park at the gate.
+    /// Failure or cancellation before publication releases the gate for retry.
+    /// The initializer may suspend but must never recursively initialize this cell.
+    public fn getOrInit(this, initialize: fn() => T): T {
+        if this.isInitialized() {
+            return this.slot.deref().unwrap();
+        }
+        let cell = this;
+        return this.gate.withLock(fn(): T {
+            if !cell.isInitialized() {
+                cell.publish(initialize());
+            }
+            return cell.slot.deref().unwrap();
+        });
+    }
+}

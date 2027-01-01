@@ -1,0 +1,144 @@
+import "std:async/atomic";
+import "std:test";
+
+/// Boolean operations return the old bit and preserve shared identity.
+#test
+fn flagOperations() {
+    let flag = AtomicBool::new(__local, false);
+    let alias = flag;
+    expect(!flag.load() && !alias.compareExchange(true, false), "expected mismatch");
+    expect(alias.compareExchange(false, true) && flag.load(), "exchange");
+    expect(flag.swap(false) && !alias.load(), "swap");
+    expect(!flag.fetchOr(true) && flag.fetchAnd(false), "or/and");
+    expect(!flag.fetchXor(true) && alias.fetchNot() && !flag.load(), "xor/not");
+    alias.store(true);
+    expect(flag.load(), "store");
+}
+
+/// Threads compete for one transition and return their own success bit.
+fn claim(flag: AtomicBool): boolean {
+    return flag.compareExchange(false, true);
+}
+
+/// Both threads must address the same synchronized word.
+#test
+fn raceFlag() {
+    let flag = AtomicBool::new(__local, false);
+    let a = Thread::start(__local, claim, flag);
+    let b = Thread::start(__local, claim, flag);
+    let first = await a;
+    let second = await b;
+    expect(first != second && flag.load(), "one winner");
+}
+
+/// An initialized zero is distinct from an empty cell.
+#test
+fn cellOperations() {
+    let cell = OnceCell[int]::new(__local);
+    let alias = cell;
+    expect(cell.get().isNone() && !cell.isInitialized(), "empty");
+    expect(alias.set(0) && !cell.set(2), "single assignment");
+    expect(cell.getOrInit(fn() => 4) == 0 && alias.get().unwrap() == 0, "same value");
+}
+
+/// Repeated read-modify-write operations must preserve parity across threads.
+fn invertMany(flag: AtomicBool): int {
+    let mut count = 0;
+    let mut i = 0;
+    while i < 10001 {
+        if flag.fetchNot() {
+            count += 1;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+/// Exactly half the exchanges must have observed a previously set flag.
+#test
+fn contendFlag() {
+    let flag = AtomicBool::new(__local, false);
+    let a = Thread::start(__local, invertMany, flag);
+    let b = Thread::start(__local, invertMany, flag);
+    let first = await a;
+    let second = await b;
+    expect(first + second == 10001 && !flag.load(), "no lost updates");
+}
+
+/// An initializer can suspend without publishing its partial work or blocking the loop.
+#test
+fn suspendedCell() {
+    let cell = OnceCell[int]::new(__local);
+    let started = TaskCompleter[Unit]::new(__local);
+    let finish = TaskCompleter[int]::new(__local);
+    let calls = AtomicInt::new(__local, 0);
+    let first = spawn(
+        __local,
+        fn(): int {
+            return cell.getOrInit(fn(): int {
+                calls.fetchAdd(1);
+                started.complete();
+                return await finish.task();
+            });
+        }
+    );
+    await started.task();
+    let second = spawn(
+        __local,
+        fn(): int {
+            return cell.getOrInit(fn(): int {
+                calls.fetchAdd(1);
+                return 9;
+            });
+        }
+    );
+    yieldNow();
+    expect(cell.get().isNone() && !second.isCompleted(), "still waiting");
+    finish.complete(42);
+    let a = await first;
+    let b = await second;
+    expect(a == 42 && b == 42 && calls.load() == 1, "one initializer");
+}
+
+/// Failed initialization releases the gate and leaves no visible value.
+#test
+fn retryCell() {
+    let cell = OnceCell[int]::new(__local);
+    let failed = try(cell.getOrInit(fn(): int {
+        raise(Error::new("retry", "ERETRY"));
+    }));
+    expect(failed.isErr() && failed.unwrapErr().code() == "ERETRY", "original failure");
+    expect(!cell.isInitialized() && cell.getOrInit(fn() => 7) == 7, "retry");
+}
+
+/// Cancelling the owner during initialization must wake the next setter.
+#test
+fn cancelCell() {
+    let cell = OnceCell[int]::new(__local);
+    let started = TaskCompleter[Unit]::new(__local);
+    let pending = TaskCompleter[int]::new(__local);
+    let owner = spawn(
+        __local,
+        fn(): int {
+            return cell.getOrInit(fn(): int {
+                started.complete();
+                return await pending.task();
+            });
+        }
+    );
+    await started.task();
+    let waiter = spawn(__local, fn() => cell.set(12));
+    yieldNow();
+    owner.cancel();
+    await owner.outcome(__local);
+    let won = await waiter;
+    expect(owner.isCancelled() && won && cell.get().unwrap() == 12, "cancel and retry");
+}
+
+/// The cell retains managed backing storage created in a shorter-lived initializer.
+#test
+fn cellStorage() {
+    let cell = OnceCell[string]::new(__local);
+    let value = cell.getOrInit(fn() => "answer {0}".format(__local, [42]));
+    expect(value == "answer 42" && cell.get().unwrap() == value, "managed payload");
+}

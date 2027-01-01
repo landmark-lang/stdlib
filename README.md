@@ -998,9 +998,37 @@ The same `std:async/sync` module provides `Semaphore::new(ctx, permits)` and `Ba
 
 `TaskGroup[T]::new(ctx, limit)` bounds the number of active jobs. `all(ctx)` collects their results in submission order. `race(ctx)` selects the first completion and cancels the other jobs. For CPU work, `parallel(ctx, work, input)` runs a named, isolated calculation on a worker. Workers exchange scalar values or synchronized handles such as `AtomicInt` and `IntChannel`.
 
+### Atomic flags and one-time initialization
+
+Use an `AtomicBool` when several threads need to agree on a flag. Use a `OnceCell[T]` when tasks on the same event loop should share the first successful result of an initialization. Both types are in the hosted prelude and in `std:async/atomic`.
+
+```landmark
+fn claimStart(started: AtomicBool): boolean {
+    return started.compareExchange(false, true);
+}
+
+fn main() {
+    let started = AtomicBool::new(__local, false);
+    let worker = Thread::start(__local, claimStart, started);
+    let claimed = await worker;
+    if claimed && started.load() {
+        let port = OnceCell[int]::new(__local);
+        let first = port.getOrInit(fn() => 8080);
+        let second = port.getOrInit(fn() => 9090);
+        Console::printLine("{0} {1}".format(__local, [first, second]));
+    }
+}
+```
+
+This prints `8080 8080`. Copies of the flag share one word. A successful `compareExchange(expected, replacement)` returns `true` and writes the replacement in one operation. Use `load()` to read and `store(value)` to write. The operations `swap(value)`, `fetchAnd(value)`, `fetchOr(value)`, `fetchXor(value)` and `fetchNot()` return the value before the update. All flag operations are sequentially consistent. Keep the flag alive until all threads using it have joined. The isolated `parallel` worker API accepts `AtomicInt` for shared flags.
+
+Copies of a cell share a private `Ref[T]`. Use a copyable value type for `T`. Reads return copies, and any references within those copies still alias their targets. Both `isInitialized()` and `get()` return immediately. Until a value is published, they return `false` and `None` respectively. Call `set(value)` to supply a value directly. Only the caller that stores the first value receives `true`.
+
+An initializer passed to `getOrInit` can suspend. Other callers of `getOrInit` or `set` wait for it. If it raises an error or is cancelled before publishing, another caller can retry. Avoid calling either method recursively on the same cell. The cell and its initialization gate belong to one event loop.
+
 ### OS threads and shared channels
 
-Use `Thread::start(ctx, work)` or `Thread::start(ctx, work, input)` to run a named Landmark function on a dedicated OS thread. Each thread owns a libuv event loop. It can run timers, open sockets, start more threads and use `spawn` and `await`. The hosted prelude includes `Thread`, `IntChannel` and `AtomicInt`.
+Use `Thread::start(ctx, work)` or `Thread::start(ctx, work, input)` to run a named Landmark function on a dedicated OS thread. Each thread owns a libuv event loop. It can run timers, open sockets, start more threads and use `spawn` and `await`. The hosted prelude includes `Thread`, `IntChannel`, `AtomicInt` and `AtomicBool`.
 
 This program distributes four jobs across two threads. Either consumer can take the next job. The two subtotals always add up to 30.
 
@@ -1032,7 +1060,7 @@ fn main() {
 
 A thread returns a `Task[T]` on its caller's loop. A procedure returns a `Task[Unit]`. Awaiting the task joins the thread after its work and cleanup finish. A raised error reaches the caller through `try(await task)`. Calling `task.cancel()` requests cooperative cancellation of the thread's active tasks. Use `await task.outcome(ctx)` to wait for cleanup without propagating cancellation. Discarding the handle lets the thread keep running.
 
-Pass a named function without captures. Inputs can be scalar values, `AtomicInt`, `IntChannel`, or copyable records, tuples and enums composed of those types. Results can contain copied scalar values. References, strings, arrays, sockets and task handles belong to their original loop. Each loop initializes its own globals and owns its own `__static` storage. Start threads from a function after global initialization. Use `Thread::id()` to identify the calling thread. All loops share the process environment and working directory.
+Pass a named function without captures. Inputs can be scalar values, `AtomicInt`, `AtomicBool`, `IntChannel`, or copyable records, tuples and enums composed of those types. Results can contain copied scalar values. References, strings, arrays, sockets and task handles belong to their original loop. Each loop initializes its own globals and owns its own `__static` storage. Start threads from a function after global initialization. Use `Thread::id()` to identify the calling thread. All loops share the process environment and working directory.
 
 | Operation | Behavior |
 | --- | --- |
