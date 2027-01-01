@@ -126,7 +126,7 @@ An explicitly typed declaration can omit its initializer. For example, `let mut 
 
 ## Functions and closures
 
-A function declares each parameter's type. The type after the closing parenthesis is the result. A function such as `main` that returns no value omits it.
+A named function declares each parameter's type. The type after the closing parenthesis is the result. A function such as `main` that returns no value omits it.
 
 ```landmark
 fn twice(value: int): int {
@@ -140,14 +140,29 @@ fn apply(value: int, transform: fn(int) => int): int {
 fn main() {
     let distance = apply(6, twice);
     let extra = 3;
-    let adjusted = apply(distance, fn(km: int): int {
-        return km + extra;
-    });
+    let adjusted = apply(distance, fn(km) => km + extra);
     Console::printLine(adjusted as string);
 }
 ```
 
 Both `twice` and the anonymous function fit `fn(int) => int`. The first call produces `12`. The second function captures `extra` from its surrounding scope, so the program prints `15`. A closure captures a snapshot of its bindings. A captured reference still points to the same underlying value.
+
+An anonymous function can use an expression after `=>` or a block with `return`. Here `apply` supplies the type of `km`. A binding such as `let twice: fn(int) => int = fn(n) => n * 2;` supplies the same information. A local function can also take its parameter types from a direct call in the same block, as in `let add = fn(x, y) => x + y;` followed by `let sum = add(2, 3);`. Give a parameter a type when the surrounding code leaves it ambiguous.
+
+For a generic callback, the input type can come from another argument, even one later in the argument list. The callback result can determine a separate type parameter.
+
+```landmark
+fn transform[type T, type U](work: fn(T) => U, value: T): U {
+    return work(value);
+}
+
+fn main() {
+    let size = transform(fn(word) => word.byteLength(), "train");
+    Console::printLine(size as string);
+}
+```
+
+Here `T` is `string` and `U` is `int`. You can mix explicit and inferred parameter types. All reachable value returns must agree when the result has no declared or contextual type. A function returning a value must return on every reachable path.
 
 A tuple groups values by position. `tuple(15, "km")` has type `tuple(int, string)`. For a binding named `reading`, `reading.$0` is the distance and `reading.$1` is the unit. A type alias such as `type Reading = tuple(int, string);` gives that combination a name.
 
@@ -530,14 +545,8 @@ import "std:collection/stream";
 
 fn main() {
     let legs = [3, 0, 5, 7];
-    let returns = legs.stream(__local).filter(fn(km: int): boolean {
-        return km > 0;
-    }).map(fn(km: int): int {
-        return km * 2;
-    });
-    let total = returns.fold(0, fn(sum: int, km: int): int {
-        return sum + km;
-    });
+    let returns = legs.stream(__local).filter(fn(km) => km > 0).map(fn(km) => km * 2);
+    let total = returns.fold(0, fn(sum, km) => sum + km);
     Console::printLine(total as string);
 }
 ```

@@ -162,16 +162,16 @@ final class Regex {
 }
 
 // Relative branches let a counted repetition copy a complete fragment without relocating it.
-internal let rxJump = 1;
-internal let rxFork = 2;
-internal let rxSave = 3;
-internal let rxBegin = 4;
-internal let rxEnd = 5;
-internal let rxBoundary = 6;
-internal let rxAny = 7;
-internal let rxLiteral = 8;
-internal let rxSet = 9;
-internal let rxAccept = 10;
+internal comptime let rxJump = 1;
+internal comptime let rxFork = 2;
+internal comptime let rxSave = 3;
+internal comptime let rxBegin = 4;
+internal comptime let rxEnd = 5;
+internal comptime let rxBoundary = 6;
+internal comptime let rxAny = 7;
+internal comptime let rxLiteral = 8;
+internal comptime let rxSet = 9;
+internal comptime let rxAccept = 10;
 
 /// Branches use a and b as relative destinations, sets use a half-open range of table entries.
 internal class RegexOp {
