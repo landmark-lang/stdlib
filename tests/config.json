@@ -1,0 +1,7 @@
+{
+  "name": "stdlib_tests",
+  "prettyName": "Landmark standard library tests",
+  "private": true,
+  "type": "app",
+  "version": "0.1.0"
+}

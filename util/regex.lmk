@@ -1,0 +1,887 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:lmk/string";
+import "std:lmk/array";
+import "std:collection/linear";
+import "std:encoding/hex";
+
+/// A successful match. Offsets are zero-based UTF-8 byte positions, with an exclusive end.
+/// Group zero covers the whole match. Other groups are numbered by opening parenthesis.
+final class RegexMatch {
+    internal input: string;
+    internal slots: Array[int];
+
+    /// First byte of the match.
+    public fn start(this): int {
+        if this.slots.size() == 0 {
+            return 0;
+        }
+        return this.slots[0];
+    }
+
+    /// Byte immediately following the match.
+    public fn end(this): int {
+        if this.slots.size() == 0 {
+            return 0;
+        }
+        return this.slots[1];
+    }
+
+    /// Copy the matched text into the requested lifetime.
+    public fn text(this, ctx: Context): string {
+        return this.input.copyBytes(ctx, this.start(), this.end());
+    }
+
+    /// Copy a capture, returning None for absent or unknown groups. An empty capture is Some("").
+    public fn group(this, ctx: Context, number: int): Option[string] {
+        if number < 0 || number >= this.slots.size() / 2 {
+            return None;
+        }
+        let first = this.slots[2 * number];
+        if first < 0 {
+            return None;
+        }
+        return Some(this.input.copyBytes(ctx, first, this.slots[2 * number + 1]));
+    }
+}
+
+/// A reusable ordered finite automaton. The default value matches the empty pattern.
+/// Each search owns its scratch space.
+/// Literal text, ranges and dot consume Unicode scalars. Shorthand classes and folding are ASCII.
+final class Regex {
+    internal program: Array[RegexOp];
+    internal ranges: Array[RegexRange];
+    internal groups: int;
+    internal insensitive: boolean;
+    internal multiline: boolean;
+    internal dotAll: boolean;
+
+    /// Parse and compile a pattern. Syntax and resource limit errors have code EREGEX.
+    public fn compile(ctx: Context, pattern: string): Result[Self, Error] {
+        return try(RegexCompiler::build(ctx, pattern));
+    }
+
+    /// Test whether a pattern compiles under the same limits as compile().
+    public fn isValid(pattern: string): boolean {
+        return !Self::compile(__local, pattern).isErr();
+    }
+
+    /// Compile once and search. Invalid patterns panic. Use compile() for untrusted patterns.
+    public fn matches(pattern: string, input: string): boolean {
+        return Self::compile(__local, pattern).unwrap().isMatch(input);
+    }
+
+    /// Quote metacharacters so user-supplied text can be inserted outside a bracket class.
+    public fn escape(ctx: Context, text: string): string {
+        let mut out = StringBuilder::create(__local);
+        let mut cursor = text.cursor();
+        let mut c = cursor.read();
+        while c >= 0 {
+            if c == 36 || c == 40 || c == 41 || c == 42 || c == 43 || c == 46 || c == 63 || (c >= 91 && c <= 94) || (c >= 123 && c <= 125) {
+                out.addCode(92);
+            }
+            out.addCode(c);
+            c = cursor.read();
+        }
+        return out.finish(ctx);
+    }
+
+    /// Count numbered captures, excluding the whole match.
+    public fn groupCount(this): int {
+        return this.groups;
+    }
+
+    /// Test whether any substring matches, including the empty string.
+    public fn isMatch(this, input: string): boolean {
+        let mut vm = RegexMachine::create(__local, this, input, false);
+        return vm.search(0, false);
+    }
+
+    /// Require a match covering the entire input, even if a shorter alternative comes first.
+    public fn fullMatch(this, input: string): boolean {
+        let mut vm = RegexMachine::create(__local, this, input, false);
+        return vm.search(0, true);
+    }
+
+    /// Find the leftmost match. Alternatives are tried in source order.
+    public fn find(this, ctx: Context, input: string): Option[RegexMatch] {
+        let mut vm = RegexMachine::create(__local, this, input, true);
+        if vm.search(0, false) {
+            return Some(vm.snapshot(ctx));
+        }
+        return None;
+    }
+
+    /// Find non-overlapping matches. After an empty match advance one scalar, including EOF once.
+    public fn findAll(this, ctx: Context, input: string): Array[RegexMatch] {
+        let mut vm = RegexMachine::create(__local, this, input, true);
+        let mut results: List[RegexMatch];
+        let mut offset = 0;
+        while offset <= input.byteLength() && vm.search(offset, false) {
+            let hit = vm.snapshot(ctx);
+            results.add(hit);
+            offset = hit.end();
+            if hit.start() == offset {
+                offset = regexNext(input, offset);
+            }
+        }
+        return results.toArray(ctx);
+    }
+
+    /// Replace every non-overlapping match with literal text. Dollar signs have no special meaning.
+    public fn replaceAll(this, ctx: Context, input: string, replacement: string): string {
+        let mut out = StringBuilder::create(__local);
+        let hits = this.findAll(__local, input);
+        let mut offset = 0;
+        let mut i = 0;
+        while i < hits.size() {
+            out.add(input.copyBytes(__local, offset, hits[i].start()));
+            out.add(replacement);
+            offset = hits[i].end();
+            i += 1;
+        }
+        out.add(input.copyBytes(__local, offset, input.byteLength()));
+        return out.finish(ctx);
+    }
+
+    /// Split at each match, retaining leading, trailing and adjacent empty fields.
+    public fn split(this, ctx: Context, input: string): Array[string] {
+        let hits = this.findAll(__local, input);
+        let mut parts = Array[string]::ofSize(ctx, hits.size() + 1);
+        let mut offset = 0;
+        let mut i = 0;
+        while i < hits.size() {
+            parts[i] = input.copyBytes(ctx, offset, hits[i].start());
+            offset = hits[i].end();
+            i += 1;
+        }
+        parts[i] = input.copyBytes(ctx, offset, input.byteLength());
+        return parts;
+    }
+}
+
+// Relative branches let a counted repetition copy a complete fragment without relocating it.
+internal let rxJump = 1;
+internal let rxFork = 2;
+internal let rxSave = 3;
+internal let rxBegin = 4;
+internal let rxEnd = 5;
+internal let rxBoundary = 6;
+internal let rxAny = 7;
+internal let rxLiteral = 8;
+internal let rxSet = 9;
+internal let rxAccept = 10;
+
+/// Branches use a and b as relative destinations, sets use a half-open range of table entries.
+internal class RegexOp {
+    internal kind: int;
+    internal a: int;
+    internal b: int;
+    internal negative: boolean;
+}
+
+/// Inclusive scalar interval, or a negative shorthand token in low.
+internal class RegexRange {
+    internal low: int;
+    internal high: int;
+}
+
+/// Unfinished parenthesized expression. The branch points to the current alternative,
+/// and exits heads a chain of jumps awaiting the group's final instruction.
+internal class RegexFrame {
+    internal start: int;
+    internal group: int;
+    internal branch: int;
+    internal exits: int;
+}
+
+/// Single-pass parser with an explicit stack. Each production emits bytecode directly.
+internal class RegexCompiler {
+    exclusive source: Array[int];
+    exclusive pos: int;
+    exclusive code: List[RegexOp];
+    exclusive ranges: List[RegexRange];
+    exclusive groups: int;
+
+    /// Parse optional global flags and require the whole pattern to be consumed.
+    internal fn build(ctx: Context, pattern: string): Regex {
+        if pattern.byteLength() > 65536 || !pattern.isValidUtf8() {
+            raise(Error::new("Expected a UTF-8 pattern of at most 65536 bytes", "EREGEX"));
+        }
+        let mut parser = Self { source: pattern.codePoints(__local) };
+        let mut result: Regex;
+        if parser.peek() == 40 && parser.source.size() >= 3 && parser.source[1] == 63 && parser.source[2] != 58 {
+            parser.pos = 2;
+            while !parser.take(41) {
+                if parser.take(105) {
+                    result.insensitive = true;
+                } else if parser.take(109) {
+                    result.multiline = true;
+                } else if parser.take(115) {
+                    result.dotAll = true;
+                } else {
+                    parser.fail("Expected i, m or s flag");
+                }
+            }
+            if parser.pos == 3 {
+                parser.fail("Empty flags");
+            }
+        }
+        parser.expression();
+        parser.emit(RegexOp { kind: rxAccept });
+        result.program = parser.finish(ctx);
+        result.ranges = parser.ranges.toArray(ctx);
+        result.groups = parser.groups;
+        return result;
+    }
+
+    /// Discard unused branch reservations before allocating the final program. Map every
+    /// old position to the next live instruction so forward and backward targets survive.
+    /// A literal run now needs one instruction and one VM row per scalar.
+    exclusive fn finish(this, ctx: Context): Array[RegexOp] {
+        let mut offsets = Array[int]::ofSize(__local, this.code.size());
+        let mut count = 0;
+        let mut pc = 0;
+        while pc < this.code.size() {
+            offsets[pc] = count;
+            let op = this.code[pc];
+            if op.kind != rxJump || op.a != 1 {
+                count += 1;
+            }
+            pc += 1;
+        }
+        let mut result = Array[RegexOp]::ofSize(ctx, count);
+        pc = 0;
+        while pc < this.code.size() {
+            let op = this.code[pc];
+            let at = offsets[pc];
+            if op.kind == rxFork {
+                result[at] = RegexOp {
+                    kind: rxFork,
+                    a: offsets[pc + op.a] - at,
+                    b: offsets[pc + op.b] - at
+                };
+            } else if op.kind == rxJump {
+                if op.a != 1 {
+                    result[at] = RegexOp { kind: rxJump, a: offsets[pc + op.a] - at };
+                }
+            } else {
+                result[at] = op;
+            }
+            pc += 1;
+        }
+        return result;
+    }
+
+    /// Report a zero-based scalar position in the pattern.
+    exclusive fn fail(this, reason: string): Never {
+        raise(Error::new("{0} at character {1}".format(__local, [reason, this.pos]), "EREGEX"));
+    }
+
+    /// Look ahead one scalar, using -1 exclusively for end of pattern.
+    exclusive fn peek(this): int {
+        if this.pos == this.source.size() {
+            return -1;
+        }
+        return this.source[this.pos];
+    }
+
+    /// Consume a specific punctuation character if present.
+    exclusive fn take(mut this, c: int): boolean {
+        if this.peek() != c {
+            return false;
+        }
+        this.pos += 1;
+        return true;
+    }
+
+    /// Bound expanded program size even for nested counted repetitions.
+    exclusive fn emit(mut this, op: RegexOp) {
+        if this.code.size() >= 8192 {
+            this.fail("Compiled pattern exceeds 8192 instructions");
+        }
+        this.code.add(op);
+    }
+
+    /// Reserve each alternative's entry before reading its atoms. At a bar, turn that
+    /// entry into a fork and link the completed arm into the current group's exit chain.
+    /// Explicit frames keep deeply nested patterns off the task's native stack.
+    exclusive fn expression(mut this) {
+        let mut stack: List[RegexFrame];
+        let mut frame = RegexFrame { exits: -1 };
+        this.emit(RegexOp { kind: rxJump, a: 1 });
+        while this.peek() >= 0 {
+            if this.take(124) {
+                let exit = this.code.size();
+                this.emit(RegexOp { kind: rxJump, b: frame.exits });
+                frame.exits = exit;
+                this.code[frame.branch] = RegexOp { kind: rxFork, a: 1, b: exit + 1 - frame.branch };
+                frame.branch = exit + 1;
+                this.emit(RegexOp { kind: rxJump, a: 1 });
+            } else if this.take(41) {
+                if stack.isEmpty() {
+                    this.fail("Unmatched closing parenthesis");
+                }
+                this.join(frame.exits);
+                if frame.group > 0 {
+                    this.emit(RegexOp { kind: rxSave, a: frame.group * 2 + 1 });
+                }
+                this.quantify(frame.start);
+                frame = stack.pop().unwrap();
+            } else {
+                let start = this.code.size();
+                this.emit(RegexOp { kind: rxJump, a: 1 });
+                if this.take(40) {
+                    stack.add(frame);
+                    let group = this.openGroup();
+                    frame = RegexFrame {
+                        start: start,
+                        group: group,
+                        branch: this.code.size(),
+                        exits: -1
+                    };
+                    this.emit(RegexOp { kind: rxJump, a: 1 });
+                } else {
+                    this.atom();
+                    this.quantify(start);
+                }
+            }
+        }
+        if !stack.isEmpty() {
+            this.fail("Unclosed group");
+        }
+        this.join(frame.exits);
+    }
+
+    /// Allocate capture slots in opening order. Noncapturing groups use no slots.
+    exclusive fn openGroup(mut this): int {
+        if this.take(63) {
+            if !this.take(58) {
+                this.fail("Expected a noncapturing group");
+            }
+            return 0;
+        }
+        this.groups += 1;
+        if this.groups > 32 {
+            this.fail("More than 32 captures");
+        }
+        this.emit(RegexOp { kind: rxSave, a: this.groups * 2 });
+        return this.groups;
+    }
+
+    /// Patch all alternatives before copying or repeating their enclosing group.
+    exclusive fn join(mut this, head: int) {
+        let mut pc = head;
+        while pc >= 0 {
+            let prior = this.code[pc].b;
+            this.code[pc] = RegexOp { kind: rxJump, a: this.code.size() - pc };
+            pc = prior;
+        }
+    }
+
+    /// Read a decimal repetition bound without overflowing an integer.
+    exclusive fn count(mut this): int {
+        let start = this.pos;
+        let mut value = 0;
+        while this.peek() >= 48 && this.peek() <= 57 {
+            value = value * 10 + this.peek() - 48;
+            if value > 1000 {
+                this.fail("Repetition count exceeds 1000");
+            }
+            this.pos += 1;
+        }
+        if this.pos == start {
+            this.fail("Expected repetition count");
+        }
+        return value;
+    }
+
+    /// Compile one quantified atom. Optional copies skip to the end, while an unbounded
+    /// tail loops through the final copy. Lazy quantifiers reverse the two branch priorities.
+    exclusive fn quantify(mut this, start: int) {
+        let width = this.code.size() - start;
+        let mut low = 0;
+        let mut high = -1;
+        if this.take(43) {
+            low = 1;
+        } else if this.take(63) {
+            high = 1;
+        } else if this.take(123) {
+            low = this.count();
+            high = low;
+            if this.take(44) {
+                high = -1;
+                if this.peek() != 125 {
+                    high = this.count();
+                    if high < low {
+                        this.fail("Reversed repetition bounds");
+                    }
+                }
+            }
+            if !this.take(125) {
+                this.fail("Unclosed repetition");
+            }
+        } else if !this.take(42) {
+            return;
+        }
+        let kind = this.code[start + 1].kind;
+        if kind == rxBegin || kind == rxEnd || kind == rxBoundary {
+            this.fail("Cannot repeat an assertion");
+        }
+        let lazy = this.take(63);
+        if high == 0 {
+            this.code[start] = RegexOp { kind: rxJump, a: width };
+            return;
+        }
+        let mut copies = high;
+        if high < 0 {
+            copies = low;
+            if low == 0 {
+                copies = 1;
+            }
+        }
+        let mut i = 1;
+        while i < copies {
+            let mut j = 0;
+            while j < width {
+                let op = this.code[start + j];
+                this.emit(op);
+                j += 1;
+            }
+            i += 1;
+        }
+        if high < 0 {
+            // Reuse the final required copy for + and {n,} instead of doubling nested loops.
+            if lazy {
+                this.emit(RegexOp { kind: rxFork, a: 1, b: 1 - width });
+            } else {
+                this.emit(RegexOp { kind: rxFork, a: 1 - width, b: 1 });
+            }
+        }
+        i = low;
+        while i < copies {
+            let pc = start + i * width;
+            let skip = this.code.size() - pc;
+            if lazy {
+                this.code[pc] = RegexOp { kind: rxFork, a: skip, b: 1 };
+            } else {
+                this.code[pc] = RegexOp { kind: rxFork, a: 1, b: skip };
+            }
+            i += 1;
+        }
+    }
+
+    /// Parse zero-width assertions, dots, sets and escaped or literal scalars.
+    exclusive fn atom(mut this) {
+        let c = this.peek();
+        this.pos += 1;
+        if c == 91 {
+            this.characterSet();
+        } else if c == 94 {
+            this.emit(RegexOp { kind: rxBegin });
+        } else if c == 36 {
+            this.emit(RegexOp { kind: rxEnd });
+        } else if c == 46 {
+            this.emit(RegexOp { kind: rxAny });
+        } else if c == 42 || c == 43 || c == 63 || c == 123 || c == 125 || c == 93 {
+            this.fail("Unexpected metacharacter");
+        } else if c == 92 && (this.peek() == 98 || this.peek() == 66) {
+            let negative = this.peek() == 66;
+            this.pos += 1;
+            this.emit(RegexOp { kind: rxBoundary, negative: negative });
+        } else {
+            let mut value = c;
+            if c == 92 {
+                value = this.escape();
+            }
+            this.emit(RegexOp { kind: rxLiteral, a: value });
+        }
+    }
+
+    /// Decode ASCII shorthand classes as negative tokens. Reject unknown escapes so a
+    /// backreference or unsupported assertion cannot silently turn into a literal.
+    exclusive fn escape(mut this): int {
+        let c = this.peek();
+        if c < 0 {
+            this.fail("Trailing backslash");
+        }
+        this.pos += 1;
+        if c == 100 || c == 68 || c == 115 || c == 83 || c == 119 || c == 87 {
+            return -c;
+        }
+        if c == 110 {
+            return 10;
+        }
+        if c == 114 {
+            return 13;
+        }
+        if c == 116 {
+            return 9;
+        }
+        if c == 102 {
+            return 12;
+        }
+        if c == 118 {
+            return 11;
+        }
+        if c == 98 {
+            return 8;
+        }
+        if c == 120 || c == 117 {
+            let mut digits = 2;
+            if c == 117 {
+                digits = 4;
+            }
+            let mut value = 0;
+            while digits > 0 {
+                let digit = hexDigit(this.peek());
+                if digit < 0 {
+                    this.fail("Expected hexadecimal digit");
+                }
+                value = value * 16 + digit;
+                this.pos += 1;
+                digits -= 1;
+            }
+            if value >= 55296 && value <= 57343 {
+                this.fail("Surrogate is not a Unicode scalar");
+            }
+            return value;
+        }
+        if regexWord(c) && c != 95 {
+            this.fail("Unsupported escape");
+        }
+        return c;
+    }
+
+    /// Read one range endpoint or shorthand inside brackets.
+    exclusive fn member(mut this): int {
+        if this.take(92) {
+            return this.escape();
+        }
+        let value = this.peek();
+        if value < 0 {
+            this.fail("Unclosed character class");
+        }
+        this.pos += 1;
+        return value;
+    }
+
+    /// Expand POSIX named classes once so the matcher needs no locale or host functions.
+    exclusive fn namedClass(mut this) {
+        this.pos += 2;
+        let mut name = "";
+        while this.peek() >= 97 && this.peek() <= 122 && name.byteLength() < 6 {
+            name.append(__local, this.peek());
+            this.pos += 1;
+        }
+        if !this.take(58) || !this.take(93) {
+            this.fail("Malformed named class");
+        }
+        if name == "digit" || name == "xdigit" || name == "alnum" {
+            this.ranges.add(RegexRange { low: 48, high: 57 });
+        }
+        if name == "alpha" || name == "alnum" || name == "upper" {
+            this.ranges.add(RegexRange { low: 65, high: 90 });
+        }
+        if name == "alpha" || name == "alnum" || name == "lower" {
+            this.ranges.add(RegexRange { low: 97, high: 122 });
+        }
+        if name == "xdigit" {
+            this.ranges.add(RegexRange { low: 65, high: 70 });
+            this.ranges.add(RegexRange { low: 97, high: 102 });
+        } else if name == "blank" || name == "space" {
+            this.ranges.add(RegexRange { low: 32, high: 32 });
+            if name == "blank" {
+                this.ranges.add(RegexRange { low: 9, high: 9 });
+            } else {
+                this.ranges.add(RegexRange { low: 9, high: 13 });
+            }
+        } else if name == "cntrl" {
+            this.ranges.add(RegexRange { low: 0, high: 31 });
+            this.ranges.add(RegexRange { low: 127, high: 127 });
+        } else if name == "graph" {
+            this.ranges.add(RegexRange { low: 33, high: 126 });
+        } else if name == "print" {
+            this.ranges.add(RegexRange { low: 32, high: 126 });
+        } else if name == "punct" {
+            this.ranges.add(RegexRange { low: 33, high: 47 });
+            this.ranges.add(RegexRange { low: 58, high: 64 });
+            this.ranges.add(RegexRange { low: 91, high: 96 });
+            this.ranges.add(RegexRange { low: 123, high: 126 });
+        } else if name != "digit" && name != "alpha" && name != "alnum" && name != "upper" && name != "lower" {
+            this.fail("Unknown named class");
+        }
+    }
+
+    /// A leading caret complements the union. A trailing hyphen is always literal.
+    exclusive fn characterSet(mut this) {
+        let negative = this.take(94);
+        let first = this.ranges.size();
+        while !this.take(93) {
+            if this.peek() == 91 && this.pos + 1 < this.source.size() && this.source[this.pos + 1] == 58 {
+                this.namedClass();
+                continue;
+            }
+            let low = this.member();
+            let mut high = low;
+            if this.peek() == 45 && this.pos + 1 < this.source.size() && this.source[this.pos + 1] != 93 {
+                this.pos += 1;
+                high = this.member();
+                if low < 0 || high < low {
+                    this.fail("Invalid character range");
+                }
+            }
+            this.ranges.add(RegexRange { low: low, high: high });
+        }
+        if first == this.ranges.size() {
+            this.fail("Empty character class");
+        }
+        this.emit(RegexOp {
+            kind: rxSet,
+            a: first,
+            b: this.ranges.size(),
+            negative: negative
+        });
+    }
+}
+
+/// ASCII word characters are shared by the word class and boundary assertions.
+internal fn regexWord(c: int): boolean {
+    return c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+/// Return the next UTF-8 boundary, or one past EOF to terminate an empty-match scan.
+internal fn regexNext(input: string, start: int): int {
+    let mut i = start + 1;
+    while i < input.byteLength() && (input.byteAt(i) as int & 192) == 128 {
+        i += 1;
+    }
+    return i;
+}
+
+/// Compare a scalar with a shorthand or an inclusive interval, optionally folding ASCII letters.
+internal fn regexContains(c: int, low: int, high: int, fold: boolean): boolean {
+    if low < 0 {
+        if low == -100 || low == -68 {
+            return (c >= 48 && c <= 57) != (low == -68);
+        }
+        if low == -115 || low == -83 {
+            return (c == 32 || (c >= 9 && c <= 13)) != (low == -83);
+        }
+        return regexWord(c) != (low == -87);
+    }
+    if c >= low && c <= high {
+        return true;
+    }
+    if fold && ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+        let other = c ^ 32;
+        return other >= low && other <= high;
+    }
+    return false;
+}
+
+/// Ordered Thompson simulation. Two banks hold consecutive input boundaries. Queue entries
+/// identify the consuming instruction that succeeded, and its capture row in the same bank.
+/// A depth-first work stack expands zero-width branches without recursive execution.
+internal class RegexMachine {
+    exclusive regex: Regex;
+    exclusive input: string;
+    exclusive queue: Array[int];
+    exclusive work: Array[int];
+    exclusive parents: Array[int];
+    exclusive seen: Array[int];
+    exclusive generation: int;
+    exclusive rows: Array[int];
+    exclusive width: int;
+    exclusive best: Array[int];
+    exclusive bank: int;
+    exclusive pending: int;
+
+    /// Boolean queries omit capture storage. All buffers are reused between search positions.
+    internal fn create(ctx: Context, regex: Regex, input: string, capture: boolean): Self {
+        let mut compiled = regex;
+        if compiled.program.size() == 0 {
+            compiled = Regex::compile(ctx, "").unwrap();
+        }
+        let n = compiled.program.size();
+        let mut width = 0;
+        if capture {
+            width = (regex.groups + 1) * 2;
+        }
+        return Self {
+            regex: compiled,
+            input: input,
+            queue: Array[int]::ofSize(ctx, n * 2),
+            work: Array[int]::ofSize(ctx, n + 1),
+            parents: Array[int]::ofSize(ctx, n + 1),
+            seen: Array[int]::ofSize(ctx, n),
+            width: width,
+            rows: Array[int]::ofSize(ctx, n * 2 * width),
+            best: Array[int]::ofSize(ctx, width),
+        };
+    }
+
+    /// Only the winning capture slots leave the search lifetime.
+    internal fn snapshot(this, ctx: Context): RegexMatch {
+        let mut slots = Array[int]::ofSize(ctx, this.width);
+        let mut i = 0;
+        while i < this.width {
+            slots[i] = this.best[i];
+            i += 1;
+        }
+        return RegexMatch { input: this.input, slots: slots };
+    }
+
+    /// Test a consuming instruction against one decoded scalar.
+    exclusive fn consumes(this, op: RegexOp, c: int): boolean {
+        if op.kind == rxAny {
+            return this.regex.dotAll || c != 10;
+        }
+        if op.kind == rxLiteral {
+            return regexContains(c, op.a, op.a, this.regex.insensitive);
+        }
+        let mut i = op.a;
+        while i < op.b {
+            let item = this.regex.ranges[i];
+            if regexContains(c, item.low, item.high, this.regex.insensitive) {
+                return !op.negative;
+            }
+            i += 1;
+        }
+        return op.negative;
+    }
+
+    /// Copy the parent's slots before writing a capture. Siblings never share mutable slots.
+    exclusive fn inherit(mut this, row: int, parent: int, pos: int) {
+        let mut i = 0;
+        if parent < 0 {
+            while i < this.width {
+                this.rows[row + i] = -1;
+                i += 1;
+            }
+            this.rows[row] = pos;
+        } else {
+            while i < this.width {
+                this.rows[row + i] = this.rows[parent + i];
+                i += 1;
+            }
+        }
+    }
+
+    /// Expand one seed in priority order. Mark on pop so the higher-priority path to a
+    /// shared instruction wins. At most one deferred sibling per fork can be on the stack.
+    exclusive fn expand(mut this, start: int, origin: int, pos: int, before: int, c: int, full: boolean): boolean {
+        this.work[0] = start;
+        this.parents[0] = origin;
+        let mut top = 1;
+        while top > 0 {
+            top -= 1;
+            let pc = this.work[top];
+            let parent = this.parents[top];
+            if this.seen[pc] != this.generation {
+                this.seen[pc] = this.generation;
+                let op = this.regex.program[pc];
+                let row = (this.bank + pc) * this.width;
+                let mut next = pc + 1;
+                let mut source = parent;
+                if op.kind == rxFork {
+                    this.work[top] = pc + op.b;
+                    this.parents[top] = parent;
+                    top += 1;
+                    next = pc + op.a;
+                } else if op.kind == rxJump {
+                    next = pc + op.a;
+                } else if op.kind == rxSave {
+                    if this.width > 0 {
+                        this.inherit(row, parent, pos);
+                        this.rows[row + op.a] = pos;
+                        source = row;
+                    }
+                } else if op.kind == rxBegin {
+                    if pos != 0 && !(this.regex.multiline && before == 10) {
+                        next = -1;
+                    }
+                } else if op.kind == rxEnd {
+                    if c != -1 && !(this.regex.multiline && c == 10) {
+                        next = -1;
+                    }
+                } else if op.kind == rxBoundary {
+                    if (regexWord(before) != regexWord(c)) == op.negative {
+                        next = -1;
+                    }
+                } else if op.kind == rxAccept {
+                    if !full || c == -1 {
+                        if this.width > 0 {
+                            this.inherit(row, parent, pos);
+                            let mut i = 0;
+                            while i < this.width {
+                                this.best[i] = this.rows[row + i];
+                                i += 1;
+                            }
+                            this.best[1] = pos;
+                        }
+                        return true;
+                    }
+                    next = -1;
+                } else {
+                    if c >= 0 && this.consumes(op, c) {
+                        if this.width > 0 {
+                            this.inherit(row, parent, pos);
+                        }
+                        this.queue[this.bank + this.pending] = pc;
+                        this.pending += 1;
+                    }
+                    next = -1;
+                }
+                if next >= 0 {
+                    this.work[top] = next;
+                    this.parents[top] = source;
+                    top += 1;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Earlier starts outrank later ones. Once a path accepts, only already-queued paths
+    /// can improve that candidate. Advancing the generation breaks nullable cycles and
+    /// bounds each search to one visit per instruction per input boundary.
+    internal fn search(mut this, offset: int, full: boolean): boolean {
+        let n = this.regex.program.size();
+        let mut pos = offset;
+        let mut before = -1;
+        if offset > 0 {
+            // Only LF and ASCII word membership are observed on the preceding side.
+            before = this.input.byteAt(offset - 1) as int;
+        }
+        let mut cursor = Utf8Cursor::borrow(this.input, offset, this.input.byteLength());
+        let mut found = false;
+        this.pending = 0;
+        while pos <= this.input.byteLength() {
+            let c = cursor.read();
+            let previous = this.bank;
+            let count = this.pending;
+            this.bank = n - previous;
+            this.pending = 0;
+            this.generation += 1;
+            let mut i = 0;
+            let mut accepted = false;
+            while i < count && !accepted {
+                let pc = this.queue[previous + i];
+                accepted = this.expand(pc + 1, (previous + pc) * this.width, pos, before, c, full);
+                i += 1;
+            }
+            if !accepted && !found && (!full || pos == 0) {
+                accepted = this.expand(0, -1, pos, before, c, full);
+            }
+            found = found || accepted;
+            if (found && this.width == 0) || (this.pending == 0 && (found || full)) || c == -1 {
+                return found;
+            }
+            before = c;
+            pos = regexNext(this.input, pos);
+        }
+        return found;
+    }
+}

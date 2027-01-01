@@ -25,3 +25,7 @@ import "std:io/buffer";
 import "std:io/process";
 import "std:io/path";
 import "std:io/library";
+
+// For the utilities
+import "std:util/regex";
+import "std:util/date";

@@ -1,0 +1,189 @@
+import "std:util/regex";
+import "std:test";
+
+/// The prelude's one-shot APIs and compiled programs use the same syntax.
+#test
+fn regexSearch() {
+    expect(Regex::isValid("^ok$") && !Regex::isValid("["), "validate");
+    expect(Regex::matches("^o.+", "okay"), "legacy search");
+    let re = Regex::compile(__local, "a|abc").unwrap();
+    expect(
+        re.find(__local, "--abc").unwrap().text(__local) == "a",
+        "alternative order"
+    );
+    expect(re.fullMatch("abc") && !re.fullMatch("xabc"), "whole input");
+    expect(!re.isMatch("BC") && re.isMatch("ba"), "reuse");
+    expect(re.find(__local, "x").isNone(), "missing match");
+}
+
+/// Check that sibling paths cannot overwrite each other's capture slots.
+#test
+fn regexCaptures() {
+    let re = Regex::compile(__local, "(?:(ab)|(a))(c?)(z)?").unwrap();
+    let hit = re.find(__local, "éab!").unwrap();
+    expect(re.groupCount() == 4 && hit.start() == 2 && hit.end() == 4, "byte bounds");
+    expect(
+        hit.group(__local, 0).unwrap() == "ab" && hit.group(__local, 1).unwrap() == "ab",
+        "captures"
+    );
+    expect(
+        hit.group(__local, 2).isNone() && hit.group(__local, 4).isNone(),
+        "absent"
+    );
+    expect(
+        hit.group(__local, 3).unwrap() == "" && hit.group(__local, 5).isNone(),
+        "empty vs invalid"
+    );
+    let repeated = Regex::compile(__local, "(ab|xy)+").unwrap();
+    expect(
+        repeated.find(__local, "abxy").unwrap().group(__local, 1).unwrap() == "xy",
+        "last capture"
+    );
+}
+
+/// Quantifiers preserve relative branch targets in nested fragments.
+#test
+fn regexQuantifiers() {
+    let greedy = Regex::compile(__local, "a.*b").unwrap();
+    expect(greedy.find(__local, "abb").unwrap().text(__local) == "abb", "greedy");
+    let lazy = Regex::compile(__local, "a.+?b").unwrap();
+    expect(lazy.find(__local, "abbb").unwrap().text(__local) == "abb", "lazy");
+    let counted = Regex::compile(__local, "(?:ab|c){2,3}d{2,}e{0}").unwrap();
+    expect(
+        counted.fullMatch("abcdd") && counted.fullMatch("ccabddd"),
+        "bounded and unbounded"
+    );
+    expect(!counted.fullMatch("cdd") && !counted.fullMatch("ccccdd"), "bounds");
+    expect(Regex::matches("^x{2}$", "xx"), "exact");
+    expect(
+        Regex::compile(__local, "a{1,3}?").unwrap().find(__local, "aaa").unwrap().end() == 1,
+        "lazy bounds"
+    );
+    expect(Regex::matches("^(?:a?)*b$", "aaab"), "nullable loop");
+}
+
+/// Unicode scalars are consumed whole. Shorthands and case folding are ASCII.
+#test
+fn regexCharacters() {
+    expect(Regex::matches("^[α-ω]+.$", "βγ🙂"), "non-ASCII class");
+    expect(Regex::matches("(?im)^foo\\b", "one\nFOO!"), "flags and boundary");
+    expect(Regex::matches("(?s)^a.b$", "a\nb") && !Regex::matches("a.b", "a\nb"), "dot");
+    expect(Regex::matches("\\Boo\\B", "book"), "word interior");
+    expect(Regex::matches("^[\\w-]+\\s\\D\\d\\S\\W$", "a_b- Q5z!"), "classes");
+    expect(Regex::matches("^[^a-z]+$", "1!"), "complement");
+    expect(Regex::matches("^\\x41\\u03b1\\.$", "Aα."), "escapes");
+    let literal = "a+b.(x)\\[1]^$?|{}*";
+    expect(
+        Regex::compile(__local, Regex::escape(__local, literal)).unwrap().fullMatch(literal),
+        "quote"
+    );
+}
+
+/// Empty matches advance one Unicode scalar and include the last boundary exactly once.
+#test
+fn regexCollections() {
+    let empty = Regex::compile(__local, "").unwrap();
+    let hits = empty.findAll(__local, "é🙂");
+    expect(
+        hits.size() == 3 && hits[1].start() == 2 && hits[2].end() == 6,
+        "UTF-8 progress"
+    );
+    expect(empty.replaceAll(__local, "é🙂", "-") == "-é-🙂-", "empty replacement");
+    let sep = Regex::compile(__local, "[,;]").unwrap();
+    let parts = sep.split(__local, ",a;;");
+    expect(
+        parts.size() == 4 && parts[0] == "" && parts[1] == "a" && parts[3] == "",
+        "empty fields"
+    );
+    expect(sep.replaceAll(__local, "a,b;c", "$1") == "a$1b$1c", "literal replacement");
+}
+
+/// Malformed patterns must fail before any VM execution.
+#test
+fn regexErrors() {
+    let bad = [
+        "(",
+        ")",
+        "[",
+        "[]",
+        "[z-a]",
+        "[a-\\d]",
+        "a{2,1}",
+        "x{",
+        "x{1001}",
+        "*",
+        "a**",
+        "^+",
+        "\\",
+        "\\1",
+        "\\uD800",
+        "(?=a)",
+        "(?i",
+        "(a{100}){100}"
+    ];
+    let mut i = 0;
+    while i < bad.size() {
+        let result = Regex::compile(__local, bad[i]);
+        expect(result.isErr(), bad[i]);
+        expect(result.unwrapErr().code() == "EREGEX", "error code");
+        i += 1;
+    }
+}
+
+/// A backtracking implementation would explore exponentially many partitions here.
+#test
+fn regexAmbiguousFailure() {
+    let mut text = StringBuilder::create(__local);
+    let mut i = 0;
+    while i < 256 {
+        text.add("aaaaaaaaaaaaaaaa");
+        i += 1;
+    }
+    expect(!Regex::matches("(a|aa)*b", text.finish(__local)), "ambiguous rejection");
+}
+
+/// Named classes are deterministic even when the process locale changes.
+#test
+fn regexNamedClasses() {
+    expect(Regex::matches("^[[:alpha:]_][[:alnum:]_]*$", "_var2"), "identifier");
+    expect(Regex::matches("^[[:xdigit:]]+[[:space:]][[:punct:]]$", "aF90\t!"), "named classes");
+    expect(
+        !Regex::matches("[^[:digit:]]", "123") && !Regex::isValid("[[:bogus:]]"),
+        "invalid class"
+    );
+}
+
+/// Deep nesting uses explicit storage. Capture count is limited independently.
+#test
+fn regexLimits() {
+    let mut source = "x";
+    let mut i = 0;
+    while i < 256 {
+        source = "(?:{0})".format(__local, [source]);
+        i += 1;
+    }
+    expect(Regex::matches(source, "x"), "deep groups");
+    expect(!Regex::isValid("({0}".format(__local, [source])), "unclosed outer group");
+    expect(
+        !Regex::isValid("()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()"),
+        "capture limit"
+    );
+}
+
+/// A zero-width cycle cannot consume the same boundary twice. Lower priority paths
+/// that do consume a scalar remain eligible until the first accepting path wins.
+#test
+fn regexNullablePriority() {
+    let re = Regex::compile(__local, "(?:b*|a??)+").unwrap();
+    expect(re.find(__local, "baabaa").unwrap().end() == 6, "nullable branch order");
+    expect(Regex::matches("^(?:)*$", ""), "empty cycle");
+    expect(Regex::matches("^(?:|x)*y$", "xxy"), "empty alternative");
+}
+
+/// A zero-initialized regex behaves like an explicitly compiled empty pattern.
+#test
+fn regexDefault() {
+    let re: Regex;
+    expect(re.fullMatch("") && !re.fullMatch("a"), "empty pattern");
+    expect(re.find(__local, "abc").unwrap().end() == 0, "empty result");
+}

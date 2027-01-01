@@ -696,6 +696,52 @@ A mixed argument list passed directly to `format` or `string::formatArgs` conver
 
 Use a literal or an immutable binding when the template is fixed. Landmark can then parse the template at compile time and fill in the arguments at runtime. For example, `"worker {0} {1}\n".format(__local, [Thread::id(), target])` reads the current worker and target each time it runs. A template read from a file uses the same syntax and is parsed at runtime.
 
+## Regular expressions
+
+Use `Regex::compile` from `std:util/regex` to parse a UTF-8 pattern once and reuse the resulting program. The compiled program lives in the context passed to `compile`. For a quick check, `Regex::isValid(pattern)` tests the syntax and limits, and `Regex::matches(pattern, input)` searches once. The latter panics on invalid syntax. For patterns supplied by a user, handle the `Result` from `compile`.
+
+```landmark
+import "std:util/regex";
+
+fn main() {
+    let parsed = Regex::compile(__local, "([a-z]+)=(\\d+)");
+    if parsed.isErr() {
+        Console::printLine(parsed.unwrapErr().message());
+        return;
+    }
+    let setting = parsed.unwrap();
+    let hits = setting.findAll(__local, "port=443 timeout=30");
+    let mut i = 0;
+    while i < hits.size() {
+        let key = hits[i].group(__local, 1).unwrap();
+        let value = hits[i].group(__local, 2).unwrap();
+        Console::printLine("{0} is {1}".format(__local, [key, value]));
+        i += 1;
+    }
+}
+```
+
+This prints `port is 443` and `timeout is 30`. Landmark string literals escape the backslash, so `"\\d"` passes `\d` to the parser. Use `Regex::escape(ctx, text)` to quote literal text before inserting it into a pattern outside brackets.
+
+| Pattern | Meaning |
+| --- | --- |
+| `a\|bc`, `(ab)`, `(?:ab)` | Choose alternatives from left to right, capture a group, or group without capturing. |
+| `.` | Match one Unicode scalar except line feed. |
+| `[α-ω]`, `[^0-9]`, `[[:alpha:]_]` | Match a range, a complemented set, or a named ASCII class combined with literals. |
+| `\d`, `\w`, `\s` | Match an ASCII digit, a letter/digit/underscore, or whitespace. Uppercase forms negate these sets. |
+| `^`, `$`, `\b`, `\B` | Start, end, ASCII word boundary, or absence of a word boundary. |
+| `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}` | Repeat zero or more times, one or more times, optionally, exactly, at least, or within inclusive bounds. Append `?` to prefer fewer repetitions. |
+| `\n`, `\r`, `\t`, `\f`, `\v`, `\x41`, `\u03B1` | Escaped controls or a scalar written with two or four hexadecimal digits. |
+| `(?ims)` | At the beginning, combine any of `i` for ASCII case folding, `m` for line anchors at LF boundaries, and `s` to let dot match LF. |
+
+Use `isMatch(input)` for a substring search and `fullMatch(input)` to validate the entire string. `find(ctx, input)` returns `Option[RegexMatch]`. For `a|abc` on `abc`, `find` chooses `a` and `fullMatch` succeeds through `abc`. A search visits each instruction at most once per input boundary. When a repeated alternative can match empty text, the engine skips paths that revisit an instruction at that boundary and continues with the remaining alternatives.
+
+A match retains the input. `start()` and `end()` are UTF-8 byte offsets suitable for `input.copyBytes(ctx, start, end)`, with the end excluded. `text(ctx)` copies the match. Group zero is the same text. Groups 1 through `groupCount()` are numbered by opening parenthesis. `group(ctx, number)` returns `None` for an absent or unknown group and `Some("")` for a participating empty group. Repeated groups report their last capture.
+
+`findAll` returns non-overlapping matches. After an empty match it advances one scalar, visiting the end of the input once. `split(ctx, input)` keeps empty fields. `replaceAll(ctx, input, replacement)` inserts the replacement literally, including dollar signs.
+
+Invalid patterns return `EREGEX`. Limits are 65,536 pattern bytes, 32 capturing groups, 1,000 per explicit repetition bound and 8,192 instructions before compaction. Backreferences, lookaround, named captures and Unicode property escapes are unsupported.
+
 ## Lifetimes and references
 
 A `Context` identifies an arena that owns storage. Functions that allocate take a context so the caller can choose the lifetime of the result. For example, in `copy(ctx, 42)`, `ctx` selects the arena that owns the integer.
