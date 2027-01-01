@@ -553,6 +553,33 @@ fn main() {
 
 `filter` skips the zero and `map` doubles each remaining distance. Both are lazy. `fold` pulls the results and adds them to an initial value of zero, producing `30`. Copies of a stream share its current position.
 
+### Collecting a sequence
+
+A collector pulls the remaining items from a finite stream in one pass. Start a fresh stream for each result because copies share a cursor. Pass the lifetime that should hold the collection.
+
+```landmark
+import "std:collection/stream";
+import "std:collection/dictionary";
+
+fn main() {
+    let words = ["ant", "to", "tea", "ant"];
+    let list = words.stream(__local).toList(__local);
+    let lengths = words.stream(__local).map(fn(w) => w.byteLength()).toArray(__local);
+    let unique = words.stream(__local).toSet(__local);
+    let byLength = words.stream(__local).toMap(__local, fn(w) => w.byteLength());
+    let sizes = words.stream(__local).toMap(__local, fn(w) => w, fn(w) => w.byteLength());
+    Console::printLine("{0} {1} {2} {3} {4}".format(__local, [
+        list.size(), lengths[1], unique.size(), byLength[3], sizes["tea"]
+    ]));
+}
+```
+
+This prints `4 2 3 ant 3`. Both the growable list and the fixed-length array keep duplicates in encounter order. The set keeps three distinct words. The first map stores each word under its byte length, so the final `"ant"` replaces `"tea"` at key `3`. The second map computes both the key and the value. Set elements and map keys must implement `HashKey`. If a selector raises an error, the current item has been consumed and the rest remain unread.
+
+For a stream of `tuple(K, V)` pairs, use `let table = collectMap(__local, pairs);` to infer both types. You can also specify the destination with `let table: HashMap[string, int] = pairs.toMap(__local);`. Both keep the last value for each key.
+
+You can collect from the destination side with `List[int]::from(numbers)`, `Array[int]::from(numbers)`, `HashSet[int]::from(numbers)`, or `HashMap[string, int]::from(pairs)`. A stream of Unicode scalar integers also supports `codes.toString(__local)` and `string::from(codes)` to build UTF-8 text.
+
 ### Looking up values by key
 
 ```landmark

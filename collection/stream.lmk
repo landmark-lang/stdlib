@@ -1,6 +1,8 @@
 import "std:lmk/core";
+import "std:lmk/base";
 import "std:lmk/context";
 import "std:lmk/result";
+import "std:lmk/string";
 import "std:lmk/array";
 import "std:lmk/memory";
 import "std:collection/linear";
@@ -57,6 +59,27 @@ class LazyIterator[type T] {
             item = this.next();
         }
         return Okay(Unit::default());
+    }
+
+    /// Drain the shared cursor into a growable list in encounter order, retaining duplicates.
+    /// The list owns its backing storage in `ctx`. Elements keep their usual copy semantics.
+    public fn toList(this, ctx: Context): List[T] {
+        // List.add grows in its receiver's lifetime. For this local list that is the
+        // destination supplied by ctx, even when the source has a different lifetime.
+        let mut items: List[T];
+        let mut item = this.next();
+        while item.isSome() {
+            items.add(item.unwrap());
+            item = this.next();
+        }
+        return items;
+    }
+
+    /// Drain into an exact-length array in `ctx`. The source is pulled once. Only the
+    /// temporary list grows, and its spare capacity stays in the local lifetime.
+    public fn toArray(this, ctx: Context): Array[T] {
+        let items = this.toList(__local);
+        return items.toArray(ctx);
     }
 
     /// Consume the remaining items in order, passing the accumulator and each item to `combine`.
@@ -117,6 +140,55 @@ impl List {
     /// list from this storage.
     public fn stream(this, ctx: Context): LazyIterator[T] {
         return this.view().stream(ctx);
+    }
+}
+
+impl From[LazyIterator[T]] for Array[T] {
+    /// Drain into a fixed-length array. Use toArray(ctx) to select its lifetime.
+    public fn from(source: LazyIterator[T]): Self {
+        return source.toArray(__local);
+    }
+}
+
+impl From[LazyIterator[T]] for List[T] {
+    /// Drain into a growable list. Use toList(ctx) to select its lifetime.
+    public fn from(source: LazyIterator[T]): Self {
+        return source.toList(__local);
+    }
+}
+
+impl From[LazyIterator[int]] for string {
+    /// Encode the remaining Unicode scalars into a UTF-8 string.
+    /// Invalid scalar values trap just as they do in `StringBuilder.addCode`.
+    public fn from(source: LazyIterator[int]): Self {
+        return source.toString(__local);
+    }
+}
+
+impl LazyIterator[int] {
+    /// Encode the remaining Unicode scalars into a UTF-8 string in `ctx`.
+    /// Invalid scalar values trap just as they do in `StringBuilder.addCode`.
+    public fn toString(this, ctx: Context): string {
+        let mut output = StringBuilder::create(__local);
+        let mut item = this.next();
+        while item.isSome() {
+            output.addCode(item.unwrap());
+            item = this.next();
+        }
+        return output.finish(ctx);
+    }
+}
+
+impl string {
+    /// Lowercase ASCII letters in a UTF-8 string. Preserve all other scalars and the input.
+    public fn toLowerCase(this): string {
+        let transformed = this.codePoints(__local).stream(__local).map(fn(code) {
+            if code >= 65 && code <= 90 {
+                return code + 32;
+            }
+            return code;
+        });
+        return transformed.toString(__local);
     }
 }
 

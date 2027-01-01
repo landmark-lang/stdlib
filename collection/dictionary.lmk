@@ -274,6 +274,74 @@ class HashSet[type K == HashKey] {
     }
 }
 
+/// Hash collectors live with the tables so the stream module does not need to import
+/// its consumers. Each operation drains the shared cursor up to the first None or error.
+impl LazyIterator {
+    /// Collect distinct elements into a seeded set in `ctx`. Elements must implement HashKey.
+    /// Equal elements collapse to one member. Iteration order is unspecified.
+    public fn toSet(this, ctx: Context): HashSet[T] {
+        let mut result = HashSet[T]::new(ctx);
+        let mut item = this.next();
+        while item.isSome() {
+            result.insert(item.unwrap());
+            item = this.next();
+        }
+        return result;
+    }
+
+    /// Index the remaining items by a derived key. The last item with an equal key wins.
+    public fn toMap[type K == HashKey](this, ctx: Context, key: fn(T) => K): HashMap[K, T] {
+        return this.toMap(ctx, key, fn(item) => item);
+    }
+
+    /// Compute one key and then one value per item, including duplicates. Later values
+    /// replace earlier ones. A raised error consumes the current item and stops the drain.
+    public fn toMap[type K == HashKey, type V](this, ctx: Context, key: fn(T) => K, value: fn(T) => V): HashMap[K, V] {
+        let mut result = HashMap[K, V]::new(ctx);
+        let mut item = this.next();
+        while item.isSome() {
+            let current = item.unwrap();
+            let k = key(current);
+            result.insert(k, value(current));
+            item = this.next();
+        }
+        return result;
+    }
+
+    /// Collect a stream of tuple(K, V) pairs. Supply the destination HashMap type or write
+    /// `toMap[K, V](ctx)`. Duplicate keys retain their last value.
+    public fn toMap[type K == HashKey, type V](this, ctx: Context): HashMap[K, V] {
+        return collectMap(ctx, this);
+    }
+}
+
+/// Collect key-value pairs in one pass, inferring both types from the iterator itself.
+/// The last value for an equal key wins. The result uses a fresh hash seed and lives in `ctx`.
+fn collectMap[type K == HashKey, type V](ctx: Context, pairs: LazyIterator[tuple(K, V)]): HashMap[K, V] {
+    let mut result = HashMap[K, V]::new(ctx);
+    let mut item = pairs.next();
+    while item.isSome() {
+        let pair = item.unwrap();
+        result.insert(pair.$0, pair.$1);
+        item = pairs.next();
+    }
+    return result;
+}
+
+impl From[LazyIterator[K]] for HashSet[K] {
+    /// Drain into a set of distinct keys. Use toSet(ctx) to select its lifetime.
+    public fn from(source: LazyIterator[K]): Self {
+        return source.toSet(__local);
+    }
+}
+
+impl From[LazyIterator[tuple(K, V)]] for HashMap[K, V] {
+    /// Drain key-value pairs into a map. Later pairs replace earlier values for equal keys.
+    public fn from(source: LazyIterator[tuple(K, V)]): Self {
+        return collectMap(__local, source);
+    }
+}
+
 /// A HashMap with copyable keys and sole ownership of the stored boxes.
 /// Access to a live box requires removing it. Moving this collection
 /// transfers responsibility for destroying all remaining values.

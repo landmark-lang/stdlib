@@ -1,0 +1,147 @@
+import "std:collection/stream";
+import "std:collection/dictionary";
+import "std:test";
+
+/// Copies share a cursor. Collect only the suffix left by prior reads.
+#test
+fn collectRemaining() {
+    let input = [0, 3, 1, 3, 2, 0];
+    let values = input.stream(__local).filter(fn(n) => n > 0).map(fn(n) => n * 2);
+    let shared = values;
+    expect(values.next().unwrap() == 6, "first match");
+    let mut result = shared.toList(__local);
+    expect(
+        result.size() == 3 && result[0] == 2 && result[1] == 6 && result[2] == 4,
+        "order"
+    );
+    expect(values.next().isNone(), "shared cursor drained");
+    result.add(4);
+    let mut array = result.stream(__local).toArray(__local);
+    expect(array.size() == 4 && array[2] == 4 && array[3] == 4, "duplicates retained");
+    array[0] = 9;
+    expect(result[0] == 2 && input[2] == 1, "independent storage");
+}
+
+/// Collecting an empty stream returns an initialized, usable collection of each type.
+#test
+fn collectEmpty() {
+    let values = Array[int]::ofSize(__local, 0).stream(__local);
+    let mut list = values.toList(__local);
+    let mut set = values.toSet(__local);
+    let mut table = values.toMap(__local, fn(n) => n as string);
+    expect(values.toArray(__local).size() == 0 && list.isEmpty(), "empty sequences");
+    expect(set.size() == 0 && table.size() == 0, "empty tables");
+    list.add(3);
+    set.insert(3);
+    table.insert("x", 3);
+    expect(list[0] == 3 && set.contains(3) && table["x"] == 3, "can insert");
+}
+
+/// A single-pass producer counts its last, unsuccessful pull as well.
+#test
+fn collectOnce() {
+    let pulls = copy(__local, 0);
+    let source = LazyIterator[int]::from(fn(): Option[int] {
+        let n = pulls.deref().unwrap();
+        pulls.set(n + 1);
+        if n == 100 {
+            return None;
+        }
+        return Some(n);
+    });
+    lifetime storage;
+    let items = source.toArray(storage);
+    expect(items.size() == 100 && items[99] == 99, "several resizes");
+    expect(pulls.deref().unwrap() == 101, "no counting pass");
+    expect(storage.objects() == 1, "only the exact array escapes");
+}
+
+/// A list's initial backing array and subsequent growth belong to its destination.
+#test
+fn collectListLifetime() {
+    lifetime storage;
+    let source = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].stream(__local);
+    let items = source.toList(storage);
+    expect(storage.objects() > 0 && items[9] == 10, "explicit list lifetime");
+}
+
+/// Key equality collapses duplicates. Projection happens once per input, including replacements.
+#test
+fn collectHashTables() {
+    let words = ["ant", "to", "tea", "ant"];
+    let unique = words.stream(__local).toSet(__local);
+    expect(
+        unique.size() == 3 && unique.contains("tea") && !unique.contains("cat"),
+        "unique"
+    );
+    let indexed = words.stream(__local).toMap(__local, fn(word) => word.byteLength());
+    expect(
+        indexed.size() == 2 && indexed[3] == "ant" && indexed[2] == "to",
+        "index by length"
+    );
+    let calls = copy(__local, 0);
+    let lengths = words.stream(__local).toMap(
+        __local,
+        fn(word) => word,
+        fn(word) {
+            calls.set(calls.deref().unwrap() + 1);
+            return word.byteLength();
+        }
+    );
+    expect(
+        calls.deref().unwrap() == 4 && lengths["ant"] == 3 && lengths.size() == 3,
+        "projected"
+    );
+}
+
+/// Both the typed method and the free collector accept a stream of key-value tuples.
+#test
+fn collectTuplePairs() {
+    let pairs = [tuple("a", 1), tuple("b", 2), tuple("a", 3)];
+    let byType: HashMap[string, int] = pairs.stream(__local).toMap(__local);
+    let explicit = pairs.stream(__local).toMap[string, int](__local);
+    let inferred = collectMap(__local, pairs.stream(__local));
+    expect(byType.size() == 2 && byType["a"] == 3, "replacement");
+    expect(explicit["b"] == 2 && inferred["a"] == 3, "key and value types");
+}
+
+/// A failing selector stops the drain without reading the next item.
+#test
+fn collectFailure() {
+    let values = [1, 2, 3].stream(__local);
+    let result = try(values.toMap(
+        __local,
+        fn(n) {
+            if n == 2 {
+                raise(Error::new("bad key", "EKEY"));
+            }
+            return n;
+        }
+    ));
+    expect(result.isErr() && result.unwrapErr().code() == "EKEY", "error propagated");
+    expect(values.next().unwrap() == 3, "tail remains unread");
+}
+
+/// Encoding uses Unicode scalar values and preserves the final character.
+#test
+fn collectScalars() {
+    let codes = [65, 233, 128578];
+    expect(codes.stream(__local).toString(__local) == "Aé🙂", "UTF-8");
+    expect(
+        "ÉCOLE 🌍Z".toLowerCase() == "École 🌍z" && "".toLowerCase() == "",
+        "ASCII case"
+    );
+}
+
+/// Destination constructors use the same single-pass conversions as iterator methods.
+#test
+fn collectFrom() {
+    let codes = [65, 66, 65];
+    let items = Array[int]::from(codes.stream(__local));
+    let list = List[int]::from(codes.stream(__local));
+    let set = HashSet[int]::from(codes.stream(__local));
+    let table = HashMap[int, string]::from([tuple(1, "one")].stream(__local));
+    let text = string::from(codes.stream(__local));
+    expect(items[1] == 66 && list[2] == 65 && text == "ABA", "sequence conversions");
+    expect(set.size() == 2 && table[1] == "one", "hash conversions");
+}
