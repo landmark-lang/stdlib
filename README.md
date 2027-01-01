@@ -1026,6 +1026,50 @@ Copies of a cell share a private `Ref[T]`. Use a copyable value type for `T`. Re
 
 An initializer passed to `getOrInit` can suspend. Other callers of `getOrInit` or `set` wait for it. If it raises an error or is cancelled before publishing, another caller can retry. Avoid calling either method recursively on the same cell. The cell and its initialization gate belong to one event loop.
 
+### Sharing snapshots across event loops
+
+Use `SharedRef[T]::new(ctx, value)` to publish an immutable snapshot. Copies refer to the same snapshot. Use `AtomicRef[T]` when a writer needs to replace the current snapshot while readers keep using an earlier one. These types and `OnceLock[T]` are in the hosted prelude and in `std:async/shared`.
+
+```landmark
+fn updatePort(port: AtomicRef[int]) {
+    port.store(SharedRef[int]::new(__local, 8443));
+}
+
+fn main() {
+    let port = AtomicRef[int]::new(__local, SharedRef[int]::new(__local, 8080));
+    let before = port.load(__local);
+    await Thread::start(__local, updatePort, port);
+    Console::printLine("{0} {1}".format(__local, [before.deref(), port.read()]));
+}
+```
+
+This prints `8080 8443`. The writer's local arena is gone when the parent reads the new value. The slot keeps the new snapshot alive, and `before` keeps the previous one alive. A call to `load(ctx)` acquires a reference for the chosen lifetime. In a long loop, use a short lifetime per iteration or use `read()` for a fixed-size value.
+
+- Use `swap(ctx, replacement)` to receive the previous snapshot as you publish the new one.
+- Use `compareExchange(expected, replacement)` to update only if the slot still holds the snapshot you read. It returns a boolean. The comparison uses the same identity test as `a.same(b)`. Two snapshots created separately from equal values are distinct.
+- Use `deref()` for scalars and pointer-free records, tuples and enums. A `parallel` worker can read a scalar with `SharedRef.deref()` or `AtomicRef.read()`.
+- Use `deref(ctx)` for strings and arrays of pointer-free elements. Creation copies the original storage, and each reader gets an independent local copy. A record containing a `Ref`, a string or another managed handle cannot be copied into a shared snapshot.
+
+For one-time initialization across dedicated threads, pass a `OnceLock` to each thread that needs the value.
+
+```landmark
+fn loadLabel(label: OnceLock[string]): int {
+    let snapshot = label.getOrInit(__local, fn() => "ready");
+    return snapshot.deref(__local).byteLength();
+}
+
+fn main() {
+    let label = OnceLock[string]::new(__local);
+    let a = Thread::start(__local, loadLabel, label);
+    let b = Thread::start(__local, loadLabel, label);
+    await a;
+    await b;
+    Console::printLine(label.get(__local).unwrap().deref(__local));
+}
+```
+
+Only one initializer runs at a time. While it runs, `isInitialized()` returns false and `get(ctx)` returns `None`. Competing calls to `getOrInit` and `set` wait. A failure or cancellation before publication allows another attempt. A successful `set(snapshot)` returns true and makes the snapshot permanent for this lock. Never initialize a lock recursively from its own callback, which would wait on itself. To send a snapshot back from a child thread, pass the slot or lock as input and read it after joining the thread.
+
 ### OS threads and shared channels
 
 Use `Thread::start(ctx, work)` or `Thread::start(ctx, work, input)` to run a named Landmark function on a dedicated OS thread. Each thread owns a libuv event loop. It can run timers, open sockets, start more threads and use `spawn` and `await`. The hosted prelude includes `Thread`, `IntChannel`, `AtomicInt` and `AtomicBool`.
@@ -1060,7 +1104,7 @@ fn main() {
 
 A thread returns a `Task[T]` on its caller's loop. A procedure returns a `Task[Unit]`. Awaiting the task joins the thread after its work and cleanup finish. A raised error reaches the caller through `try(await task)`. Calling `task.cancel()` requests cooperative cancellation of the thread's active tasks. Use `await task.outcome(ctx)` to wait for cleanup without propagating cancellation. Discarding the handle lets the thread keep running.
 
-Pass a named function without captures. Inputs can be scalar values, `AtomicInt`, `AtomicBool`, `IntChannel`, or copyable records, tuples and enums composed of those types. Results can contain copied scalar values. References, strings, arrays, sockets and task handles belong to their original loop. Each loop initializes its own globals and owns its own `__static` storage. Start threads from a function after global initialization. Use `Thread::id()` to identify the calling thread. All loops share the process environment and working directory.
+Pass a named function without captures. Inputs can be scalar values, `AtomicInt`, `AtomicBool`, `IntChannel`, `SharedRef[T]`, `AtomicRef[T]`, `OnceLock[T]`, or copyable records, tuples and enums composed of those types. Results can contain copied scalar values. Ordinary `Ref[T]` values, strings, arrays, sockets and task handles belong to their original loop. Each loop initializes its own globals and owns its own `__static` storage. Start threads from a function after global initialization. Use `Thread::id()` to identify the calling thread. All loops share the process environment and working directory.
 
 | Operation | Behavior |
 | --- | --- |

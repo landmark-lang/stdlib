@@ -13,8 +13,9 @@ final class Thread {
     #intrinsic("thread_start")
     public fn start(ctx: Context, work: fn()): Task[Unit];
 
-    /// Copy input into a new thread. Inputs may contain scalars, AtomicInt, AtomicBool
-    /// and IntChannel handles. Results contain only copied scalar values.
+    /// Copy input into a new thread. Inputs may contain scalars, AtomicInt,
+    /// AtomicBool, IntChannel, SharedRef, AtomicRef and OnceLock handles.
+    /// Results contain only copied scalar values or aggregates of them.
     #intrinsic("thread_start")
     public fn start[type T, type U](ctx: Context, work: fn(T) => U, input: T): Task[U];
 

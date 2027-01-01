@@ -1,0 +1,168 @@
+import "std:async/thread";
+import "std:async/shared";
+import "std:test";
+
+/// A pool worker needs no local arena to read a fixed-size scalar.
+fn readShared(value: SharedRef[int]): int {
+    return value.deref();
+}
+
+/// A new publication never changes old leases, even with equal payloads.
+#test
+fn snapshotIdentity() {
+    let one = SharedRef[int]::new(__local, 1);
+    let equal = SharedRef[int]::new(__local, 1);
+    let two = SharedRef[int]::new(__local, 2);
+    let slot = AtomicRef[int]::new(__local, one);
+    let old = slot.load(__local);
+    expect(one.same(old) && !slot.compareExchange(equal, two), "identity");
+    expect(slot.compareExchange(old, two) && old.deref() == 1, "stable snapshot");
+    expect(slot.swap(__local, equal).same(two), "swap");
+    expect(slot.load(__local).same(equal), "new owner");
+    expect(await parallel(__local, readShared, old) == 1, "worker read");
+}
+
+/// Initialize on a child loop whose local arena is destroyed before join.
+fn publishText(lock: OnceLock[string]): int {
+    let handle = lock.getOrInit(__local, fn() => "hello {0}".format(__local, ["🌍"]));
+    return handle.deref(__local).byteLength();
+}
+
+/// The shared region outlives the publishing thread.
+#test
+fn shareText() {
+    let lock = OnceLock[string]::new(__local);
+    expect(lock.get(__local).isNone(), "initially empty");
+    let task = Thread::start(__local, publishText, lock);
+    expect(await task == 10, "utf8");
+    expect(lock.get(__local).unwrap().deref(__local) == "hello 🌍", "after join");
+    expect(!lock.set(SharedRef[string]::new(__local, "other")), "sealed");
+}
+
+/// Reading a fixed-size slot requires no allocation on the pool worker.
+fn readSlot(slot: AtomicRef[int]): int {
+    return slot.read();
+}
+
+/// Use a short lifetime for each attempt. The winning snapshot must remain
+/// valid when its publishing thread drops that lifetime and exits.
+fn addShared(slot: AtomicRef[int]): int {
+    let mut wins = 0;
+    while wins < 500 {
+        lifetime attempt;
+        let current = slot.load(attempt);
+        let next = SharedRef[int]::new(attempt, current.deref() + 1);
+        if slot.compareExchange(current, next) {
+            wins += 1;
+        }
+    }
+    return wins;
+}
+
+/// Race loads and replacements. The initial lease remains readable after all writers exit.
+#test
+fn sharedUpdates() {
+    let initial = SharedRef[int]::new(__local, 0);
+    let slot = AtomicRef[int]::new(__local, initial);
+    let a = Thread::start(__local, addShared, slot);
+    let b = Thread::start(__local, addShared, slot);
+    let c = Thread::start(__local, addShared, slot);
+    let total = await a + await b + await c;
+    expect(total == 1500 && initial.deref() == 0, "all updates joined");
+    expect(await parallel(__local, readSlot, slot) == total, "atomic read");
+    slot.store(initial);
+    expect(slot.read() == 0, "restored");
+}
+
+/// Materialized arrays never alias either the publisher or another reader.
+#test
+fn flatSnapshots() {
+    let mut input = [3, 4, 5];
+    let shared = SharedRef[Array[int]]::new(__local, input);
+    input[0] = 0;
+    let mut local = shared.deref(__local);
+    expect(local[0] == 3, "independent input");
+    local[1] = 9;
+    expect(shared.deref(__local)[1] == 4, "independent output");
+    let empty = Array[int]::ofSize(__local, 0);
+    expect(
+        SharedRef[Array[int]]::new(__local, empty).deref(__local).size() == 0,
+        "empty"
+    );
+    let pair = SharedRef[tuple(int, boolean)]::new(__local, tuple(3, true));
+    expect(pair.deref().$0 == 3 && pair.deref().$1, "tuple");
+    let some: Option[int] = Some(12);
+    expect(
+        SharedRef[Option[int]]::new(__local, some).deref().unwrap() == 12,
+        "enum"
+    );
+}
+
+/// The counter records entries into the callback across event loops.
+class SharedJob {
+    public count: AtomicInt;
+    public lock: OnceLock[int];
+}
+
+/// Suspend the initializer to allow a second loop to wait at the gate.
+fn initializeJob(job: SharedJob): int {
+    let handle = job.lock.getOrInit(
+        __local,
+        fn(): int {
+            job.count.fetchAdd(1);
+            await sleep(__local, 3);
+            return 123;
+        }
+    );
+    return handle.deref();
+}
+
+/// Concurrent callbacks publish exactly one immutable snapshot.
+#test
+fn onceAcrossThreads() {
+    let job = SharedJob {
+        count: AtomicInt::new(__local, 0),
+        lock: OnceLock[int]::new(__local)
+    };
+    let a = Thread::start(__local, initializeJob, job);
+    let b = Thread::start(__local, initializeJob, job);
+    let first = await a;
+    let second = await b;
+    expect(first == 123 && second == first && job.count.load() == 1, "initialized once");
+    expect(
+        job.lock.isInitialized() && job.lock.get(__local).unwrap().deref() == first,
+        "published"
+    );
+}
+
+/// Both a raised error and a cancelled owner return the channel token to waiters.
+#test
+fn onceRetry() {
+    let lock = OnceLock[int]::new(__local);
+    let failed = try(lock.getOrInit(__local, fn(): int {
+        raise(Error::new("retry", "ERETRY"));
+    }));
+    expect(failed.isErr() && !lock.isInitialized(), "failed attempt");
+    let pending = TaskCompleter[int]::new(__local);
+    let started = TaskCompleter[Unit]::new(__local);
+    let owner = spawn(
+        __local,
+        fn(): int {
+            let value = lock.getOrInit(
+                __local,
+                fn(): int {
+                    started.complete();
+                    return await pending.task();
+                }
+            );
+            return value.deref();
+        }
+    );
+    await started.task();
+    let next = spawn(__local, fn() => lock.set(SharedRef[int]::new(__local, 7)));
+    yieldNow();
+    owner.cancel();
+    await owner.outcome(__local);
+    expect(await next && owner.isCancelled(), "retry after cancellation");
+    expect(lock.get(__local).unwrap().deref() == 7, "winner");
+}

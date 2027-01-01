@@ -3,6 +3,7 @@ import "std:async/task";
 
 /// Run a named, isolated calculation on the libuv worker pool. Workers
 /// accept scalars or synchronized handles and return a scalar by value.
+/// SharedRef.deref() and AtomicRef.read() can supply scalar snapshots here.
 /// Ordinary spawn remains the entry point for cooperative Landmark code.
 #intrinsic("parallel")
 fn parallel[type T, type U](ctx: Context, work: fn(T) => U, input: T): Task[U];

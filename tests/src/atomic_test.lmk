@@ -1,3 +1,4 @@
+import "std:async/thread";
 import "std:async/atomic";
 import "std:test";
 

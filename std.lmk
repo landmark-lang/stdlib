@@ -12,6 +12,7 @@ import "std:async/event";
 import "std:async/group";
 import "std:async/worker";
 import "std:async/atomic";
+import "std:async/shared";
 import "std:async/thread";
 
 // Collections

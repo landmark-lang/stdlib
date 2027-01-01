@@ -1,0 +1,128 @@
+import "std:lmk/core";
+import "std:lmk/context";
+import "std:lmk/result";
+import "std:async/worker";
+
+/// An immutable snapshot that can be passed to dedicated threads. Local copies
+/// share one lease in the chosen lifetime. The snapshot contains no pointers
+/// into the originating loop. Use AtomicRef to publish a replacement.
+final class SharedRef[type T] {
+    /// Copy a scalar, pointer-free record, tuple, enum, string or flat array.
+    /// Text and array storage are copied independently of the original arena.
+    #intrinsic("shared_new")
+    public fn new(ctx: Context, value: T): Self;
+
+    /// Read a fixed-size value by copy. Scalar reads are available in parallel workers.
+    #intrinsic("shared_read")
+    public fn deref(this): T;
+
+    /// Materialize a local copy. Strings and arrays require this overload so
+    /// their backing storage belongs to the reader's chosen lifetime.
+    #intrinsic("shared_copy")
+    public fn deref(this, ctx: Context): T;
+
+    /// Compare snapshot identity. Separately created equal values are distinct.
+    #native("lm_shared_same")
+    public fn same(this, other: Self): boolean;
+}
+
+/// A synchronized slot holding a SharedRef. A short native mutex protects
+/// acquisition and replacement. It is never held while user code executes.
+/// Readers retain the snapshot they loaded even after another thread replaces it.
+final class AtomicRef[type T] {
+    /// Retain the initial snapshot independently of its original lease.
+    #native("lm_atomic_ref_new")
+    public fn new(ctx: Context, initial: SharedRef[T]): Self;
+
+    /// Copy a fixed-size payload under the slot lock without allocating a lease.
+    /// Scalar reads work in isolated pool workers. For strings and arrays use load(ctx).
+    #intrinsic("atomic_ref_read")
+    public fn read(this): T;
+
+    /// Obtain a lease in ctx on the current snapshot. Reuse the returned handle
+    /// for repeated reads of the same version.
+    #native("lm_atomic_ref_load")
+    public fn load(this, ctx: Context): SharedRef[T];
+
+    /// Publish a snapshot and release the slot's claim on its previous value.
+    #native("lm_atomic_ref_store")
+    public fn store(this, value: SharedRef[T]);
+
+    /// Publish a snapshot and return the previous one with a lease in ctx.
+    #native("lm_atomic_ref_swap")
+    public fn swap(this, ctx: Context, value: SharedRef[T]): SharedRef[T];
+
+    /// Publish only if expected is the current snapshot, comparing identity.
+    #native("lm_atomic_ref_compare")
+    public fn compareExchange(this, expected: SharedRef[T], value: SharedRef[T]): boolean;
+
+    /// Only OnceLock can start without a value. It checks readiness before load.
+    #native("lm_atomic_ref_empty")
+    __library__ fn empty(ctx: Context): Self;
+
+    /// OnceLock publication is monotonic, so a true result stays true.
+    #native("lm_atomic_ref_ready")
+    __library__ fn ready(this): boolean;
+}
+
+/// Single successful initialization shared by independent event loops.
+/// Callbacks may suspend. Do not recursively initialize the same lock.
+/// Use OnceCell for loop-local values containing managed references.
+final class OnceLock[type T] {
+    exclusive slot: AtomicRef[T];
+    exclusive gate: IntChannel;
+
+    /// Create a private one-token channel. Waiters park on their own loop.
+    public fn new(ctx: Context): Self {
+        let gate = IntChannel::new(ctx, 1);
+        gate.trySend(1);
+        return Self { slot: AtomicRef[T]::empty(ctx), gate: gate };
+    }
+
+    /// Acquire the token with cancellation-safe handoff to the deferred release.
+    #native("lm_once_enter")
+    exclusive fn enter(gate: IntChannel);
+
+    /// Return immediately, including while an initializer is suspended.
+    public fn isInitialized(this): boolean {
+        return this.slot.ready();
+    }
+
+    /// Return a local lease if published. Never wait for an initializer.
+    public fn get(this, ctx: Context): Option[SharedRef[T]] {
+        if this.slot.ready() {
+            return Some(this.slot.load(ctx));
+        }
+        return None;
+    }
+
+    /// Publish an existing snapshot if no earlier initializer succeeded.
+    public fn set(this, value: SharedRef[T]): boolean {
+        if this.slot.ready() {
+            return false;
+        }
+        Self::enter(this.gate);
+        defer this.gate.trySend(1);
+        if this.slot.ready() {
+            return false;
+        }
+        this.slot.store(value);
+        return true;
+    }
+
+    /// Run one initializer at a time. Failure or cancellation before publication
+    /// leaves the lock empty and hands the next waiter permission to retry.
+    public fn getOrInit(this, ctx: Context, initialize: fn() => T): SharedRef[T] {
+        if this.slot.ready() {
+            return this.slot.load(ctx);
+        }
+        Self::enter(this.gate);
+        defer this.gate.trySend(1);
+        if this.slot.ready() {
+            return this.slot.load(ctx);
+        }
+        let value = SharedRef[T]::new(ctx, initialize());
+        this.slot.store(value);
+        return value;
+    }
+}
