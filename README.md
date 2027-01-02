@@ -301,7 +301,7 @@ Both package authors and consumers can omit `versionCode`. An explicit code, inc
 `lmc get` records the resolved graph in `lmk.lock`. Each Git entry pins the repository fingerprint and full commit. Every package has a SHA-256 digest covering `config.json`, the paths under `src` and their contents. A moved tag or branch leaves an existing pin unchanged. The lock checks the selected bytes. Choosing a trusted publisher for the first installation remains important.
 
 | Command | Effect |
-|---|---|
+| --- | --- |
 | `lmc get --locked` | Restore missing packages using the existing selections and reject any change to the lock. |
 | `lmc get --locked --offline` | Verify the graph from local files without contacting a Git server. |
 | `lmc update arithmetic` | Reconsider matching releases or the branch tip for this name. |
