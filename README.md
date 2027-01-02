@@ -9,38 +9,70 @@ A Landmark program starts in `main`. Functions describe work, classes group data
   - [Installing packages](#installing-packages)
 - [Enums and pattern matching](#enums-and-pattern-matching)
 - [Optional values and errors](#optional-values-and-errors)
+  - [Raising and handling errors](#raising-and-handling-errors)
 - [Classes and methods](#classes-and-methods)
 - [Generics, bases and operators](#generics-bases-and-operators)
 - [Arrays, slices and collections](#arrays-slices-and-collections)
   - [Using a stack](#using-a-stack)
+  - [Transforming a sequence](#transforming-a-sequence)
+  - [Collecting a sequence](#collecting-a-sequence)
+  - [Looking up values by key](#looking-up-values-by-key)
+  - [Traversing a graph](#traversing-a-graph)
 - [Arbitrary-precision numbers](#arbitrary-precision-numbers)
 - [SIMD vectors](#simd-vectors)
 - [Unicode strings](#unicode-strings)
+  - [Formatting and splitting text](#formatting-and-splitting-text)
+- [Parsing numbers and documents](#parsing-numbers-and-documents)
+  - [Reading JSON](#reading-json)
+  - [Reading XML and HTML](#reading-xml-and-html)
+- [Regular expressions](#regular-expressions)
 - [Lifetimes and references](#lifetimes-and-references)
+  - [Resource ownership](#resource-ownership)
 - [Compile-time evaluation](#compile-time-evaluation)
   - [Selecting a build target](#selecting-a-build-target)
 - [Tasks and shared state](#tasks-and-shared-state)
+  - [Choosing how to share state](#choosing-how-to-share-state)
+  - [Completing a task from a callback](#completing-a-task-from-a-callback)
   - [Delivering named events](#delivering-named-events)
+  - [Channels and locks](#channels-and-locks)
+  - [Protecting data with a lock](#protecting-data-with-a-lock)
+  - [Semaphores, barriers and task groups](#semaphores-barriers-and-task-groups)
+  - [Atomic flags and one-time initialization](#atomic-flags-and-one-time-initialization)
+  - [Sharing snapshots across event loops](#sharing-snapshots-across-event-loops)
   - [OS threads and shared channels](#os-threads-and-shared-channels)
 - [Timers and the event loop](#timers-and-the-event-loop)
   - [UTC instants](#utc-instants)
 - [Files and networking](#files-and-networking)
+  - [TCP](#tcp)
+  - [Sharing ports across event loops](#sharing-ports-across-event-loops)
+  - [HTTP workers](#http-workers)
   - [Requests, routes and responses](#requests-routes-and-responses)
   - [How the server reaches a route](#how-the-server-reaches-a-route)
   - [Middleware and catch-all routes](#middleware-and-catch-all-routes)
   - [Serving HTTP/1.1 and HTTP/2 together](#serving-http11-and-http2-together)
+  - [UDP workers](#udp-workers)
   - [TLS streams](#tls-streams)
+  - [Files](#files)
+  - [Sockets and local pipes](#sockets-and-local-pipes)
+  - [Other I/O operations](#other-io-operations)
+  - [Host and process information](#host-and-process-information)
 - [Compression and decompression](#compression-and-decompression)
 - [Randomness, encoding and cryptography](#randomness-encoding-and-cryptography)
   - [Random streams](#random-streams)
   - [UUIDs](#uuids)
+  - [Authenticated messages](#authenticated-messages)
+  - [Signing, hashing and passwords](#signing-hashing-and-passwords)
+  - [Choosing an algorithm](#choosing-an-algorithm)
   - [Hashing a message in parts](#hashing-a-message-in-parts)
   - [Encapsulating a shared key](#encapsulating-a-shared-key)
   - [Signing with a context](#signing-with-a-context)
+  - [Public-key boxes](#public-key-boxes)
+  - [Ordered encrypted streams](#ordered-encrypted-streams)
 - [Failure, cancellation and ownership](#failure-cancellation-and-ownership)
 - [Calling C](#calling-c)
   - [Inline assembly](#inline-assembly)
   - [Target-specific dependencies](#target-specific-dependencies)
+  - [Native handles and shared libraries](#native-handles-and-shared-libraries)
 - [Writing tests](#writing-tests)
 
 ## Your first program
@@ -285,7 +317,6 @@ For a shared Git namespace, set `LMK_REGISTRY` to a repository prefix such as `h
 Commit the library's `config.json` and `src` at the root of a Git repository. Run `lmc publish` there to create a local release tag from the manifest version. For example, version `1.2.3` produces `v1.2.3`. Landmark rejects private packages, uncommitted package contents and attempts to replace a different release at the same tag.
 
 To publish to a server, set the manifest's `repo` to the destination and run `lmc publish --push`. This pushes the release tag and the Git history it references. Consumers install only the manifest and regular files under `src`. Keep private data out of the repository history.
-
 
 ## Enums and pattern matching
 
@@ -602,6 +633,50 @@ fn main() {
 | `std:collection/ordered` | `BTreeMap[K, V]`, `BTreeSet[K]` | Traverse sorted keys or find the first key at or above a bound with `lowerBound` |
 | `std:collection/deque` | `VecDeque[T]` | Push and pop at either end |
 
+### Traversing a graph
+
+A `Graph[T]` uses a hashable value to identify each vertex. A breadth-first traversal visits vertices in order of increasing distance measured in edges.
+
+```landmark
+import "std:collection/graph";
+
+fn main() {
+    let mut network = Graph[string]::new(__local);
+    network.addEdge("Hill", "Market");
+    network.addEdge("Market", "Central");
+    let mut stops = network.bfs("Hill");
+    let mut stop = stops.next();
+    while stop.isSome() {
+        Console::printLine(stop.unwrap());
+        stop = stops.next();
+    }
+}
+```
+
+This prints `Hill`, `Market` and `Central` on separate lines. Edges are directed by default, so a traversal starting at Central visits only Central. Pass `false` as the second constructor argument for an undirected graph. Adding an edge creates missing vertices. Use `hasEdge(source, target)` to check whether two vertices are directly connected.
+
+Both `bfs(start)` and the depth-first traversal `dfs(start)` return a [stream](#transforming-a-sequence). A missing starting vertex raises a `GraphException`. Use `hasVertex(start)` to check a name supplied by a user.
+
+When edges represent travel time, a route with more stops can still be faster. Use `shortestPath` to minimize the sum of the weights.
+
+```landmark
+import "std:collection/graph";
+
+fn main() {
+    let mut network = Graph[string]::new(__local);
+    network.addEdge("Hill", "Central", 15.0);
+    network.addEdge("Hill", "Market", 4.0);
+    network.addEdge("Market", "Central", 6.0);
+    let route = network.shortestPath("Hill", "Central");
+    if route.isSome() {
+        let stops = route.unwrap().path();
+        Console::printLine(stops[1]);
+    }
+}
+```
+
+This prints `Market`. The path includes both endpoints and `route.unwrap().totalCost()` is `10.0`. Omitting a weight gives an edge a cost of one. For two existing vertices, an unreachable goal gives `None`. A missing endpoint or a negative edge reachable from the start raises a `GraphException`.
+
 ## Arbitrary-precision numbers
 
 Use `BigInteger` for signed whole numbers that can exceed the range of `int`. Use `BigDecimal` for decimal quantities such as prices. Parse decimal text directly to keep its fractional digits. Both parsers return `None` for invalid text. The following program uses known literals so it can unwrap the results.
@@ -731,6 +806,60 @@ This prints `Hill → Market → Central (3 stops)`. `split` preserves empty fie
 A mixed argument list passed directly to `format` or `string::formatArgs` converts each element to a string once, in source order. A user type participates through [`Into[string]`](#generics-bases-and-operators). `string::formatArgs(__local, [42, true, "ready"])` saves the converted values for reuse in multiple templates.
 
 Use a literal or an immutable binding when the template is fixed. Landmark can then parse the template at compile time and fill in the arguments at runtime. For example, `"worker {0} {1}\n".format(__local, [Thread::id(), target])` reads the current worker and target each time it runs. A template read from a file uses the same syntax and is parsed at runtime.
+
+## Parsing numbers and documents
+
+Import `std:parse/number` for `parseInt`, `parseUint` and `parseFloat`. Each function reads a complete token and returns an option. For example, `parseInt("ff", 16)` returns `Some(255)`, while `parseInt("0xff", 16)` returns `None`. Integer bases range from 2 to 36 and default to 10. Neither integer parser trims whitespace. An out-of-range integer returns `None`. Use `parseFloat("1.5e2")` for a finite decimal floating-point value.
+
+### Reading JSON
+
+`Json::parse` returns a [result](#raising-and-handling-errors) for the entire document. Once it succeeds, each field lookup or type conversion returns an option. This lets a program distinguish a syntax error from an unexpected field type.
+
+```landmark
+import "std:parse/json";
+
+fn main() {
+    let parsed = Json::parse(__local, "{\"stops\":3,\"delay\":null}");
+    if parsed.isErr() {
+        Console::printLine(parsed.unwrapErr().message());
+        return;
+    }
+    let trip = parsed.unwrap();
+    let stops = trip.get("stops").andThen(fn(value) => value.asInt());
+    Console::printLine(stops.unwrapOr(0) as string);
+}
+```
+
+This prints `3`. A missing key gives `None`. The `delay` field exists, so `trip.get("delay").unwrap().isNull()` is true. The JSON literal `null` is a tag on a JSON value. Use `asString()`, `asBoolean()` or `asFloat()` for other scalar types. A number's `text` field preserves its original spelling.
+
+Use `size()` and `at(index)` to read array elements or object members in source order. For duplicate object keys, `get(key)` selects the last occurrence. The parser accepts UTF-8 input with up to 24 nested containers. An [HTTP request](#requests-routes-and-responses) exposes the same result through `request.json(__local)`.
+
+### Reading XML and HTML
+
+`Markup::parseXml` and `Markup::parseHtml` return a document containing events in source order. Each opening element is followed by its attributes. Text and closing elements have their own events.
+
+```landmark
+import "std:parse/markup";
+
+fn main() {
+    let parsed = Markup::parseXml(__local, "<stop id='7'>Market</stop>");
+    if parsed.isErr() {
+        Console::printLine(parsed.unwrapErr().message());
+        return;
+    }
+    let document = parsed.unwrap();
+    let mut i = 0;
+    while i < document.size() {
+        let event = document.at(i).unwrap();
+        if event.kind == "text" {
+            Console::printLine(event.text);
+        }
+        i += 1;
+    }
+}
+```
+
+This prints `Market`. The four event kinds are `start`, `attribute`, `text` and `end`. Use `event.name` for the local name, `event.namespaceUri` for the resolved namespace and `event.text` for attribute values or text. Both parsers take UTF-8 documents of at most 1 MiB without embedded zero bytes. Malformed XML yields an error. The HTML parser can recover from malformed input and insert implied elements.
 
 ## Regular expressions
 
@@ -896,6 +1025,16 @@ fn main() {
 
 Copies of a task observe the same operation. Awaiting a completed task again reads its result without restarting the work. `task.then(ctx, transform)` creates a task that transforms a successful result. `task.catch(ctx, handler)` can supply a replacement after a failure.
 
+### Choosing how to share state
+
+| What needs to happen? | Within one event loop | Across dedicated threads |
+| --- | --- | --- |
+| Pass work to another consumer | [`Channel[T]`](#channels-and-locks) | [`IntChannel`](#os-threads-and-shared-channels) for integers |
+| Update a shared value | [`Mutex[T]` or `RwLock[T]`](#protecting-data-with-a-lock) | [`AtomicRef[T]`](#sharing-snapshots-across-event-loops) for replacement snapshots, `AtomicInt` for counters or `AtomicBool` for flags |
+| Initialize a value once | [`OnceCell[T]`](#atomic-flags-and-one-time-initialization) | [`OnceLock[T]`](#sharing-snapshots-across-event-loops) |
+
+Keep ordinary references, lock guards and task handles on their owning loop. To give another thread a read-only copy of supported data, create a `SharedRef[T]` snapshot.
+
 ### Completing a task from a callback
 
 When a callback decides when a value is ready, give it a `TaskCompleter[T]`. Consumers receive the `Task[T]` from `task()`.
@@ -966,7 +1105,7 @@ Use `notifyConsumers(event)` to deliver only one-shot callbacks or `notifyListen
 
 ### Channels and locks
 
-A channel passes values between tasks. Its capacity limits the number of unread messages.
+A channel passes values between tasks on one event loop. Its capacity limits the number of unread messages.
 
 ```landmark
 import "std:async/channel";
@@ -994,7 +1133,7 @@ The second send waits until the first message leaves the single slot. Closing th
 
 ### Protecting data with a lock
 
-`Mutex[T]` stores one value and gives one task at a time an exclusive guard. Import `std:async/sync` for `RwLock[T]`, which allows multiple readers or one writer. Copies of either lock share the same protected value. Use them within a single event loop.
+The hosted prelude includes `Mutex[T]` from `std:async/group`. A `Mutex[T]` stores one value and gives one task at a time an exclusive guard. Import `std:async/sync` for `RwLock[T]`, which allows multiple readers or one writer. Copies of either lock share the same protected value. Use them within a single event loop.
 
 ```landmark
 import "std:async/sync";
@@ -1035,7 +1174,7 @@ Use a copyable payload. `get()` returns a shallow copy. To update a record, edit
 
 ### Semaphores, barriers and task groups
 
-The same `std:async/sync` module provides `Semaphore::new(ctx, permits)` and `Barrier::new(ctx, participants)`. Use `withPermit` to limit the number of tasks using a resource at once. At a barrier, each call to `wait()` suspends until the round fills. The final arrival receives `true` and the others receive `false`. Cancelling a waiting task withdraws its arrival.
+The `std:async/sync` module provides `Semaphore::new(ctx, permits)` and `Barrier::new(ctx, participants)`. Use `withPermit` to limit the number of tasks using a resource at once. At a barrier, each call to `wait()` suspends until the round fills. The final arrival receives `true` and the others receive `false`. Cancelling a waiting task withdraws its arrival.
 
 `TaskGroup[T]::new(ctx, limit)` bounds the number of active jobs. `all(ctx)` collects their results in submission order. `race(ctx)` selects the first completion and cancels the other jobs. For CPU work, `parallel(ctx, work, input)` runs a named, isolated calculation on a worker. Workers exchange scalar values or synchronized handles such as `AtomicInt` and `IntChannel`.
 
@@ -1350,8 +1489,8 @@ fn main() {
 
 1. `routes.add("POST", "/jobs", submit)` creates an internal `HttpRoute` for the method and callback. The path locates its terminal in a compressed byte trie. Several methods can share a terminal. Applications never construct a route object directly.
 2. `routes.handler()` captures the current trie, method lists, fallback and middleware in a callable. Pass this callable to `HttpServer::new`. Constructing the server binds the socket. Calling `start` or `startDual` starts accepting connections.
-3. The protocol handler parses a request and invokes the callable. The router runs global middleware and follows the path bytes through the trie. Only an exact terminal supplies a method list. For example, registering `/jobs` does not also match `/jobs/` or `/jobs/42`. Query text is excluded. Escaped slashes remain distinct from literal slashes.
-4. The selected handler returns an `HttpResponse` through the middleware chain. The server writes it using the connection's protocol. HTTP/1.1 processes requests in connection order. Separate HTTP/2 streams may finish in a different order.
+3. The protocol handler parses a request and invokes the callable. The router runs global request middleware and follows the path bytes through the trie. Only an exact terminal supplies a method list. For example, registering `/jobs` does not also match `/jobs/` or `/jobs/42`. Query text is excluded. Escaped slashes remain distinct from literal slashes.
+4. The selected route runs its own middleware before the handler. Once the request chain returns an `HttpResponse`, global response middleware can change it before the server writes it using the connection's protocol. HTTP/1.1 processes requests in connection order. Separate HTTP/2 streams may finish in a different order.
 
 Calling `routes.add` after `routes.handler()` changes future snapshots. A running server keeps the handler it received at construction. `routes.dispatch(request)` uses the builder’s current registrations.
 
@@ -1364,13 +1503,21 @@ Try `curl http://127.0.0.1:8080/health` or `curl -H 'Content-Type: application/j
 - `request.query(__local)` and `request.form(__local)` decode URL-encoded parameters with case-sensitive keys. A plus sign becomes a space. Percent escapes are decoded after splitting the pairs. Use `try(request.form(__local))` to handle malformed escapes or more than 1,024 components. Select this parser for `application/x-www-form-urlencoded`.
 - `request.body()` returns the complete body as a byte-preserving string, including embedded zeros. Use `byteLength()` for byte counts, `bytes(__local)` for a byte array and `isValidUtf8()` before treating arbitrary input as text. `request.json(__local)` returns a parse result. The server removes transfer framing and leaves content encodings intact.
 
+Use `response.status()`, `response.contentType()`, `response.body()` and `response.headers(__local)` to inspect a response before sending it.
+
 Use `HttpResponse::new(status, mediaType, body)` for binary content or a custom type. `text` accepts an optional status before the message. `json` accepts a status and already serialized JSON. `empty` takes just the status. Chain `withHeader(__local, name, value)` calls to add fields, including separate Set-Cookie entries. The server provides Date and message framing. It suppresses payloads for HEAD, 204, 205 and 304. HEAD preserves the representation length when allowed. Invalid response metadata and uncaught handler errors produce an empty 500.
 
-The default body limit is 1 MiB. Set a limit from zero to 8 MiB before starting the server. HTTP/1 accepts a single Content-Length or chunked transfer coding, including chunk extensions and trailers. It accepts `Expect: 100-continue` after checking the headers. The request line and up to 100 fields must fit in 8 KiB within ten seconds. Body reads have a separate thirty-second deadline. A malformed request closes the connection. An oversized body yields 413, an unsupported expectation yields 417 and oversized headers yield 431.
+The default body limit is 1 MiB. Call `server.setBodyLimit(bytes)` before starting the server to choose a limit from zero to 8 MiB. The example sets a 256 KiB limit. HTTP/1 accepts a single Content-Length or chunked transfer coding, including chunk extensions and trailers. It accepts `Expect: 100-continue` after checking the headers. The request line and up to 100 fields must fit in 8 KiB within ten seconds. Body reads have a separate thirty-second deadline. A malformed request closes the connection. An oversized body yields 413, an unsupported expectation yields 417 and oversized headers yield 431.
 
 #### Middleware and catch-all routes
 
-A middleware function takes a request and a continuation. It can return a response immediately, pass the request to `next`, or change the response on the way back. The first registered layer sees the request first and the response last. Each invocation has its own continuation, so one stream can await a task while other requests run. Call `next` once to avoid repeating a handler's side effects.
+Register middleware at three points in the request lifecycle.
+
+1. `routes.before(layer)` runs before path and method lookup. `routes.use(layer)` is an alias. Each layer receives the request and a continuation. Call `next(request)` once to continue or return a response directly to stop.
+2. `routes.add(method, path, pipeline, handler)` runs the selected route's pipeline before its handler. The layers receive the same kind of continuation. Only the selected method runs its pipeline. An implicit HEAD uses GET's pipeline. An automatic OPTIONS response skips route middleware.
+3. `routes.after(layer)` receives the original request and the current response after all continuations have returned. Return the response with new headers or replace it entirely. The server computes framing from the final result, including the content length and HEAD body suppression.
+
+Each phase runs in registration order. Code following a call to `next` runs as the chain unwinds, before the first `after` callback. Response callbacks run even when a request layer returns early, a catch-all handles a miss, or the router generates a 404, 405 or OPTIONS response. Transport errors, malformed requests and server-generated errors outside the router bypass these callbacks.
 
 ```landmark
 import "std:net/http";
@@ -1379,8 +1526,15 @@ import "std:net/http/middleware";
 import "std:net/http/request";
 import "std:net/http/response";
 
-fn identify(request: HttpRequest, next: fn(HttpRequest) => HttpResponse): HttpResponse {
-    return next(request).withHeader(__local, "X-Service", "catalog");
+fn checkMethod(request: HttpRequest, next: fn(HttpRequest) => HttpResponse): HttpResponse {
+    if request.verb() == "TRACE" {
+        return HttpResponse::empty(403);
+    }
+    return next(request);
+}
+
+fn identify(request: HttpRequest, response: HttpResponse): HttpResponse {
+    return response.withHeader(__local, "X-Service", "catalog");
 }
 
 fn requireBody(request: HttpRequest, next: fn(HttpRequest) => HttpResponse): HttpResponse {
@@ -1400,17 +1554,29 @@ fn fallback(request: HttpRequest): HttpResponse {
 
 fn main() {
     let mut routes = HttpRouter::new(__local);
-    routes.use(identify);
+    routes.before(checkMethod);
+    routes.after(identify);
     let mut uploads: HttpPipeline;
     uploads.use(__local, requireBody);
-    routes.add("POST", "/upload", uploads.wrap(submit));
+    routes.add("POST", "/upload", uploads, submit);
     routes.catchAll(fallback);
     let mut server = HttpServer::new("127.0.0.1", 8080, 128, routes.handler());
     server.start(64, 1000);
 }
 ```
 
-Here `identify` wraps every result, including the 400 from `requireBody`, the fallback and automatic responses. Only the upload route checks for a body. Build `routes.handler()` after registering the layers so the server can reuse the composed handler. The handler captures the routes and layers at that point. Later registrations only affect newly built handlers. Use `routes.dispatch(request)` to apply the current configuration directly.
+Try these requests from a second terminal while the server is running.
+
+```sh
+curl -i -X TRACE http://127.0.0.1:8080/upload
+curl -i -d '' http://127.0.0.1:8080/upload
+curl -i -d 'hello' http://127.0.0.1:8080/upload
+curl -i http://127.0.0.1:8080/upload
+```
+
+The responses have status codes `403`, `400`, `202` and `404` respectively. The final GET reaches the catch-all because only POST has an upload handler. All four responses include `X-Service: catalog`.
+
+Only POST /upload checks for a body. Each route captures its pipeline when you call `add`. Adding layers to that pipeline later leaves earlier routes unchanged. Build `routes.handler()` after registering the layers so the server can reuse the composed handler. The handler captures the routes and layers at that point. Later registrations only affect newly built handlers. Use `routes.dispatch(request)` to apply the current configuration directly.
 
 The catch-all receives the original request for an unknown path or an unmatched method on a known path. Explicit routes, automatic HEAD and automatic OPTIONS on known paths take priority. Pass a framework's handler to `catchAll` to delegate these misses. To give a framework every request, pass its handler straight to the server or wrap it in a standalone `HttpPipeline`.
 
