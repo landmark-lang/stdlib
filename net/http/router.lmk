@@ -10,6 +10,12 @@ import "std:net/http/request";
 import "std:net/http/middleware";
 import "std:net/http/response";
 
+/// A final response transformation cannot repeat or skip the request handler.
+internal class HttpFinalizer {
+    /// Receive the original request and the previous stage's response.
+    public invoke: fn(HttpRequest, HttpResponse) => HttpResponse;
+}
+
 /// Internal leaf entry created by HttpRouter.add. Applications register
 /// a callback on the router and give HttpServer the result of handler().
 /// A single HTTP/2 connection may invoke several entries concurrently.
@@ -17,7 +23,7 @@ internal class HttpRoute {
     /// Case-sensitive method token.
     public method: string;
 
-    /// Application callback on this listener's loop.
+    /// Application callback wrapped once with this method's local middleware.
     public handle: fn(HttpRequest) => HttpResponse;
 }
 
@@ -101,6 +107,7 @@ internal class HttpNode {
 final class HttpRouter {
     exclusive ctx: Context;
     exclusive pipeline: HttpPipeline;
+    exclusive finalizers: Array[HttpFinalizer];
     exclusive fallback: Option[fn(HttpRequest) => HttpResponse];
     // Copies of a builder must share the node count and backing array
     // together. Otherwise a split in one copy can publish a stale index.
@@ -223,10 +230,43 @@ final class HttpRouter {
         nodes.set(index, node);
     }
 
-    /// Apply middleware to every route, including fallbacks and automatic
-    /// responses. Register before calling handler to build the chain once.
-    public fn use(mut this, layer: fn(HttpRequest, fn(HttpRequest) => HttpResponse) => HttpResponse) {
+    /// Bind request middleware to this method and path only. Compose once
+    /// at registration so other methods on the same node bypass these layers.
+    /// An implicit HEAD uses the complete GET handler, including its layers.
+    public fn add(
+        mut this,
+        method: string,
+        path: string,
+        middleware: HttpPipeline,
+        handle: fn(HttpRequest) => HttpResponse
+    ) {
+        this.add(method, path, middleware.wrap(handle));
+    }
+
+    /// Run a global layer before lookup, in registration order. Returning
+    /// without calling next skips routing but still runs global after hooks.
+    public fn before(mut this, layer: fn(HttpRequest, fn(HttpRequest) => HttpResponse) => HttpResponse) {
         this.pipeline.use(this.ctx, layer);
+    }
+
+    /// Alias for before. Existing continuation layers can still wrap next.
+    public fn use(mut this, layer: fn(HttpRequest, fn(HttpRequest) => HttpResponse) => HttpResponse) {
+        this.before(layer);
+    }
+
+    /// Transform every response returned by the router, in registration
+    /// order, after all continuations return and before protocol framing.
+    /// Replace the array so installed handlers retain their own snapshot.
+    public fn after(mut this, layer: fn(HttpRequest, HttpResponse) => HttpResponse) {
+        let n = this.finalizers.size();
+        let mut hooks = Array[HttpFinalizer]::ofSize(this.ctx, n + 1);
+        let mut i = 0;
+        while i < n {
+            hooks[i] = this.finalizers[i];
+            i += 1;
+        }
+        hooks[n] = HttpFinalizer { invoke: layer };
+        this.finalizers = hooks;
     }
 
     /// Delegate otherwise unmatched paths or methods to another handler.
@@ -245,9 +285,24 @@ final class HttpRouter {
     /// Both transient dispatch and installed handlers use identical lookup.
     exclusive fn bind(this, nodes: Slice[HttpNode]): fn(HttpRequest) => HttpResponse {
         let fallback = this.fallback;
-        return this.pipeline.wrap(fn(request: HttpRequest): HttpResponse {
+        let serve = this.pipeline.wrap(fn(request: HttpRequest): HttpResponse {
             return HttpRouter::route(fallback, request, HttpNode::find(nodes, request.path(__local)));
         });
+        let hooks = this.finalizers;
+        if hooks.size() == 0 {
+            return serve;
+        }
+        // Each stream owns its response and cursor, even if a hook awaits.
+        return fn(request: HttpRequest): HttpResponse {
+            let mut response = serve(request);
+            let mut i = 0;
+            while i < hooks.size() {
+                let apply = hooks[i].invoke;
+                response = apply(request, response);
+                i += 1;
+            }
+            return response;
+        };
     }
 
     /// Dispatch against the current registrations, including middleware.

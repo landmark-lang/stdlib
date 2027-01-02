@@ -21,8 +21,9 @@ internal class HttpLayer {
     }
 }
 
-/// Compose handlers independently of a router. A pipeline can wrap one
-/// route, a group of routes or the top-level handler of another framework.
+/// Pass a pipeline to HttpRouter.add before the handler to run its layers
+/// only after the router selects that endpoint. Reuse it across routes or
+/// call wrap directly to compose another framework's top-level handler.
 final class HttpPipeline {
     exclusive layers: Array[HttpLayer];
 
