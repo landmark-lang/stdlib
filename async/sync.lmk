@@ -1,3 +1,4 @@
+import "std:lmk/base";
 import "std:lmk/core";
 import "std:lmk/context";
 import "std:lmk/memory";
@@ -26,127 +27,249 @@ final class Condition {
     public fn notifyAll(this);
 }
 
-/// Shared counters for the event-loop read-write lock. Updates never suspend.
-internal class RwLockState {
-    /// Number of active shared callbacks.
-    public readers: int;
-    /// True during an exclusive callback.
-    public writing: boolean;
+/// One reusable ownership token per simultaneous guard. The generation
+/// prevents a stale alias from releasing a later use of the same token.
+internal class RwTicket {
+    /// Incremented when issued and again when retired.
+    public generation: int;
+    /// Link to the next available ticket while this ticket is idle.
+    public next: Ref[RwTicket];
 }
 
-/// A non-recursive lock for one event loop. Several readers may suspend
-/// concurrently. Requests enter in FIFO order across readers and writers. Do not
-/// acquire this lock again from a callback, including for an upgrade.
-class RwLock {
-    exclusive state: Ref[RwLockState];
+/// Only the owning event loop edits these counters. State transitions never
+/// suspend or call application code.
+internal class RwLockState[type T] {
+    /// Number of active shared guards.
+    public readers: int;
+    /// True while a writer holds exclusive access.
+    public writing: boolean;
+    /// Reusable tickets returned by completed operations.
+    public free: Ref[RwTicket];
+    /// The payload protected by the reader and writer counts.
+    public value: T;
+}
+
+/// A FIFO read-write lock for copyable data on one event loop. Readers can
+/// overlap. A waiting writer closes admission to later readers. Acquiring
+/// recursively or upgrading a read guard in place can deadlock.
+final class RwLock[type T] {
+    exclusive ctx: Context;
+    exclusive state: Ref[RwLockState[T]];
     exclusive changed: Condition;
-    exclusive admission: Mutex;
+    exclusive admission: MutexGate;
 
-    /// Reserve the next turn in FIFO order. A cancelled waiter detaches.
-    #native("lm_admit")
-    exclusive fn enter(gate: Mutex);
-
-    /// Hand the turn directly to the oldest remaining waiter.
-    #native("lm_depart")
-    exclusive fn leave(gate: Mutex);
-
-    /// Allocate an unlocked state. Copies share the lock and its wait queue.
-    public fn new(ctx: Context): Self {
+    /// Allocate shared storage for the value, wait queue and guard tokens.
+    public fn new(ctx: Context, value: T): Self {
         return Self {
-            state: copy(ctx, RwLockState {}),
+            ctx: ctx,
+            state: copy(ctx, RwLockState[T] { value: value }),
             changed: Condition::new(ctx),
-            admission: Mutex::new(ctx)
+            admission: MutexGate::new(ctx)
         };
     }
 
-    /// Reserve a reader slot if no writer has priority.
-    exclusive fn tryRead(this): boolean {
-        let mut state = this.state.deref().unwrap();
-        if state.writing {
-            return false;
-        }
-        state.readers += 1;
-        this.state.set(state);
-        return true;
+    /// A writer needs all readers to leave. Readers need only the writer to leave.
+    exclusive fn available(this, write: boolean): boolean {
+        let state = this.state.deref().unwrap();
+        return !state.writing && (!write || state.readers == 0);
     }
 
-    /// Observe the ticket before the predicate, including across loop yields.
-    exclusive fn acquireRead(this) {
-        RwLock::enter(this.admission);
-        defer RwLock::leave(this.admission);
+    /// Reserve a token after testing availability, with no suspension between
+    /// the check and the state update. Reuse tokens up to peak concurrency.
+    exclusive fn reserve(this, write: boolean): RwPermit[T] {
+        let mut state = this.state.deref().unwrap();
+        let mut token = state.free;
+        if token.isNull() {
+            token = copy(this.ctx, RwTicket {});
+        }
+        let mut ticket = token.deref().unwrap();
+        state.free = ticket.next;
+        ticket.generation += 1;
+        token.set(ticket);
+        if write {
+            state.writing = true;
+        } else {
+            state.readers += 1;
+        }
+        this.state.set(state);
+        return RwPermit[T] {
+            state: this.state,
+            changed: this.changed,
+            token: token,
+            generation: ticket.generation
+        };
+    }
+
+    /// Hold the FIFO turn across the wait. Cancellation hands the turn to
+    /// the next task. Observe the notification generation before the predicate.
+    exclusive fn waitFor(this, write: boolean): RwPermit[T] {
+        this.admission.enter();
+        defer this.admission.leave();
         let mut ticket = this.changed.generation();
-        while !this.tryRead() {
+        while !this.available(write) {
             this.changed.wait(ticket);
             ticket = this.changed.generation();
         }
+        return this.reserve(write);
     }
 
-    /// Wake writers when the last shared callback finishes.
-    exclusive fn releaseRead(this) {
+    /// Wait for shared access. Release the guard before requesting a write.
+    public fn read(this): RwLockReadGuard[T] {
+        return RwLockReadGuard[T]::create(this.waitFor(false));
+    }
+
+    /// Try shared access without parking or passing a queued writer.
+    public fn tryRead(this): Option[RwLockReadGuard[T]] {
+        if !MutexGate::available(this.admission) || !this.available(false) {
+            return None;
+        }
+        return Some(RwLockReadGuard[T]::create(this.reserve(false)));
+    }
+
+    /// Wait for exclusive access, retaining priority over later arrivals.
+    public fn write(this): RwLockWriteGuard[T] {
+        return RwLockWriteGuard[T]::create(this.waitFor(true));
+    }
+
+    /// Try exclusive access without waiting for any reader, writer or queued task.
+    public fn tryWrite(this): Option[RwLockWriteGuard[T]] {
+        if !MutexGate::available(this.admission) || !this.available(true) {
+            return None;
+        }
+        return Some(RwLockWriteGuard[T]::create(this.reserve(true)));
+    }
+
+    /// Borrow shared access across the callback, including any awaits.
+    public fn withRead[type U](this, work: fn(RwLockReadGuard[T]) => U): U {
+        let guard = this.read();
+        return work(guard);
+    }
+
+    /// Run a procedure under a scoped read guard.
+    public fn withRead(this, work: fn(RwLockReadGuard[T])) {
+        let guard = this.read();
+        work(guard);
+    }
+
+    /// Borrow exclusive access until the callback returns, fails or is cancelled.
+    public fn withWrite[type U](this, work: fn(RwLockWriteGuard[T]) => U): U {
+        let guard = this.write();
+        return work(guard);
+    }
+
+    /// Run a procedure under a scoped write guard.
+    public fn withWrite(this, work: fn(RwLockWriteGuard[T])) {
+        let guard = this.write();
+        work(guard);
+    }
+}
+
+/// Internal capability shared by the two public guard types. The slot cannot
+/// switch between shared and exclusive modes while a valid token exists.
+internal class RwPermit[type T] {
+    /// Protected data and counters of the originating lock.
+    public state: Ref[RwLockState[T]];
+    /// Notify the waiting task when the lock becomes idle.
+    public changed: Condition;
+    /// Shared token invalidated by the first release.
+    public token: Ref[RwTicket];
+    /// Expected generation of this specific acquisition.
+    public generation: int;
+
+    /// A released permit cannot read or overwrite a later owner's data.
+    public fn checked(this): RwLockState[T] {
+        if this.token.deref().unwrap().generation != this.generation {
+            panic("Inactive read-write guard");
+        }
+        return this.state.deref().unwrap();
+    }
+
+    /// Retire this token once. Wake the head of the queue when the last
+    /// reader or the exclusive writer leaves.
+    public fn release(this) {
+        if this.token.isNull() {
+            return;
+        }
+        let mut ticket = this.token.deref().unwrap();
+        if ticket.generation != this.generation {
+            return;
+        }
         let mut state = this.state.deref().unwrap();
-        state.readers -= 1;
+        ticket.generation += 1;
+        ticket.next = state.free;
+        this.token.set(ticket);
+        state.free = this.token;
+        if state.writing {
+            state.writing = false;
+        } else {
+            state.readers -= 1;
+        }
         this.state.set(state);
         if state.readers == 0 {
             this.changed.notifyAll();
         }
     }
+}
 
-    /// Reserve an exclusive slot if every previous callback has finished.
-    exclusive fn tryWrite(this): boolean {
-        let mut state = this.state.deref().unwrap();
-        if state.writing || state.readers != 0 {
-            return false;
-        }
-        state.writing = true;
-        this.state.set(state);
-        return true;
+/// A shared borrow. A read guard exposes no setter. References inside
+/// a copied value retain their usual aliasing semantics.
+final class RwLockReadGuard[type T] {
+    exclusive permit: RwPermit[T];
+
+    /// Wrap a shared permit issued by RwLock.
+    internal fn create(permit: RwPermit[T]): Self {
+        return Self { permit: permit };
     }
 
-    /// Wait at the head of the queue until all active readers leave.
-    exclusive fn acquireWrite(this) {
-        RwLock::enter(this.admission);
-        defer RwLock::leave(this.admission);
-        let mut ticket = this.changed.generation();
-        while !this.tryWrite() {
-            this.changed.wait(ticket);
-            ticket = this.changed.generation();
-        }
+    /// Read a shallow copy without releasing the guard.
+    public fn get(this): T {
+        return this.permit.checked().value;
     }
 
-    /// Release the exclusive slot and wake all contenders.
-    exclusive fn releaseWrite(this) {
-        let mut state = this.state.deref().unwrap();
-        state.writing = false;
-        this.state.set(state);
-        this.changed.notifyAll();
+    /// Give up the reader slot before leaving scope.
+    public fn release(this) {
+        this.permit.release();
+    }
+}
+
+impl Droppable for RwLockReadGuard {
+    /// Retire the reader on every lexical exit.
+    internal fn drop(this) {
+        this.release();
+    }
+}
+
+/// An exclusive borrow with permission to replace the protected value.
+final class RwLockWriteGuard[type T] {
+    exclusive permit: RwPermit[T];
+
+    /// Wrap an exclusive permit issued by RwLock.
+    internal fn create(permit: RwPermit[T]): Self {
+        return Self { permit: permit };
     }
 
-    /// Run work with shared access. Release on return, error or cancellation.
-    public fn withRead[type T](this, work: fn() => T): T {
-        this.acquireRead();
-        defer this.releaseRead();
-        return work();
+    /// Read the current value without releasing exclusive access.
+    public fn get(this): T {
+        return this.permit.checked().value;
     }
 
-    /// Run a shared callback with no result, retaining access across awaits.
-    public fn withRead(this, work: fn()) {
-        this.acquireRead();
-        defer this.releaseRead();
-        work();
+    /// Replace the protected value immediately, retaining exclusive access.
+    public fn set(this, value: T) {
+        let mut state = this.permit.checked();
+        state.value = value;
+        this.permit.state.set(state);
     }
 
-    /// Run work exclusively. Release on return, error or cancellation.
-    public fn withWrite[type T](this, work: fn() => T): T {
-        this.acquireWrite();
-        defer this.releaseWrite();
-        return work();
+    /// Allow queued readers or writers to proceed before leaving scope.
+    public fn release(this) {
+        this.permit.release();
     }
+}
 
-    /// Run an exclusive callback with no result, retaining access across awaits.
-    public fn withWrite(this, work: fn()) {
-        this.acquireWrite();
-        defer this.releaseWrite();
-        work();
+impl Droppable for RwLockWriteGuard {
+    /// Release the writer on every lexical exit.
+    internal fn drop(this) {
+        this.release();
     }
 }
 

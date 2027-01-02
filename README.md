@@ -992,7 +992,48 @@ fn main() {
 
 The second send waits until the first message leaves the single slot. Closing the channel wakes waiting tasks and leaves queued messages available. After the last message, `receive()` returns `None`. `trySend` and `tryReceive` return immediately if the operation cannot proceed.
 
-`Mutex::new(ctx)` provides `withLock` for exclusive access to shared state. Import `std:async/sync` for `RwLock`, which admits several `withRead` callbacks together or one `withWrite` callback alone. These callbacks keep their access across `await` and release it on return, failure or cancellation.
+### Protecting data with a lock
+
+`Mutex[T]` stores one value and gives one task at a time an exclusive guard. Import `std:async/sync` for `RwLock[T]`, which allows multiple readers or one writer. Copies of either lock share the same protected value. Use them within a single event loop.
+
+```landmark
+import "std:async/sync";
+
+fn main() {
+    let counter = Mutex[int]::new(__local, 0);
+    counter.withLock(fn(guard) {
+        guard.set(guard.get() + 1);
+    });
+
+    let label = RwLock[string]::new(__local, "pending");
+    let writer = label.write();
+    writer.set("ready");
+    writer.release();
+
+    let name = label.withRead(fn(reader) => reader.get());
+    let current = match counter.tryAcquire() {
+        Some(guard) => guard.get(),
+        None => -1,
+    };
+    Console::printLine("{0} {1}".format(__local, [name, current]));
+}
+```
+
+This prints `ready 1`. Each constructor takes a lifetime and an initial value. Use `Unit::default()` as the initial value for a `Mutex[Unit]` when only the order of operations matters.
+
+| Access | Wait for a guard | Try immediately | Guard operations |
+| --- | --- | --- | --- |
+| Exclusive mutex | `acquire()` | `tryAcquire()` | `get()`, `set(value)`, `release()` |
+| Shared read | `read()` | `tryRead()` | `get()`, `release()` |
+| Exclusive write | `write()` | `tryWrite()` | `get()`, `set(value)`, `release()` |
+
+Each try method returns `Some(guard)` on success or `None` if it would have to wait. A queued writer takes priority over later readers. Binding a successful option keeps the guard until the binding leaves scope or you release it. A temporary such as `lock.tryRead().isSome()` releases its guard after the check.
+
+The callbacks passed to `withLock`, `withRead` and `withWrite` borrow a guard. Keep it in the callback and on its acquiring task. A named guard stays active across `await` and releases automatically on scope exit, including errors and cancellation. Use `release()` to end access early. Release a read guard before requesting a write. Reacquiring the same lock while holding it can trap or deadlock.
+
+Use a copyable payload. `get()` returns a shallow copy. To update a record, edit a mutable local copy and write it back with `set`. Any references inside the record still alias their original targets. Updates are immediate and survive subsequent errors.
+
+### Semaphores, barriers and task groups
 
 The same `std:async/sync` module provides `Semaphore::new(ctx, permits)` and `Barrier::new(ctx, participants)`. Use `withPermit` to limit the number of tasks using a resource at once. At a barrier, each call to `wait()` suspends until the round fills. The final arrival receives `true` and the others receive `false`. Cancelling a waiting task withdraws its arrival.
 

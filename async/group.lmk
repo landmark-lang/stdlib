@@ -1,3 +1,7 @@
+import "std:lmk/base";
+import "std:lmk/core";
+import "std:lmk/result";
+import "std:lmk/memory";
 import "std:lmk/context";
 import "std:async/task";
 import "std:lmk/array";
@@ -67,35 +71,133 @@ final class TaskGroup[type T] {
 #native("lm_monotonic_ms")
 fn monotonicMilliseconds(): int;
 
-/// A FIFO mutex for tasks on the current event loop. withLock keeps
-/// ownership across awaits and releases on return, failure or cancellation.
-final class Mutex {
-    /// Create an unlocked mutex owned by the current event loop.
+/// FIFO admission for operations that only need a queue, such as channel sends.
+/// Only the standard library can touch this loop-owned native handle.
+__library__ final class MutexGate {
+    /// Allocate an empty queue.
     #native("lm_mutex_new")
-    public fn new(ctx: Context): Mutex;
+    public fn new(ctx: Context): Self;
 
-    /// Wait in arrival order until the caller owns the mutex.
+    /// Suspend until this task owns the next turn.
     #native("lm_mutex_acquire")
-    exclusive fn acquire(this);
+    public fn enter(this);
 
-    /// Relinquish ownership and allow the next waiting task to proceed.
+    /// Hand the turn directly to the oldest live waiter.
     #native("lm_mutex_release")
-    exclusive fn release(this);
+    public fn leave(this);
 
-    /// Run `work` while holding the mutex and return its result. The lock survives suspension and
-    /// is released on every exit.
-    public fn withLock[type T](this, work: fn() => T): T {
-        this.acquire();
-        defer this.release();
-        return work();
+    /// True if free or already reserved by this task. Channels need both cases.
+    #native("lm_may_enter")
+    public fn available(gate: MutexGate): boolean;
+}
+
+/// Even generations are idle. Odd generations identify one live guard, so
+/// releasing an old alias cannot release a later acquisition.
+internal class MutexState[type T] {
+    /// Even when idle and odd while a task owns the gate.
+    public generation: int;
+    /// Protected payload shared by every copy of the mutex.
+    public value: T;
+}
+
+/// Exclusive access to a copyable value on one event loop. Copies of the
+/// mutex share the same value and FIFO queue. Acquisition is non-recursive.
+final class Mutex[type T] {
+    exclusive gate: MutexGate;
+    exclusive state: Ref[MutexState[T]];
+
+    /// Store the initial value and the queue in ctx.
+    public fn new(ctx: Context, value: T): Self {
+        return Self {
+            gate: MutexGate::new(ctx),
+            state: copy(ctx, MutexState[T] { value: value })
+        };
     }
 
-    /// Run a callback with no result while holding the mutex. Release the lock even on error or
-    /// cancellation.
-    public fn withLock(this, work: fn()) {
-        this.acquire();
-        defer this.release();
-        work();
+    /// Hold the mutex until the returned guard is released or leaves scope.
+    public fn acquire(this): MutexGuard[T] {
+        this.gate.enter();
+        let mut state = this.state.deref().unwrap();
+        state.generation += 1;
+        this.state.set(state);
+        return MutexGuard[T]::create(this.gate, this.state, state.generation);
+    }
+
+    /// Never park or jump the queue. Recursive attempts also return None.
+    public fn tryAcquire(this): Option[MutexGuard[T]] {
+        if !MutexGate::available(this.gate) || (this.state.deref().unwrap().generation & 1) != 0 {
+            return None;
+        }
+        return Some(this.acquire());
+    }
+
+    /// Borrow a guard for work, including across awaits. The local owner
+    /// releases it on return, failure or cancellation.
+    public fn withLock[type U](this, work: fn(MutexGuard[T]) => U): U {
+        let guard = this.acquire();
+        return work(guard);
+    }
+
+    /// Run a procedure under the same scoped ownership rules.
+    public fn withLock(this, work: fn(MutexGuard[T])) {
+        let guard = this.acquire();
+        work(guard);
+    }
+}
+
+/// A scoped exclusive borrow. Keep the guard in its acquiring task.
+/// The protected storage is private. Values read through get are shallow copies.
+final class MutexGuard[type T] {
+    exclusive gate: MutexGate;
+    exclusive state: Ref[MutexState[T]];
+    exclusive generation: int;
+
+    /// Bind this guard to one acquisition of the queue.
+    internal fn create(gate: MutexGate, state: Ref[MutexState[T]], generation: int): Self {
+        return Self { gate: gate, state: state, generation: generation };
+    }
+
+    /// Check the acquisition before reading or replacing the protected value.
+    exclusive fn checked(this): MutexState[T] {
+        let state = this.state.deref().unwrap();
+        if state.generation != this.generation || !MutexGate::available(this.gate) {
+            panic("Inactive mutex guard");
+        }
+        return state;
+    }
+
+    /// Read the current value while holding the mutex.
+    public fn get(this): T {
+        return this.checked().value;
+    }
+
+    /// Replace the value immediately. Changes persist if later work fails.
+    public fn set(this, value: T) {
+        let mut state = this.checked();
+        state.value = value;
+        this.state.set(state);
+    }
+
+    /// Release early. Cleanup of an already released guard is harmless.
+    public fn release(this) {
+        if this.state.isNull() {
+            return;
+        }
+        let mut state = this.state.deref().unwrap();
+        if state.generation == this.generation {
+            // The gate verifies task ownership before handing off. The next
+            // task cannot run until we suspend, so retire the generation here.
+            this.gate.leave();
+            state.generation += 1;
+            this.state.set(state);
+        }
+    }
+}
+
+impl Droppable for MutexGuard {
+    /// Return the permit on every lexical exit.
+    internal fn drop(this) {
+        this.release();
     }
 }
 

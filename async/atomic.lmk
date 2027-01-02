@@ -102,14 +102,14 @@ final class AtomicBool {
 final class OnceCell[type T != ReferenceType] {
     exclusive slot: Ref[T];
     exclusive ready: Ref[int];
-    exclusive gate: Mutex;
+    exclusive gate: MutexGate;
 
     /// Allocate an empty cell in ctx. No initializer runs during construction.
     public fn new(ctx: Context): Self {
         return Self {
             slot: new[T](ctx),
             ready: copy(ctx, 0),
-            gate: Mutex::new(ctx)
+            gate: MutexGate::new(ctx)
         };
     }
 
@@ -168,14 +168,13 @@ final class OnceCell[type T != ReferenceType] {
         if this.isInitialized() {
             return false;
         }
-        let cell = this;
-        return this.gate.withLock(fn(): boolean {
-            if cell.isInitialized() {
-                return false;
-            }
-            cell.publish(value);
-            return true;
-        });
+        this.gate.enter();
+        defer this.gate.leave();
+        if this.isInitialized() {
+            return false;
+        }
+        this.publish(value);
+        return true;
     }
 
     /// Initialize at most once successfully. Concurrent callers park at the gate.
@@ -185,12 +184,11 @@ final class OnceCell[type T != ReferenceType] {
         if this.isInitialized() {
             return this.slot.deref().unwrap();
         }
-        let cell = this;
-        return this.gate.withLock(fn(): T {
-            if !cell.isInitialized() {
-                cell.publish(initialize());
-            }
-            return cell.slot.deref().unwrap();
-        });
+        this.gate.enter();
+        defer this.gate.leave();
+        if !this.isInitialized() {
+            this.publish(initialize());
+        }
+        return this.slot.deref().unwrap();
     }
 }

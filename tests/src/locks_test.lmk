@@ -1,0 +1,134 @@
+import "std:async/group";
+import "std:async/sync";
+import "std:async/task";
+import "std:test";
+
+/// Named options own their permit until they leave scope, even without unwrap.
+fn keepOption(lock: Mutex[int]) {
+    let acquired = lock.tryAcquire();
+    expect(acquired.isSome() && lock.tryAcquire().isNone(), "named option holds the lock");
+}
+
+/// A parameter borrows the current acquisition for this call.
+fn inspectGuard(guard: MutexGuard[int]): int {
+    return guard.get();
+}
+
+/// Inspecting a temporary or matching it must retire its active guard.
+#test
+fn scopedMutex() {
+    let lock = Mutex[int]::new(__local, 1);
+    let alias = lock;
+    keepOption(lock);
+    expect(lock.tryAcquire().isSome(), "scope released named option");
+    let first = match alias.tryAcquire() {
+        Some(guard) => guard.get(),
+        None => 0,
+    };
+    expect(first == 1, "temporary option released");
+    let owner = lock.tryAcquire().unwrap();
+    owner.set(2);
+    expect(alias.tryAcquire().isNone(), "recursive try rejected");
+    owner.release();
+    let next = alias.acquire();
+    owner.release();
+    expect(
+        next.get() == 2 && lock.tryAcquire().isNone(),
+        "old owner cannot unlock new owner"
+    );
+    next.release();
+    lock.acquire().set(4);
+    expect(alias.acquire().get() == 4, "temporary guard cleanup");
+    expect(inspectGuard(lock.acquire()) == 4, "argument borrow");
+    let inspect = fn(guard: MutexGuard[int]) => guard.get();
+    expect(
+        inspect(lock.acquire()) == 4 && lock.tryAcquire().isSome(),
+        "callback borrow"
+    );
+}
+
+/// Multiple readers may coexist. Only the last one admits the writer.
+#test
+fn readerOwnership() {
+    let lock = RwLock[string]::new(__local, "before");
+    let first = lock.read();
+    let second = lock.tryRead().unwrap();
+    expect(first.get() == "before" && lock.tryWrite().isNone(), "multiple readers");
+    second.release();
+    expect(lock.tryWrite().isNone(), "reader remains");
+    first.release();
+    let writer = lock.tryWrite().unwrap();
+    first.release();
+    expect(lock.tryRead().isNone() && lock.tryWrite().isNone(), "exclusive access");
+    writer.set("after");
+    writer.release();
+    expect(lock.tryRead().unwrap().get() == "after", "visible update");
+    expect(lock.tryWrite().isSome() && lock.tryRead().isSome(), "temporary cleanup");
+}
+
+/// Guards keep the value protected across suspension and release on error.
+#test
+fn scopedCallbacks() {
+    let counter = Mutex[int]::new(__local, 0);
+    let result = try(counter.withLock(fn(guard): int {
+        guard.set(5);
+        yieldNow();
+        raise(Error::new("failed", "ELOCK"));
+    }));
+    expect(result.isErr() && result.unwrapErr().code() == "ELOCK", "original error");
+    counter.withLock(fn(guard) {
+        guard.set(guard.get() + 1);
+    });
+    expect(counter.withLock(fn(guard) => guard.get()) == 6, "reused after error");
+    let lock = RwLock[int]::new(__local, 2);
+    lock.withWrite(fn(guard) {
+        guard.set(guard.get() + 1);
+    });
+    expect(lock.withRead(fn(guard) => guard.get()) == 3, "generic callbacks");
+}
+
+/// A waiting writer takes priority over newly arriving readers. Cancellation
+/// removes that reservation without disturbing the currently active reader.
+#test
+fn queuedWriter() {
+    let lock = RwLock[int]::new(__local, 4);
+    let active = lock.read();
+    let queued = spawn(__local, fn() {
+        let writer = lock.write();
+        writer.set(99);
+    });
+    yieldNow();
+    expect(lock.tryRead().isNone() && !queued.isCompleted(), "writer priority");
+    queued.cancel();
+    await queued.outcome(__local);
+    expect(lock.tryRead().isSome() && active.get() == 4, "queue restored");
+    active.release();
+    expect(lock.tryWrite().isSome(), "no abandoned reader");
+}
+
+/// Cancellation drops an owner suspended inside its critical section.
+#test
+fn cancelledOwner() {
+    let mutex = Mutex[int]::new(__local, 1);
+    let rw = RwLock[int]::new(__local, 2);
+    let started = TaskCompleter[Unit]::new(__local);
+    let pending = TaskCompleter[int]::new(__local);
+    let task = spawn(
+        __local,
+        fn() {
+            let hold = mutex.acquire();
+            let writer = rw.write();
+            writer.set(3);
+            started.complete();
+            await pending.task();
+        }
+    );
+    await started.task();
+    expect(mutex.tryAcquire().isNone() && rw.tryRead().isNone(), "suspended owners");
+    task.cancel();
+    await task.outcome(__local);
+    expect(
+        mutex.tryAcquire().isSome() && rw.tryRead().unwrap().get() == 3,
+        "cleanup"
+    );
+}
