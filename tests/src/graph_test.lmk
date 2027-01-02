@@ -1,0 +1,59 @@
+import "std:collection/graph";
+import "std:test";
+
+/// Replacing a longer direct route must update the predecessor and the cost.
+#test
+fn weightedRoute() {
+    let mut graph = Graph[string]::new(__local);
+    graph.addEdge("Hill", "Central", 15.0);
+    graph.addEdge("Hill", "Market", 4.0);
+    graph.addEdge("Market", "Central", 6.0);
+    let result = graph.shortestPath("Hill", "Central").unwrap();
+    let path = result.path();
+    expect(result.totalCost() == 10.0, "minimum total weight");
+    expect(path.size() == 3, "both endpoints and one stop");
+    expect(path[0] == "Hill" && path[1] == "Market" && path[2] == "Central", "travel order");
+    expect(graph.shortestPath("Central", "Hill").isNone(), "directed edges");
+}
+
+/// A zero-length path is distinct from an unreachable or missing endpoint.
+#test
+fn pathEndpoints() {
+    let mut graph = Graph[int]::new(__local, false);
+    graph.addEdge(0, 1, 0.0);
+    graph.addVertex(2);
+    let same = graph.shortestPath(0, 0).unwrap();
+    let path = same.path();
+    expect(path.size() == 1 && path[0] == 0 && same.totalCost() == 0.0, "same endpoint");
+    expect(
+        graph.shortestPath(1, 0).unwrap().totalCost() == 0.0,
+        "zero-weight reverse edge"
+    );
+    expect(graph.shortestPath(0, 2).isNone(), "isolated vertex");
+    expect(
+        try(graph.shortestPath(0, 3)).unwrapErr().code() == "GRAPH",
+        "missing goal"
+    );
+    expect(
+        try(graph.shortestPath(3, 0)).unwrapErr().code() == "GRAPH",
+        "missing start"
+    );
+}
+
+/// A negative edge beyond the first candidate goal can invalidate the result.
+#test
+fn reachableNegativeEdge() {
+    let mut graph = Graph[int]::new(__local);
+    graph.addEdge(0, 1, 2.0);
+    graph.addEdge(2, 1, -5.0);
+    expect(
+        graph.shortestPath(0, 1).unwrap().totalCost() == 2.0,
+        "disconnected negative edge"
+    );
+    graph.addEdge(0, 2, 3.0);
+    let result = try(graph.shortestPath(0, 1));
+    expect(
+        result.isErr() && result.unwrapErr().code() == "GRAPH",
+        "reachable negative edge"
+    );
+}

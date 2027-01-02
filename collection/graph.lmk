@@ -389,74 +389,61 @@ class Graph[type T == HashKey] {
             raise(GraphException::new("Both start and goal vertices must exist"));
         }
 
-        let mut vertices: List[T];
-        let mut keys = this.adj.keys(__object);
-        let mut item = keys.next();
-        while item.isSome() {
-            vertices.add(item.unwrap());
-            item = keys.next();
-        }
-
-        let mut distances = HashMap[T, float64]::new(__object);
-        let mut previous = HashMap[T, T]::new(__object);
-        let mut unvisited = HashSet[T]::new(__object);
-        let mut reached = HashSet[T]::new(__object);
-        let mut i = 0;
-        while i < vertices.size() {
-            let vertex = vertices[i].unwrap();
-            distances.insert(vertex, float64::max());
-            unvisited.insert(vertex);
-            i += 1;
-        }
+        // The frontier holds each discovered, unsettled vertex once. An
+        // absent distance means undiscovered, so even float64::max() is a
+        // valid path cost. All search tables are local to this query.
+        let mut frontier: List[T];
+        let mut distances = HashMap[T, float64]::new(__local);
+        let mut previous = HashMap[T, T]::new(__local);
+        frontier.add(start);
         distances.insert(start, 0.0);
-        reached.insert(start);
 
-        while unvisited.size() > 0 {
-            let mut best: Option[T] = None;
-            let mut bestDistance = float64::max();
-            i = 0;
-            while i < vertices.size() {
-                let vertex = vertices[i].unwrap();
-                if unvisited.contains(vertex) && reached.contains(vertex) {
-                    let distance = distances.tryGet(vertex).unwrap();
-                    if best.isNone() || distance < bestDistance {
-                        best = Some(vertex);
-                        bestDistance = distance;
-                    }
+        // Continue past the goal to reject reachable negative edges that
+        // could invalidate a route already selected by Dijkstra's algorithm.
+        while !frontier.isEmpty() {
+            let mut best = 0;
+            let mut bestDistance = distances.get(frontier[0]);
+            let mut i = 1;
+            while i < frontier.size() {
+                let distance = distances.get(frontier[i]);
+                if distance < bestDistance {
+                    best = i;
+                    bestDistance = distance;
                 }
                 i += 1;
             }
-            if best.isNone() {
-                break;
-            }
-            let current = best.unwrap();
-            unvisited.remove(current);
-            if current.keyEquals(goal) {
-                break;
+            let current = frontier[best];
+            let last = frontier.pop().unwrap();
+            if best < frontier.size() {
+                frontier.set(best, last);
             }
 
-            let neighbors = this.adj.tryGet(current).unwrap();
-            let mut targets = neighbors.keys(__object);
+            let neighbors = this.adj.get(current);
+            let mut targets = neighbors.keys(__local);
             let mut targetItem = targets.next();
             while targetItem.isSome() {
                 let target = targetItem.unwrap();
-                let weight = neighbors.tryGet(target).unwrap();
+                let weight = neighbors.get(target);
                 if weight < 0.0 {
                     raise(GraphException::new("Dijkstra's algorithm does not support negative edge weights"));
                 }
-                if unvisited.contains(target) {
-                    let nextDistance = bestDistance + weight;
-                    if isFinite(nextDistance) && (!reached.contains(target) || nextDistance < distances.tryGet(target).unwrap()) {
-                        distances.insert(target, nextDistance);
-                        reached.insert(target);
-                        previous.insert(target, current);
+                let nextDistance = bestDistance + weight;
+                let known = distances.tryGet(target);
+                // With nonnegative weights a settled distance cannot improve.
+                // Strict improvement also prevents zero-cost predecessor cycles.
+                if isFinite(nextDistance) && (known.isNone() || nextDistance < known.unwrap()) {
+                    if known.isNone() {
+                        frontier.add(target);
                     }
+                    distances.insert(target, nextDistance);
+                    previous.insert(target, current);
                 }
                 targetItem = targets.next();
             }
         }
 
-        if !reached.contains(goal) {
+        let cost = distances.tryGet(goal);
+        if cost.isNone() {
             return None;
         }
         let mut reversed: List[T];
@@ -471,12 +458,12 @@ class Graph[type T == HashKey] {
             reversed.add(current);
         }
         let mut path: List[T];
-        i = reversed.size();
+        let mut i = reversed.size();
         while i > 0 {
             i -= 1;
-            path.add(reversed[i].unwrap());
+            path.add(reversed[i]);
         }
-        return Some(PathResult[T]::new(path, distances.tryGet(goal).unwrap()));
+        return Some(PathResult[T]::new(path, cost.unwrap()));
     }
 
     /// Return a topological order, raising GraphException if the graph is undirected or cyclic.
