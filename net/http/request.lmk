@@ -1,5 +1,6 @@
 import "std:io/io";
 import "std:lmk/core";
+import "std:lmk/memory";
 import "std:lmk/context";
 import "std:lmk/array";
 import "std:lmk/string";
@@ -9,80 +10,216 @@ import "std:async/task";
 import "std:net/http/fields";
 import "std:parse/json";
 
-/// One complete request independent of the transport buffer. Both protocol
-/// handlers give the application the same byte-preserving message view.
-final class HttpRequest {
-    exclusive message: any;
+/// Each collection has its own namespace, case rules and publication slot.
+internal enum HttpFieldSource {
+    Headers,
+    Trailers,
+    Query,
+    Form,
+}
 
-    /// Wrap a message allocated by a protocol decoder in its request arena.
-    __library__ public fn decoded(message: any): Self {
-        return Self { message: message };
+/// One cache per decoded request. All request copies share this cell. An
+/// empty reference means "not computed", distinct from a valid empty map.
+/// Raw arrays are ordered name/value pairs owned by the decoder's arena.
+internal class HttpCache {
+    public arena: Context;
+    public initial: Array[string];
+    public trailing: Array[string];
+    /// Each slot is populated independently on the first successful read.
+    public headers: Ref[HttpFields];
+    public trailers: Ref[HttpFields];
+    public query: Ref[HttpFields];
+    public form: Ref[HttpFields];
+    /// A validated path always has at least one byte. Empty means unsplit.
+    public path: string;
+    /// Wire bytes after the first question mark. Borrowed until decoding.
+    public rawQuery: string;
+
+    /// Select the shared immutable map for this part of the request.
+    public fn slot(this, source: HttpFieldSource): Ref[HttpFields] {
+        return match source {
+            Headers => this.headers,
+            Trailers => this.trailers,
+            Query => this.query,
+            Form => this.form,
+        };
+    }
+}
+
+/// The protocol-specific decoder hands off descriptors once. Copies of this
+/// value borrow the same bytes and cache. No callback retains a parser handle.
+final class HttpRequest {
+    exclusive method: string;
+    exclusive rawTarget: string;
+    exclusive content: string;
+    exclusive protocol: int;
+    exclusive persistent: boolean;
+    /// Origin-form targets without a query already are their own cached path.
+    exclusive plainPath: boolean;
+    exclusive cache: Ref[HttpCache];
+
+    /// Snapshot a finished message while its HTTP/1 exchange or HTTP/2
+    /// stream is alive. The context owns the cache across all callbacks.
+    __library__ public fn decoded(ctx: Context, message: any): Self {
+        unsafe {
+            // Reuse the decoder's bounded delimiter search. The returned
+            // suffix borrows the target and contains no decoded parameters.
+            let target = httpTarget(message);
+            let query = httpComponent(ctx, message, true);
+            let first = target.byteAt(0);
+            // '/' and '*' are origin and asterisk forms. A trailing '?'
+            // separates an empty query and must disappear from the path.
+            let origin = first == 47 || first == 42;
+            let plain = origin && query.byteLength() == 0 && target.byteAt(target.byteLength() - 1) != 63;
+            let state = HttpCache {
+                rawQuery: query,
+                arena: ctx,
+                initial: httpFields(message, false),
+                trailing: httpFields(message, true)
+            };
+            return Self {
+                method: httpMethod(message),
+                rawTarget: target,
+                plainPath: plain,
+                content: httpBody(message),
+                protocol: httpVersion(message),
+                persistent: httpKeep(message),
+                cache: copy(ctx, state)
+            };
+        }
     }
 
     /// Return the method exactly as received, including extension methods.
     public fn verb(this): string {
-        unsafe {
-            return httpMethod(this.message);
-        }
+        return this.method;
     }
 
     /// Return the original target with its query string.
     public fn target(this): string {
-        unsafe {
-            return httpTarget(this.message);
-        }
+        return this.rawTarget;
     }
 
     /// Return HTTP/1.0, HTTP/1.1 or HTTP/2.
     public fn version(this): string {
-        unsafe {
-            let n = httpVersion(this.message);
-            if n == 20 {
-                return "HTTP/2";
-            }
-            if n == 10 {
-                return "HTTP/1.0";
-            }
-            return "HTTP/1.1";
+        if this.protocol == 20 {
+            return "HTTP/2";
         }
+        if this.protocol == 10 {
+            return "HTTP/1.0";
+        }
+        return "HTTP/1.1";
     }
 
-    /// Read the path without decoding escaped slashes or normalizing dots.
-    /// An absolute target without a path routes to the root.
+    /// Split only at literal delimiters. The decoder already validated the
+    /// scheme and authority of absolute targets. Byte offsets preserve UTF-8
+    /// paths, escaped slashes and arbitrary query bytes without normalization.
     public fn path(this, ctx: Context): string {
-        unsafe {
-            return httpComponent(ctx, this.message, false);
+        if this.plainPath {
+            return this.rawTarget;
         }
+        // Match locally so a hot path lookup borrows only the returned
+        // string and does not transfer every cached field across a frame.
+        let state = match this.cache.deref() {
+            Some(cache) => cache,
+            None => panic("Unassigned HTTP request"),
+        };
+        if state.path.byteLength() != 0 {
+            return state.path;
+        }
+        let target = this.rawTarget;
+        let end = target.byteLength();
+        let mut start = 0;
+        if end > 0 && target.byteAt(0) != 47 && target.byteAt(0) != 42 {
+            // Skip "http://" or "https://" and stop at slash or question mark.
+            start = 7;
+            if target.byteAt(4) != 58 {
+                start = 8;
+            }
+            while start < end && target.byteAt(start) != 47 && target.byteAt(start) != 63 {
+                start += 1;
+            }
+        }
+        // A present query can be empty. Subtract byte counts to preserve
+        // encoded separators and avoid a second scan of a multibyte path.
+        let mut split = end;
+        if state.rawQuery.byteLength() != 0 || target.byteAt(end - 1) == 63 {
+            split = end - state.rawQuery.byteLength() - 1;
+        }
+        let mut path = target;
+        if start == split {
+            path = "/";
+        } else if start != 0 || split != end {
+            path = target.copyBytes(state.arena, start, split);
+        }
+        // A loop above can yield. Merge only the new fields into the latest
+        // snapshot so a concurrent lookup cannot lose a published index.
+        let mut latest = match this.cache.deref() {
+            Some(cache) => cache,
+            None => panic("Unassigned HTTP request"),
+        };
+        if latest.path.byteLength() != 0 {
+            return latest.path;
+        }
+        latest.path = path;
+        this.cache.set(latest);
+        return path;
     }
 
-    /// Decode query parameters using form conventions. Keys are case-sensitive.
+    /// Build only the selected map. Decoding may raise or a loop may
+    /// suspend. Re-read the cell before publishing and retain the first
+    /// successful result, including empty maps, across all request aliases.
+    exclusive fn indexed(this, ctx: Context, source: HttpFieldSource): HttpFields {
+        let state = match this.cache.deref() {
+            Some(cache) => cache,
+            None => panic("Unassigned HTTP request"),
+        };
+        let existing = state.slot(source);
+        if !existing.isNull() {
+            return existing.deref().unwrap();
+        }
+        let fields = match source {
+            Headers => HttpFields::from(state.arena, state.initial, true),
+            Trailers => HttpFields::from(state.arena, state.trailing, true),
+            Form => HttpFields::decode(state.arena, this.content),
+            Query => HttpFields::decode(state.arena, state.rawQuery),
+        };
+        let mut latest = match this.cache.deref() {
+            Some(cache) => cache,
+            None => panic("Unassigned HTTP request"),
+        };
+        let published = latest.slot(source);
+        if !published.isNull() {
+            return published.deref().unwrap();
+        }
+        let value = copy(state.arena, fields);
+        match source {
+            Headers => latest.headers = value,
+            Trailers => latest.trailers = value,
+            Form => latest.form = value,
+            Query => latest.query = value,
+        };
+        this.cache.set(latest);
+        return fields;
+    }
+
+    /// Decode query parameters lazily. Failed decoding never publishes a map.
     public fn query(this, ctx: Context): HttpFields {
-        unsafe {
-            return HttpFields::decode(ctx, httpComponent(ctx, this.message, true));
-        }
+        return this.indexed(ctx, HttpFieldSource::Query);
     }
 
-    /// Build a case-insensitive header map. Save it for repeated lookups.
-    /// HTTP/2 exposes the authority as Host and omits pseudo-fields.
+    /// Index repeated headers lazily. HTTP/2 exposes authority as Host.
     public fn headers(this, ctx: Context): HttpFields {
-        unsafe {
-            return HttpFields::from(ctx, httpFields(this.message, false), true);
-        }
+        return this.indexed(ctx, HttpFieldSource::Headers);
     }
 
     /// Keep trailers separate so they can never override initial headers.
     public fn trailers(this, ctx: Context): HttpFields {
-        unsafe {
-            return HttpFields::from(ctx, httpFields(this.message, true), true);
-        }
+        return this.indexed(ctx, HttpFieldSource::Trailers);
     }
 
-    /// Return the exact body bytes after transfer framing. No character
-    /// conversion or content decompression is applied.
+    /// Borrow the exact body bytes after transfer framing.
     public fn body(this): string {
-        unsafe {
-            return httpBody(this.message);
-        }
+        return this.content;
     }
 
     /// Parse the body as JSON, returning a parse error for invalid input.
@@ -92,7 +229,7 @@ final class HttpRequest {
 
     /// Decode an application/x-www-form-urlencoded body after checking its media type in the handler.
     public fn form(this, ctx: Context): HttpFields {
-        return HttpFields::decode(ctx, this.body());
+        return this.indexed(ctx, HttpFieldSource::Form);
     }
 
     /// Read one standalone HTTP/1 request. The caller owns the socket.
@@ -107,9 +244,7 @@ final class HttpRequest {
 
     /// Only a fully consumed HTTP/1.1 request can allow another exchange.
     __library__ public fn canReuse(this): boolean {
-        unsafe {
-            return httpKeep(this.message);
-        }
+        return this.persistent;
     }
 }
 
@@ -179,7 +314,7 @@ __library__ final class HttpInput {
                         }
                     }
                 }
-                return Some(HttpRequest::decoded(message));
+                return Some(HttpRequest::decoded(__local, message));
             }
             let available = this.end - this.first;
             if available >= 8192 {
@@ -240,7 +375,7 @@ internal unsafe fn httpMethod(message: any): string;
 #native("lm_http_target")
 internal unsafe fn httpTarget(message: any): string;
 
-/// Separate the origin path or raw query using byte offsets.
+/// Borrow the raw query suffix during protocol handoff, without decoding.
 #native("lm_http_component")
 internal unsafe fn httpComponent(ctx: Context, message: any, query: boolean): string;
 

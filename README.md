@@ -1498,10 +1498,16 @@ Use one listener and router per worker loop. A handler closure can capture resou
 
 Try `curl http://127.0.0.1:8080/health` or `curl -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/jobs`. The example requires that exact media type. The router matches the case-sensitive method and exact path. Query strings do not affect routing. A missing route yields 404. A known path with an unsupported method yields 405 and an Allow field. GET supplies a default HEAD handler. OPTIONS on a known path lists its methods. Explicit HEAD and OPTIONS handlers take precedence.
 
+The server hands each handler a complete `HttpRequest`. Copies of a request share the same message bytes and read-only indexes. Calling `verb()`, `target()` or `body()` reads a stored string descriptor without copying the bytes or parsing the message again.
+
 - `request.verb()`, `request.target()` and `request.version()` expose the method, original target and protocol. `request.path(__local)` keeps escaped slashes intact. For an absolute HTTP URL, the URL authority supplies Host.
-- `request.headers(__local)` builds a case-insensitive map. Save the result for repeated lookups. Use `get(name)` for the first value, `all(__local, name)` for every occurrence in order and `forEach(visit)` to visit all pairs. A missing field returns `None`. An empty field returns `Some("")`. Trailers have a separate map at `request.trailers(__local)`.
+- `request.headers(__local)` builds a case-insensitive map on first access. Later calls reuse the index. Use `get(name)` for the first value, `all(__local, name)` for every occurrence in order and `forEach(visit)` to visit all pairs. A missing field returns `None`. An empty field returns `Some("")`. Trailers have a separate map at `request.trailers(__local)`.
 - `request.query(__local)` and `request.form(__local)` decode URL-encoded parameters with case-sensitive keys. A plus sign becomes a space. Percent escapes are decoded after splitting the pairs. Use `try(request.form(__local))` to handle malformed escapes or more than 1,024 components. Select this parser for `application/x-www-form-urlencoded`.
 - `request.body()` returns the complete body as a byte-preserving string, including embedded zeros. Use `byteLength()` for byte counts, `bytes(__local)` for a byte array and `isValidUtf8()` before treating arbitrary input as text. `request.json(__local)` returns a parse result. The server removes transfer framing and leaves content encodings intact.
+
+The router, middleware and handler share a cached path and separate indexes for headers, trailers, query parameters and form fields. The first successful lookup builds each view for that request, even when it returns an empty map. A decoding error leaves the view unset. Reading the query before the path works in either protocol. Each call to `json(ctx)` parses the body, so keep its result for repeated use.
+
+Use `__local` to read a view during a request. A retained view can keep its request arena alive. To retain only the fields in another lifetime, use `let saved = request.headers(__local).snapshot(ctx);`. This copies the names, values and index while preserving duplicate fields and lookup rules. For a single string, use `value.copyBytes(ctx, 0, value.byteLength())`.
 
 Use `response.status()`, `response.contentType()`, `response.body()` and `response.headers(__local)` to inspect a response before sending it.
 

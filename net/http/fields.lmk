@@ -31,6 +31,22 @@ final class HttpFields {
         return Self { index: index, pairs: pairs, links: links, folded: folded };
     }
 
+    /// Copy keys, values and lookup storage into ctx. Use a snapshot when a
+    /// long-lived consumer should not retain the original message arena.
+    public fn snapshot(this, ctx: Context): Self {
+        if this.pairs.size() == 0 {
+            return Self {};
+        }
+        let mut pairs = Array[string]::ofSize(ctx, this.pairs.size());
+        let mut i = 0;
+        while i < pairs.size() {
+            let text = this.pairs[i];
+            pairs[i] = text.copyBytes(ctx, 0, text.byteLength());
+            i += 1;
+        }
+        return HttpFields::from(ctx, pairs, this.folded);
+    }
+
     /// Count all pairs, including duplicate names.
     public fn size(this): int {
         return this.pairs.size() / 2;

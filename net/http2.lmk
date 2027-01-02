@@ -104,7 +104,7 @@ __library__ final class Http2Session {
                 break;
             }
             unsafe {
-                let request = HttpRequest::decoded(h2Take(job, this.wire, id));
+                let request = HttpRequest::decoded(job, h2Take(job, this.wire, id));
                 let token = h2Token(this.wire, id);
                 let task = spawn(job, fn() {
                     session.respond(id, request);
